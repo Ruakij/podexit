@@ -1,0 +1,25 @@
+version: "2"
+
+run:
+  # Netns tests are linted too, even though only the netns CI job runs them.
+  build-tags: [netnstest]
+
+linters:
+  enable:
+    - bodyclose
+    - contextcheck
+    - errorlint
+    - gocritic
+    - nilerr
+    - rowserrcheck
+    - unconvert
+    - wastedassign
+    - revive
+  settings:
+    revive:
+      rules:
+        - name: unused-parameter
+  exclusions:
+    presets:
+      # Close and os.Remove on cleanup paths, with nothing to report the error to.
+      - std-error-handling
