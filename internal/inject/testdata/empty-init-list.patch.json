@@ -1,0 +1,84 @@
+[
+  {
+    "op": "add",
+    "path": "/spec/initContainers",
+    "value": [
+      {
+        "name": "podexit-client",
+        "image": "ghcr.io/ruakij/podexit:1.0.0",
+        "args": [
+          "client",
+          "-gateway=podexit-gateway.vpn.svc.cluster.local",
+          "-dns-kubernetes=10.43.0.10,fd43::a",
+          "-local-cidrs=10.0.0.0/8,fd42::/55",
+          "-keepalive-misses=2"
+        ],
+        "resources": {},
+        "restartPolicy": "Always",
+        "startupProbe": {
+          "exec": {
+            "command": [
+              "/podexit",
+              "client",
+              "-probe"
+            ]
+          },
+          "timeoutSeconds": 1,
+          "periodSeconds": 1,
+          "successThreshold": 1,
+          "failureThreshold": 300
+        },
+        "securityContext": {
+          "capabilities": {
+            "add": [
+              "NET_ADMIN"
+            ],
+            "drop": [
+              "ALL"
+            ]
+          },
+          "runAsUser": 0,
+          "runAsNonRoot": false,
+          "readOnlyRootFilesystem": true,
+          "allowPrivilegeEscalation": false,
+          "seccompProfile": {
+            "type": "RuntimeDefault"
+          }
+        }
+      }
+    ]
+  },
+  {
+    "op": "add",
+    "path": "/spec/dnsPolicy",
+    "value": "None"
+  },
+  {
+    "op": "add",
+    "path": "/spec/dnsConfig",
+    "value": {
+      "nameservers": [
+        "198.19.0.1",
+        "fd00:172:16::1"
+      ],
+      "searches": [
+        "vpn.svc.cluster.local",
+        "svc.cluster.local",
+        "cluster.local"
+      ],
+      "options": [
+        {
+          "name": "ndots",
+          "value": "5"
+        }
+      ]
+    }
+  },
+  {
+    "op": "add",
+    "path": "/metadata/annotations",
+    "value": {
+      "podexit.ruakij.github.io/injected": "09265259d0893c78"
+    }
+  }
+]
