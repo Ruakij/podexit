@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func testEnv(vars map[string]string) (env, *bytes.Buffer, *bytes.Buffer) {
+	var out, errOut bytes.Buffer
+	return env{
+		lookup: func(k string) (string, bool) { v, ok := vars[k]; return v, ok },
+		stdout: &out,
+		stderr: &errOut,
+	}, &out, &errOut
+}
+
+var validClient = []string{"-gateway=gw.vpn.svc.cluster.local", "-dns-kubernetes=10.43.0.10", "-local-cidrs=10.0.0.0/8"}
+
+func TestRun(t *testing.T) {
+	tests := []struct {
+		name     string
+		args     []string
+		vars     map[string]string
+		wantCode int
+		wantOut  string
+		wantErr  string
+	}{
+		{name: "no command", wantCode: exitUsage, wantErr: "usage: podexit"},
+		{name: "unknown command", args: []string{"frobnicate"}, wantCode: exitUsage, wantErr: `unknown command "frobnicate"`},
+		{name: "help", args: []string{"help"}, wantCode: exitOK, wantOut: "gateway-sysctl"},
+		{name: "version", args: []string{"version"}, wantCode: exitOK, wantOut: "podexit dev"},
+		{name: "version with argument", args: []string{"version", "x"}, wantCode: exitUsage, wantErr: `unexpected argument "x"`},
+		{name: "subcommand help", args: []string{"client", "-h"}, wantCode: exitOK, wantErr: "-keepalive-misses"},
+		{name: "unknown flag", args: []string{"client", "-nope"}, wantCode: exitUsage, wantErr: "flag provided but not defined"},
+		{name: "client config error", args: []string{"client"}, wantCode: exitUsage, wantErr: "-gateway is required"},
+		{name: "client stub", args: append([]string{"client"}, validClient...), wantCode: exitError, wantErr: "not implemented"},
+		{name: "client from env", args: []string{"client"}, vars: map[string]string{
+			"GATEWAY": "gw.vpn.svc.cluster.local", "DNS_KUBERNETES": "10.43.0.10", "LOCAL_CIDRS": "10.0.0.0/8",
+		}, wantCode: exitError, wantErr: "not implemented"},
+		{name: "invalid env", args: []string{"client"}, vars: map[string]string{"KEEPALIVE_MISSES": "x"}, wantCode: exitUsage, wantErr: "invalid $KEEPALIVE_MISSES"},
+		{name: "probe needs nothing else", args: []string{"client", "-probe"}, wantCode: exitError, wantErr: "not implemented"},
+		{name: "gateway config errors", args: []string{"gateway", "-exit=x"}, wantCode: exitUsage, wantErr: `-exit "x"`},
+		{name: "webhook config errors", args: []string{"webhook"}, wantCode: exitUsage, wantErr: "-image is required"},
+		{name: "webhook stub", args: []string{
+			"webhook", "-gateway=gw", "-dns-kubernetes=10.43.0.10", "-local-cidrs=10.0.0.0/8",
+			"-routed-namespaces=vpn", "-pod-cidr-ipv4=10.42.0.0/16", "-image=example.com/podexit:1",
+		}, wantCode: exitError, wantErr: "not implemented"},
+		{name: "verbosity", args: []string{"client", "-probe", "-v=4"}, wantCode: exitError, wantErr: "not implemented"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e, out, errOut := testEnv(tt.vars)
+			if code := run(context.Background(), tt.args, e); code != tt.wantCode {
+				t.Errorf("exit code = %d, want %d\nstderr: %s", code, tt.wantCode, errOut)
+			}
+			if !strings.Contains(out.String(), tt.wantOut) {
+				t.Errorf("stdout = %q, want %q", out, tt.wantOut)
+			}
+			if !strings.Contains(errOut.String(), tt.wantErr) {
+				t.Errorf("stderr = %q, want %q", errOut, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestEverySubcommandIsDispatched(t *testing.T) {
+	for _, c := range subcommands() {
+		e, _, errOut := testEnv(nil)
+		if code := run(context.Background(), []string{c.name, "-h"}, e); code != exitOK {
+			t.Errorf("%s -h exits %d: %s", c.name, code, errOut)
+		}
+	}
+}
+
+func TestGatewaySysctl(t *testing.T) {
+	root := t.TempDir()
+	for _, rel := range []string{"proc/sys/net/ipv4/ip_forward", "proc/sys/net/ipv6/conf/all/forwarding"} {
+		p := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("0\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := procRoot
+	procRoot = root
+	t.Cleanup(func() { procRoot = old })
+
+	e, _, errOut := testEnv(nil)
+	if code := run(context.Background(), []string{"gateway-sysctl"}, e); code != exitOK {
+		t.Fatalf("exit code = %d: %s", code, errOut)
+	}
+	for _, rel := range []string{"proc/sys/net/ipv4/ip_forward", "proc/sys/net/ipv6/conf/all/forwarding"} {
+		if b, _ := os.ReadFile(filepath.Join(root, rel)); strings.TrimSpace(string(b)) != "1" {
+			t.Errorf("%s = %q", rel, b)
+		}
+	}
+
+	// A missing IPv4 file fails the run.
+	procRoot = t.TempDir()
+	if code := run(context.Background(), []string{"gateway-sysctl"}, e); code != exitError {
+		t.Errorf("missing sysctl tree: exit code = %d, want %d", code, exitError)
+	}
+}
