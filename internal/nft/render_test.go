@@ -77,6 +77,24 @@ func gatewaySpec() GatewaySpec {
 	}
 }
 
+// peerTrafficSample has one group per scope and two explicit pairs.
+func peerTrafficSample() PeerTraffic {
+	return PeerTraffic{
+		Groups: []PeerGroup{
+			{Scope: annot.ScopeCluster, Name: "", Members: []netip.Addr{a("198.18.0.5"), a("198.18.1.9"), a("fd00:172:16::1234:5")},
+				Receivers: []netip.Addr{a("198.18.1.9")}},
+			{Scope: annot.ScopeWorkload, Name: "vpn/StatefulSet/sonarr", Members: []netip.Addr{a("198.18.0.5"), a("fd00:172:16::1234:5")},
+				Receivers: []netip.Addr{a("198.18.0.5"), a("fd00:172:16::1234:5")}},
+			{Scope: annot.ScopeNamespace, Name: "vpn", Members: []netip.Addr{a("198.18.0.5"), a("198.18.1.9")},
+				Receivers: []netip.Addr{a("198.18.0.5")}},
+		},
+		Pairs: []PeerPair{
+			{From: a("198.18.1.9"), To: a("198.18.0.5")},
+			{From: a("fd00:172:16::1234:5"), To: a("fd00:172:16::1234:9")},
+		},
+	}
+}
+
 func TestRenderGateway(t *testing.T) {
 	cases := []struct {
 		name string
@@ -123,20 +141,7 @@ func TestRenderGateway(t *testing.T) {
 			s.Exit, s.ExitInterface, s.VPNEndpoints, s.VPNPorts = config.ExitDirect, "", nil, nil
 		}},
 		{"peer-traffic", func(s *GatewaySpec) {
-			s.PeerTraffic = PeerTraffic{
-				Groups: []PeerGroup{
-					{Scope: annot.ScopeCluster, Name: "", Members: []netip.Addr{a("198.18.0.5"), a("198.18.1.9"), a("fd00:172:16::1234:5")},
-						Receivers: []netip.Addr{a("198.18.1.9")}},
-					{Scope: annot.ScopeWorkload, Name: "vpn/StatefulSet/sonarr", Members: []netip.Addr{a("198.18.0.5"), a("fd00:172:16::1234:5")},
-						Receivers: []netip.Addr{a("198.18.0.5"), a("fd00:172:16::1234:5")}},
-					{Scope: annot.ScopeNamespace, Name: "vpn", Members: []netip.Addr{a("198.18.0.5"), a("198.18.1.9")},
-						Receivers: []netip.Addr{a("198.18.0.5")}},
-				},
-				Pairs: []PeerPair{
-					{From: a("198.18.1.9"), To: a("198.18.0.5")},
-					{From: a("fd00:172:16::1234:5"), To: a("fd00:172:16::1234:9")},
-				},
-			}
+			s.PeerTraffic = peerTrafficSample()
 		}},
 	}
 	for _, c := range cases {
