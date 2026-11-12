@@ -5,7 +5,6 @@ package iptun
 import (
 	"errors"
 	"fmt"
-	"net"
 	"net/netip"
 	"os"
 	"sort"
@@ -17,6 +16,7 @@ import (
 
 	"github.com/Ruakij/podexit/internal/addr"
 	"github.com/Ruakij/podexit/internal/tunnel"
+	"github.com/Ruakij/podexit/internal/tunnel/nlutil"
 )
 
 func init() {
@@ -193,7 +193,7 @@ func (d *Driver) SetupGateway(cfg tunnel.GatewayConfig) error {
 		if !a.IsValid() {
 			continue
 		}
-		if err := h.AddrReplace(lo, hostAddr(a)); err != nil {
+		if err := h.AddrReplace(lo, nlutil.HostAddr(a)); err != nil {
 			return fmt.Errorf("add gateway address %s to lo: %w", a, err)
 		}
 	}
@@ -235,14 +235,14 @@ func (d *Driver) AddPeer(p tunnel.Peer) error {
 				routes = append(routes, a)
 			}
 		}
-		if err := syncRoutes(h, link, routes); err != nil {
+		if err := nlutil.SyncRoutes(h, link, routes); err != nil {
 			return fmt.Errorf("peer %s: %w", p.PodIP, err)
 		}
 	}
 	// A device of another layout, left by an earlier set of families, goes away.
 	for _, tag := range []byte{tagIPv4, tagIPv6, tagBoth} {
 		if name := gatewayName(tag, p.PodIP); !want[name] {
-			if err := deleteLink(h, name); err != nil {
+			if err := nlutil.DeleteLink(h, name); err != nil {
 				return err
 			}
 		}
@@ -257,7 +257,7 @@ func (d *Driver) RemovePeer(p tunnel.Peer) error {
 		return err
 	}
 	for _, tag := range []byte{tagIPv4, tagIPv6, tagBoth} {
-		if err := deleteLink(h, gatewayName(tag, p.PodIP)); err != nil {
+		if err := nlutil.DeleteLink(h, gatewayName(tag, p.PodIP)); err != nil {
 			return err
 		}
 	}
@@ -289,7 +289,7 @@ func (d *Driver) Peers() ([]tunnel.Peer, error) {
 			p = &tunnel.Peer{PodIP: remote}
 			byPod[remote] = p
 		}
-		addrs, err := hostRoutes(h, l)
+		addrs, err := nlutil.HostRoutes(h, l)
 		if err != nil {
 			return nil, err
 		}
@@ -349,13 +349,13 @@ func (d *Driver) SetupClient(cfg tunnel.ClientConfig, gw tunnel.Peer) error {
 				clientDev[addr.FamilyOf(a)] = name
 			}
 		}
-		if err := syncAddrs(h, link, addrs); err != nil {
+		if err := nlutil.SyncAddrs(h, link, addrs); err != nil {
 			return err
 		}
 	}
 	for _, tag := range []byte{tagIPv4, tagIPv6, tagBoth} {
 		if name := clientName(tag); !want[name] {
-			if err := deleteLink(h, name); err != nil {
+			if err := nlutil.DeleteLink(h, name); err != nil {
 				return err
 			}
 		}
@@ -393,13 +393,4 @@ func tagOf(a netip.Addr) byte {
 		return tagIPv4
 	}
 	return tagIPv6
-}
-
-// hostAddr is a /32 or /128 address without duplicate address detection, so it is
-// usable at once.
-func hostAddr(a netip.Addr) *netlink.Addr {
-	return &netlink.Addr{
-		IPNet: &net.IPNet{IP: a.AsSlice(), Mask: net.CIDRMask(a.BitLen(), a.BitLen())},
-		Flags: unix.IFA_F_NODAD,
-	}
 }
