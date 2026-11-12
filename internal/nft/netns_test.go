@@ -1,0 +1,483 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+//go:build netnstest && linux
+
+package nft
+
+import (
+	"encoding/json"
+	"errors"
+	"net"
+	"net/netip"
+	"os/exec"
+	"runtime"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/Ruakij/podexit/internal/addr"
+	"github.com/Ruakij/podexit/internal/config"
+	"github.com/Ruakij/podexit/internal/tunnel"
+)
+
+// netns is a named network namespace. The tests need root, ip and nft, which the
+// test-netns Makefile target provides in a privileged container.
+type netns struct {
+	t    *testing.T
+	name string
+	fd   int
+}
+
+func newNetns(t *testing.T, name string) *netns {
+	t.Helper()
+	name = "pxt-" + name
+	_ = exec.Command("ip", "netns", "del", name).Run()
+	if out, err := exec.Command("ip", "netns", "add", name).CombinedOutput(); err != nil {
+		t.Fatalf("ip netns add: %v: %s", err, out)
+	}
+	fd, err := unix.Open("/var/run/netns/"+name, unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := &netns{t: t, name: name, fd: fd}
+	t.Cleanup(func() {
+		_ = unix.Close(fd)
+		_ = exec.Command("ip", "netns", "del", name).Run()
+	})
+	n.ip("link", "set", "lo", "up")
+	return n
+}
+
+// do runs fn on a thread that lives in the namespace. Children and sockets made
+// by fn belong to the namespace.
+func (n *netns) do(fn func()) {
+	n.t.Helper()
+	done := make(chan error, 1)
+	go func() {
+		runtime.LockOSThread()
+		orig, err := unix.Open("/proc/thread-self/ns/net", unix.O_RDONLY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			done <- err
+			return
+		}
+		defer func() { _ = unix.Close(orig) }()
+		if err := unix.Setns(n.fd, unix.CLONE_NEWNET); err != nil {
+			runtime.UnlockOSThread()
+			done <- err
+			return
+		}
+		fn()
+		// A thread that cannot return stays locked and ends with the goroutine.
+		if err := unix.Setns(orig, unix.CLONE_NEWNET); err == nil {
+			runtime.UnlockOSThread()
+		}
+		done <- nil
+	}()
+	if err := <-done; err != nil {
+		n.t.Fatal(err)
+	}
+}
+
+func (n *netns) run(name string, args ...string) string {
+	n.t.Helper()
+	var out []byte
+	var err error
+	n.do(func() { out, err = exec.Command(name, args...).CombinedOutput() })
+	if err != nil {
+		n.t.Fatalf("%s %s in %s: %v: %s", name, strings.Join(args, " "), n.name, err, out)
+	}
+	return string(out)
+}
+
+func (n *netns) ip(args ...string) { n.t.Helper(); n.run("ip", args...) }
+
+// ruleset is the parsed output of nft -j list ruleset.
+func (n *netns) ruleset() []map[string]json.RawMessage {
+	n.t.Helper()
+	var doc struct {
+		Nftables []map[string]json.RawMessage `json:"nftables"`
+	}
+	if err := json.Unmarshal([]byte(n.run("nft", "-j", "list", "ruleset")), &doc); err != nil {
+		n.t.Fatal(err)
+	}
+	return doc.Nftables
+}
+
+// tables lists the tables as "family name".
+func (n *netns) tables() []string {
+	n.t.Helper()
+	var out []string
+	for _, item := range n.ruleset() {
+		raw, ok := item["table"]
+		if !ok {
+			continue
+		}
+		var tb struct{ Family, Name string }
+		if err := json.Unmarshal(raw, &tb); err != nil {
+			n.t.Fatal(err)
+		}
+		out = append(out, tb.Family+" "+tb.Name)
+	}
+	return out
+}
+
+func (n *netns) table(family, name string) string {
+	n.t.Helper()
+	return n.run("nft", "list", "table", family, name)
+}
+
+// pair connects two namespaces with a veth pair named eth0 on both sides.
+func pair(t *testing.T, a, b *netns, addrA, addrB string, more ...string) {
+	t.Helper()
+	a.ip("link", "add", "eth0", "type", "veth", "peer", "name", "peth0", "netns", b.name)
+	b.ip("link", "set", "peth0", "name", "eth0")
+	a.ip("addr", "add", addrA, "dev", "eth0")
+	b.ip("addr", "add", addrB, "dev", "eth0")
+	for _, extra := range more {
+		b.ip("addr", "add", extra, "dev", "eth0")
+	}
+	a.ip("link", "set", "eth0", "up")
+	b.ip("link", "set", "eth0", "up")
+}
+
+func mustContain(t *testing.T, text string, parts ...string) {
+	t.Helper()
+	for _, p := range parts {
+		if !strings.Contains(text, p) {
+			t.Errorf("rule set lacks %q", p)
+		}
+	}
+}
+
+func TestApplyGatewayCases(t *testing.T) {
+	gw := newNetns(t, "gwcases")
+	// A table of someone else must survive every apply.
+	gw.run("nft", "add", "table", "inet", "other")
+	gw.run("nft", "add", "chain", "inet", "other", "c", "{ type filter hook input priority 10; }")
+	gw.run("nft", "add", "rule", "inet", "other", "c", "counter")
+
+	cases := map[string]func(*GatewaySpec){
+		"fou":          func(*GatewaySpec) {},
+		"no peers":     func(s *GatewaySpec) { s.Peers, s.PodIPs = nil, nil },
+		"ipv6 off":     func(s *GatewaySpec) { s.IPv6Available = false },
+		"no endpoints": func(s *GatewaySpec) { s.VPNEndpoints, s.VPNPorts = nil, nil },
+		"gue outer v6": func(s *GatewaySpec) {
+			s.Driver, s.OuterFamily = tunnel.GUE, addr.IPv6
+			s.TunnelPorts = []tunnel.Port{{Proto: "udp", Number: 5557}}
+			s.PodIPs = []netip.Addr{a("fd00:42::5"), a("fd00:42::9")}
+			s.Peers = []Peer{
+				{PodIP: a("fd00:42::5"), IPv4: a("198.18.0.5"), IPv6: a("fd00:172:16::1234:5"), Device4: "pxa", Device6: "pxa"},
+				{PodIP: a("fd00:42::9"), IPv6: a("fd00:172:16::1234:9"), Device6: "pxb"},
+			}
+		},
+		"ipip": func(s *GatewaySpec) {
+			s.Driver, s.TunnelPorts = tunnel.IPIP, nil
+			s.Peers = []Peer{{PodIP: a("10.42.0.5"), IPv4: a("198.18.0.5"), IPv6: a("fd00:172:16::1234:5"), Device4: "pxa", Device6: "pxa"}}
+		},
+		"vxlan": func(s *GatewaySpec) {
+			s.Driver, s.VXLANDevice = tunnel.VXLAN, "podexit0"
+			s.TunnelPorts = []tunnel.Port{{Proto: "udp", Number: 4789}}
+			s.Peers = []Peer{
+				{PodIP: a("10.42.0.5"), IPv4: a("198.18.0.5"), IPv6: a("fd00:172:16::1234:5")},
+				{PodIP: a("10.42.1.9"), IPv4: a("198.18.1.9")},
+			}
+		},
+		"forwards": func(s *GatewaySpec) {
+			s.Forwards = []Forward{
+				{Proto: "tcp", Port: 6517, Family: addr.IPv4, Target: a("198.18.0.5")},
+				{Proto: "udp", Port: 6517, Family: addr.IPv6, Target: a("fd00:172:16::1234:5")},
+			}
+		},
+		"snat": func(s *GatewaySpec) {
+			s.NAT, s.SNATIPv4, s.SNATIPv6 = config.NATSNAT, a("192.0.2.10"), a("2001:db8::10")
+			s.MSSClamp = false
+		},
+		"nat none": func(s *GatewaySpec) { s.NAT = config.NATNone },
+		"direct": func(s *GatewaySpec) {
+			s.Exit, s.ExitInterface, s.VPNEndpoints, s.VPNPorts = config.ExitDirect, "", nil, nil
+		},
+		"peer traffic": func(s *GatewaySpec) { s.PeerTraffic = peerTrafficSample() },
+	}
+	for name, mod := range cases {
+		t.Run(name, func(t *testing.T) {
+			s := gatewaySpec()
+			mod(&s)
+			// Twice: the second apply replaces the table of the first.
+			for range 2 {
+				if err := ApplyGateway(gw.fd, s); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := strings.Join(gw.tables(), ","); got != "inet other,inet podexit" && got != "inet podexit,inet other" {
+				t.Errorf("tables = %s", got)
+			}
+			mustContain(t, gw.table("inet", "other"), "counter")
+			text := gw.table("inet", "podexit")
+			mustContain(t, text, "chain forward", "chain input", "chain output", "chain prerouting")
+		})
+	}
+}
+
+func TestApplyGatewayRulesDecode(t *testing.T) {
+	gw := newNetns(t, "gwdecode")
+	s := gatewaySpec()
+	s.Driver, s.VXLANDevice = tunnel.VXLAN, "podexit0"
+	s.TunnelPorts = []tunnel.Port{{Proto: "udp", Number: 4789}}
+	s.Peers = []Peer{{PodIP: a("10.42.0.5"), IPv4: a("198.18.0.5"), IPv6: a("fd00:172:16::1234:5")}}
+	s.IPv6Available = false
+	s.PeerTraffic = peerTrafficSample()
+	if err := ApplyGateway(gw.fd, s); err != nil {
+		t.Fatal(err)
+	}
+	mustContain(t, gw.table("inet", "podexit"),
+		"@th,224,16 0x800 ip saddr . @th,336,32 @vxlan_src4 accept",
+		"@th,224,16 0x86dd ip saddr . @th,304,128 @vxlan_src6 accept",
+		"reject with icmpv6 admin-prohibited",
+		"meta mark set ip saddr map @peer_workload4",
+		"meta mark . ip daddr @peer_allow4 accept",
+		"tcp flags & (syn | rst) == syn tcp option maxseg size set rt mtu",
+		"masquerade",
+	)
+}
+
+func TestApplyGatewayL3Decode(t *testing.T) {
+	gw := newNetns(t, "gwl3")
+	if err := ApplyGateway(gw.fd, gatewaySpec()); err != nil {
+		t.Fatal(err)
+	}
+	mustContain(t, gw.table("inet", "podexit"),
+		"iifname . ip saddr != @tunnel_src4 drop",
+		"ct state invalid drop",
+		"dnat ip to :5353",
+	)
+}
+
+func TestApplyGatewayRejectsBadSpec(t *testing.T) {
+	gw := newNetns(t, "gwbad")
+	if err := ApplyGateway(gw.fd, gatewaySpec()); err != nil {
+		t.Fatal(err)
+	}
+	s := gatewaySpec()
+	s.ControlPort = 0
+	if err := ApplyGateway(gw.fd, s); err == nil {
+		t.Fatal("want an error")
+	}
+	if got := gw.tables(); len(got) != 1 {
+		t.Errorf("a failed apply must keep the old table, tables = %v", got)
+	}
+}
+
+func listen(t *testing.T, n *netns, address string) net.PacketConn {
+	t.Helper()
+	var pc net.PacketConn
+	var err error
+	n.do(func() { pc, err = net.ListenPacket("udp", address) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+	return pc
+}
+
+// send sends payload from src (an address of from) to dst and returns the error
+// of the send call.
+func send(from *netns, src, dst string, payload []byte) error {
+	var err error
+	from.do(func() {
+		var conn *net.UDPConn
+		laddr := &net.UDPAddr{IP: net.ParseIP(src)}
+		raddr, e := net.ResolveUDPAddr("udp", dst)
+		if e != nil {
+			err = e
+			return
+		}
+		conn, err = net.DialUDP("udp", laddr, raddr)
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_, err = conn.Write(payload)
+	})
+	return err
+}
+
+func received(pc net.PacketConn) bool {
+	_ = pc.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+	buf := make([]byte, 2048)
+	_, _, err := pc.ReadFrom(buf)
+	return err == nil
+}
+
+func TestGatewayControlPortAcceptsOnlyPodIPs(t *testing.T) {
+	gw, peer := newNetns(t, "gwctl"), newNetns(t, "peerctl")
+	pair(t, gw, peer, "10.42.0.1/24", "10.42.0.5/24", "10.42.0.77/24")
+	s := gatewaySpec()
+	s.PodIPs = []netip.Addr{a("10.42.0.5")}
+	s.Peers = []Peer{{PodIP: a("10.42.0.5"), IPv4: a("198.18.0.5"), Device4: "pxa4"}}
+	if err := ApplyGateway(gw.fd, s); err != nil {
+		t.Fatal(err)
+	}
+	ctl := listen(t, gw, "10.42.0.1:4790")
+	other := listen(t, gw, "10.42.0.1:4791")
+
+	if err := send(peer, "10.42.0.5", "10.42.0.1:4790", []byte("hi")); err != nil {
+		t.Fatal(err)
+	}
+	if !received(ctl) {
+		t.Error("control port: a pod IP must get through")
+	}
+	if err := send(peer, "10.42.0.77", "10.42.0.1:4790", []byte("hi")); err != nil {
+		t.Fatal(err)
+	}
+	if received(ctl) {
+		t.Error("control port: a foreign IP must be dropped")
+	}
+	if err := send(peer, "10.42.0.5", "10.42.0.1:4791", []byte("hi")); err != nil {
+		t.Fatal(err)
+	}
+	if received(other) {
+		t.Error("another port must be dropped")
+	}
+
+	// Without the table of the gateway the packets pass, so the drops are the rules.
+	gw.run("nft", "delete", "table", "inet", "podexit")
+	if err := send(peer, "10.42.0.77", "10.42.0.1:4790", []byte("hi")); err != nil {
+		t.Fatal(err)
+	}
+	if !received(ctl) {
+		t.Error("without the table the packet must get through")
+	}
+}
+
+// vxlanPacket is a VXLAN datagram with an inner Ethernet frame of the given
+// ethertype and an inner source address at the place of the IP header.
+func vxlanPacket(ethertype uint16, innerSrc netip.Addr) []byte {
+	p := make([]byte, 8+14+40+8)
+	p[0] = 0x08
+	p[8+12], p[8+13] = byte(ethertype>>8), byte(ethertype)
+	ip := p[8+14:]
+	switch ethertype {
+	case 0x0800:
+		ip[0] = 0x45
+		copy(ip[12:], innerSrc.AsSlice())
+	case 0x86dd:
+		ip[0] = 0x60
+		copy(ip[8:], innerSrc.AsSlice())
+	}
+	return p
+}
+
+func TestGatewayVXLANInnerSourceCheck(t *testing.T) {
+	gw, peer := newNetns(t, "gwvx"), newNetns(t, "peervx")
+	pair(t, gw, peer, "10.42.0.1/24", "10.42.0.5/24", "10.42.0.6/24")
+	s := gatewaySpec()
+	s.Driver, s.VXLANDevice = tunnel.VXLAN, "podexit0"
+	s.TunnelPorts = []tunnel.Port{{Proto: "udp", Number: 4789}}
+	s.PodIPs = []netip.Addr{a("10.42.0.5"), a("10.42.0.6")}
+	s.Peers = []Peer{
+		{PodIP: a("10.42.0.5"), IPv4: a("198.18.0.5"), IPv6: a("fd00:172:16::1234:5")},
+		{PodIP: a("10.42.0.6"), IPv4: a("198.18.0.6")},
+	}
+	if err := ApplyGateway(gw.fd, s); err != nil {
+		t.Fatal(err)
+	}
+	vx := listen(t, gw, "10.42.0.1:4789")
+
+	cases := []struct {
+		name  string
+		outer string
+		pkt   []byte
+		want  bool
+	}{
+		{"own inner v4", "10.42.0.5", vxlanPacket(0x0800, a("198.18.0.5")), true},
+		{"own inner v6", "10.42.0.5", vxlanPacket(0x86dd, a("fd00:172:16::1234:5")), true},
+		{"other peer inner v4", "10.42.0.6", vxlanPacket(0x0800, a("198.18.0.6")), true},
+		{"spoofed inner v4 of another peer", "10.42.0.5", vxlanPacket(0x0800, a("198.18.0.6")), false},
+		{"spoofed inner v4 outside the prefix", "10.42.0.5", vxlanPacket(0x0800, a("198.18.9.9")), false},
+		{"inner v6 the peer has not", "10.42.0.6", vxlanPacket(0x86dd, a("fd00:172:16::1234:5")), false},
+		{"spoofed inner v6", "10.42.0.5", vxlanPacket(0x86dd, a("fd00:172:16::1234:6")), false},
+		{"other ethertype", "10.42.0.5", vxlanPacket(0x0806, a("198.18.0.5")), false},
+		{"outer source not a peer", "10.42.0.77", vxlanPacket(0x0800, a("198.18.0.5")), false},
+	}
+	peer.ip("addr", "add", "10.42.0.77/24", "dev", "eth0")
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if err := send(peer, c.outer, "10.42.0.1:4789", c.pkt); err != nil {
+				t.Fatal(err)
+			}
+			if got := received(vx); got != c.want {
+				t.Errorf("received = %v, want %v", got, c.want)
+			}
+		})
+	}
+}
+
+// sendErr reports whether the send is refused locally, which is what a drop in
+// the output hook looks like to the sender.
+func sendErr(from *netns, dst string) error {
+	err := send(from, "", dst, []byte("x"))
+	if err != nil && !errors.Is(err, syscall.EPERM) {
+		from.t.Fatalf("send to %s: %v", dst, err)
+	}
+	return err
+}
+
+func TestApplyClientLock(t *testing.T) {
+	cl := newNetns(t, "client")
+	cl.ip("link", "add", "eth0", "type", "dummy")
+	cl.ip("addr", "add", "10.42.9.2/16", "dev", "eth0")
+	cl.ip("link", "set", "eth0", "up")
+	cl.ip("route", "add", "default", "dev", "eth0")
+	cl.run("nft", "add", "table", "inet", "other")
+
+	s := ClientSpec{
+		GatewayIPs:    []netip.Addr{a("192.0.2.50")},
+		ControlPort:   4790,
+		TunnelPorts:   []uint16{5555},
+		ClusterCIDRs:  []netip.Prefix{pf("10.42.0.0/16")},
+		TunnelDevices: []string{"podexit4"},
+	}
+	if sendErr(cl, "203.0.113.9:9") != nil {
+		t.Fatal("without the lock the send must work")
+	}
+	for range 2 {
+		if err := ApplyClient(cl.fd, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := strings.Join(cl.tables(), ","); got != "inet other,inet podexit-client" && got != "inet podexit-client,inet other" {
+		t.Errorf("tables = %s", got)
+	}
+
+	for dst, wantBlocked := range map[string]bool{
+		"203.0.113.9:9":   true,
+		"192.0.2.51:4790": true,
+		"192.0.2.50:9999": true,
+		"192.0.2.50:4790": false,
+		"192.0.2.50:5555": false,
+		"10.42.5.5:80":    false,
+		"127.0.0.1:9":     false,
+	} {
+		err := sendErr(cl, dst)
+		if (err != nil) != wantBlocked {
+			t.Errorf("send to %s: err = %v, blocked want %v", dst, err, wantBlocked)
+		}
+	}
+
+	// A reapply with another spec replaces the allowed set.
+	s.GatewayIPs = []netip.Addr{a("192.0.2.51")}
+	if err := ApplyClient(cl.fd, s); err != nil {
+		t.Fatal(err)
+	}
+	if sendErr(cl, "192.0.2.50:4790") == nil {
+		t.Error("the old gateway must be blocked after the reapply")
+	}
+	if sendErr(cl, "192.0.2.51:4790") != nil {
+		t.Error("the new gateway must be reachable after the reapply")
+	}
+	text := cl.table("inet", "podexit-client")
+	mustContain(t, text, "policy drop", "ip daddr @cluster4 accept", "ip6 daddr fe80::/10 accept")
+}
