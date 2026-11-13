@@ -175,6 +175,14 @@ type Driver interface {
 	Check(cfg Config) error
 }
 
+// ClientDeviceNamer is implemented by the drivers that build a device per inner
+// family or one for both on the client. After SetupClient, ClientDevice returns the
+// device that carries family f, empty if f is not routed. The route package points
+// the default routes into it.
+type ClientDeviceNamer interface {
+	ClientDevice(f Family) string
+}
+
 // CheckFamilies reports whether driver can carry the inner families over outer
 // packets of the given family. It is the part of Driver.Check that needs no kernel,
 // so the configuration validation can use it.
