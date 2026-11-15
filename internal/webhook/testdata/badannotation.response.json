@@ -1,0 +1,15 @@
+{
+  "apiVersion": "admission.k8s.io/v1",
+  "kind": "AdmissionReview",
+  "response": {
+    "allowed": false,
+    "status": {
+      "code": 422,
+      "message": "invalid podexit annotations: annotation podexit.ruakij.github.io/ports: port \"tcp/99999\": number must be 1 to 65535",
+      "metadata": {},
+      "reason": "Invalid",
+      "status": "Failure"
+    },
+    "uid": "705ab4f5-6393-11e8-b7cc-42010a800002"
+  }
+}

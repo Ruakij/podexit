@@ -5,10 +5,12 @@ package main
 import (
 	"bytes"
 	"context"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func testEnv(vars map[string]string) (env, *bytes.Buffer, *bytes.Buffer) {
@@ -47,10 +49,6 @@ func TestRun(t *testing.T) {
 		{name: "probe needs nothing else", args: []string{"client", "-probe"}, wantCode: exitError, wantErr: "not implemented"},
 		{name: "gateway config errors", args: []string{"gateway", "-exit=x"}, wantCode: exitUsage, wantErr: `-exit "x"`},
 		{name: "webhook config errors", args: []string{"webhook"}, wantCode: exitUsage, wantErr: "-image is required"},
-		{name: "webhook stub", args: []string{
-			"webhook", "-gateway=gw", "-dns-kubernetes=10.43.0.10", "-local-cidrs=10.0.0.0/8",
-			"-routed-namespaces=vpn", "-pod-cidr-ipv4=10.42.0.0/16", "-image=example.com/podexit:1",
-		}, wantCode: exitError, wantErr: "not implemented"},
 		{name: "verbosity", args: []string{"client", "-probe", "-v=4"}, wantCode: exitError, wantErr: "not implemented"},
 	}
 	for _, tt := range tests {
@@ -66,6 +64,37 @@ func TestRun(t *testing.T) {
 				t.Errorf("stderr = %q, want %q", errOut, tt.wantErr)
 			}
 		})
+	}
+}
+
+func TestWebhookStopsWithContext(t *testing.T) {
+	free := func() string {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		return ln.Addr().String()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	e, _, errOut := testEnv(nil)
+	done := make(chan int, 1)
+	go func() {
+		done <- run(ctx, []string{
+			"webhook", "-gateway=gw", "-dns-kubernetes=10.43.0.10", "-local-cidrs=10.0.0.0/8",
+			"-routed-namespaces=vpn", "-pod-cidr-ipv4=10.42.0.0/16", "-image=example.com/podexit:1",
+			"-tls-dir=" + t.TempDir(), "-listen=" + free(), "-health-listen=" + free(),
+		}, e)
+	}()
+	time.Sleep(100 * time.Millisecond)
+	cancel()
+	select {
+	case code := <-done:
+		if code != exitOK {
+			t.Errorf("exit code = %d: %s", code, errOut)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("the webhook ignores the cancelled context")
 	}
 }
 
