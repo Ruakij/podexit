@@ -183,6 +183,14 @@ type ClientDeviceNamer interface {
 	ClientDevice(f Family) string
 }
 
+// PeerDeviceNamer is implemented by the drivers that build gateway devices per
+// peer (fou, gue, ipip). After SetupGateway, PeerDevices returns the device of p
+// that carries each inner family, empty for a family p does not route. One device
+// that carries both families is returned twice. The nft rules match peers by it.
+type PeerDeviceNamer interface {
+	PeerDevices(p Peer) (dev4, dev6 string)
+}
+
 // CheckFamilies reports whether driver can carry the inner families over outer
 // packets of the given family. It is the part of Driver.Check that needs no kernel,
 // so the configuration validation can use it.

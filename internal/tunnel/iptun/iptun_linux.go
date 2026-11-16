@@ -73,6 +73,7 @@ type Driver struct {
 var (
 	_ tunnel.Driver            = (*Driver)(nil)
 	_ tunnel.ClientDeviceNamer = (*Driver)(nil)
+	_ tunnel.PeerDeviceNamer   = (*Driver)(nil)
 )
 
 // New returns the driver called name (fou, gue or ipip) working in the network
@@ -199,6 +200,24 @@ func (d *Driver) SetupGateway(cfg tunnel.GatewayConfig) error {
 	}
 	d.gateway = true
 	return nil
+}
+
+// PeerDevices implements tunnel.PeerDeviceNamer.
+func (d *Driver) PeerDevices(p tunnel.Peer) (dev4, dev6 string) {
+	plans, err := d.plans(addr.FamilyOf(p.PodIP), p.IPv4.IsValid(), p.IPv6.IsValid())
+	if err != nil {
+		return "", ""
+	}
+	for _, pl := range plans {
+		name := gatewayName(pl.tag, p.PodIP)
+		if pl.tag == tagBoth || pl.tag == tagIPv4 {
+			dev4 = name
+		}
+		if pl.tag == tagBoth || pl.tag == tagIPv6 {
+			dev6 = name
+		}
+	}
+	return dev4, dev6
 }
 
 // AddPeer implements tunnel.Driver.

@@ -144,6 +144,30 @@ func TestPlans(t *testing.T) {
 	}
 }
 
+func TestPeerDevices(t *testing.T) {
+	cfg := tunnel.Config{FOUPortIPv4: 5555, FOUPortIPv6: 5556, GUEPort: 5557}
+	v4, v6 := netip.MustParseAddr("198.18.0.5"), netip.MustParseAddr("fdc5:1a3e:9b07::5")
+	pod4, pod6 := netip.MustParseAddr("10.42.0.5"), netip.MustParseAddr("fd42::5")
+	tests := []struct {
+		driver string
+		peer   tunnel.Peer
+		want4  string
+		want6  string
+	}{
+		{tunnel.FOU, tunnel.Peer{PodIP: pod4, IPv4: v4, IPv6: v6}, gatewayName(tagIPv4, pod4), gatewayName(tagIPv6, pod4)},
+		{tunnel.FOU, tunnel.Peer{PodIP: pod4, IPv6: v6}, "", gatewayName(tagIPv6, pod4)},
+		{tunnel.GUE, tunnel.Peer{PodIP: pod6, IPv4: v4, IPv6: v6}, gatewayName(tagBoth, pod6), gatewayName(tagBoth, pod6)},
+	}
+	for _, tt := range tests {
+		d := newTest(t, tt.driver, realHost())
+		d.cfg = cfg
+		d4, d6 := d.PeerDevices(tt.peer)
+		if d4 != tt.want4 || d6 != tt.want6 {
+			t.Errorf("%s %+v: devices %q %q, want %q %q", tt.driver, tt.peer, d4, d6, tt.want4, tt.want6)
+		}
+	}
+}
+
 func TestPlansNeedPorts(t *testing.T) {
 	d := newTest(t, tunnel.GUE, realHost())
 	if _, err := d.plans(tunnel.IPv4, true, true); err == nil {
