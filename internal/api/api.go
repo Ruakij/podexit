@@ -105,6 +105,9 @@ type Addrs struct {
 	IPv6 netip.Addr `json:"ipv6,omitzero"`
 }
 
+// MaxVXLANID is the largest VXLAN network identifier, which has 24 bits.
+const MaxVXLANID = 1<<24 - 1
+
 // Port is a UDP port the tunnel driver uses on the gateway pod IP.
 type Port struct {
 	// Family is the inner family the port carries. Zero: both.
@@ -136,6 +139,9 @@ type HelloReply struct {
 	Driver string `json:"driver,omitempty"`
 	// Ports are the UDP ports of the driver on the gateway pod IP. Empty for ipip.
 	Ports []Port `json:"ports,omitempty"`
+	// VXLANID is the VNI of the vxlan driver. Zero or absent means the driver
+	// default, which the gateway and the client share.
+	VXLANID uint32 `json:"vxlanId,omitempty"`
 	// Outer is the family of the outer packets, the pod IP family.
 	Outer addr.Family `json:"outer,omitempty"`
 	// Families are the inner families the tunnel carries for this pod.
@@ -228,6 +234,9 @@ func (m *HelloReply) Validate() error {
 		if p.Proto != "udp" || p.Number == 0 {
 			errs = append(errs, fmt.Errorf("invalid port %s/%d", p.Proto, p.Number))
 		}
+	}
+	if m.VXLANID > MaxVXLANID {
+		errs = append(errs, fmt.Errorf("vxlanId %d out of range", m.VXLANID))
 	}
 	if m.ParamsDigest == "" {
 		errs = append(errs, errors.New("paramsDigest is missing"))

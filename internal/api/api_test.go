@@ -96,6 +96,35 @@ func TestHelloReplyWire(t *testing.T) {
 	}
 }
 
+func TestHelloReplyVXLANID(t *testing.T) {
+	r := okReply()
+	r.Driver, r.Ports, r.VXLANID = "vxlan", []Port{{Proto: "udp", Number: 4789}}, 77
+	b, err := Marshal(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `"ports":[{"proto":"udp","port":4789}],"vxlanId":77,"outer"`) {
+		t.Errorf("wire format: %s", b)
+	}
+	m, err := Unmarshal(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := m.(*HelloReply).VXLANID; got != 77 {
+		t.Errorf("VXLANID = %d, want 77", got)
+	}
+	// An absent field decodes to zero, the driver default.
+	b, _ = Marshal(okReply())
+	m, err = Unmarshal(b)
+	if err != nil || m.(*HelloReply).VXLANID != 0 {
+		t.Errorf("absent vxlanId: %v, %v", m, err)
+	}
+	r.VXLANID = MaxVXLANID + 1
+	if _, err := Marshal(r); err == nil || !strings.Contains(err.Error(), "vxlanId") {
+		t.Errorf("a 25 bit VNI: %v", err)
+	}
+}
+
 func TestMarshalErrors(t *testing.T) {
 	big := okReply()
 	for range 100 {
