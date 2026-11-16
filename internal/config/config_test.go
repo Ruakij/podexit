@@ -29,6 +29,9 @@ var prodArgs = []string{
 	"-vpn-ports=1637",
 	"-forward-allow=vpn/qbittorrent=tcp/6517+udp/6517",
 	"-webhook-url=https://podexit-webhook.podexit.svc:443",
+	"-webhook-ca=/etc/podexit/webhook-ca/ca.crt",
+	"-pod-cidr-ipv6=fd42::/56",
+	"-service-cidr=10.43.0.0/16,fd43::/112",
 }
 
 func parseGateway(t *testing.T, args ...string) Gateway {
@@ -67,6 +70,10 @@ func TestGatewayProd(t *testing.T) {
 	}
 	if !reflect.DeepEqual(r.VPNEndpoints, []netip.Addr{netip.MustParseAddr("213.152.161.151")}) || !reflect.DeepEqual(r.VPNPorts, []uint16{1637}) {
 		t.Errorf("vpn egress: %v %v", r.VPNEndpoints, r.VPNPorts)
+	}
+	wantRev := []netip.Prefix{netip.MustParsePrefix("10.42.0.0/16"), netip.MustParsePrefix("fd42::/56"), netip.MustParsePrefix("10.43.0.0/16"), netip.MustParsePrefix("fd43::/112")}
+	if !reflect.DeepEqual(r.KubernetesReverse, wantRev) || r.HealthPort != 8081 {
+		t.Errorf("kubernetes reverse %v, health port %d", r.KubernetesReverse, r.HealthPort)
 	}
 	want := []ForwardAllowEntry{{"vpn", "qbittorrent", []annot.Port{{Proto: annot.TCP, Number: 6517}, {Proto: annot.UDP, Number: 6517}}}}
 	if !reflect.DeepEqual(r.ForwardAllow, want) {
@@ -194,6 +201,12 @@ func TestGatewayErrors(t *testing.T) {
 		// eviction and webhook url
 		{"evict interval", []string{"-evict-interval=0s"}, "-evict-interval 0s"},
 		{"webhook url missing", []string{"-webhook-url="}, "-webhook-url is required"},
+		{"webhook ca missing", []string{"-webhook-ca="}, "-webhook-ca is required"},
+		{"pod cidr v6 is v4", []string{"-pod-cidr-ipv6=10.1.0.0/16"}, "not an IPv6 prefix"},
+		{"pod cidr v6 syntax", []string{"-pod-cidr-ipv6=fd42::"}, "-pod-cidr-ipv6: invalid prefix"},
+		{"service cidr syntax", []string{"-service-cidr=10.43.0.1/16"}, "-service-cidr: prefix"},
+		{"health listen", []string{"-health-listen=8081"}, "-health-listen"},
+		{"health listen port", []string{"-health-listen=:0"}, "-health-listen"},
 		{"webhook url http", []string{"-webhook-url=http://webhook"}, "want an https URL"},
 		{"webhook url no host", []string{"-webhook-url=https://"}, "want an https URL"},
 	}
