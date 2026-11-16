@@ -218,6 +218,48 @@ func TestSplitRouting(t *testing.T) {
 	}
 }
 
+func TestKubernetesReverseRouting(t *testing.T) {
+	kube := startFake(t, func(_ string, r *dns.Msg) *dns.Msg {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		m.Answer = []dns.RR{&dns.PTR{Hdr: dns.RR_Header{Name: r.Question[0].Name, Rrtype: dns.TypePTR, Class: dns.ClassINET, Ttl: 30}, Ptr: "kube."}}
+		return m
+	})
+	up := startFake(t, answerWith("192.0.2.1"))
+	s := start(t, Config{
+		Kubernetes: []netip.AddrPort{kube.addr},
+		Upstream:   up.addr,
+		KubernetesReverse: []netip.Prefix{
+			netip.MustParsePrefix("10.42.0.0/16"), netip.MustParsePrefix("10.43.0.0/16"),
+			netip.MustParsePrefix("fd42::/56"), netip.MustParsePrefix("fd43::/112"),
+		},
+	})
+	v6 := func(a string) string {
+		r, _ := dns.ReverseAddr(a)
+		return r
+	}
+	for _, tc := range []struct {
+		name string
+		kube bool
+	}{
+		{"5.1.42.10.in-addr.arpa", true},
+		{"9.9.43.10.in-addr.arpa", true},
+		{"42.10.in-addr.arpa", true},
+		{"10.in-addr.arpa", false},
+		{"5.1.44.10.in-addr.arpa", false},
+		{"5.198.18.198.in-addr.arpa", false},
+		{v6("fd42::1:2"), true},
+		{v6("fd43::5"), true},
+		{v6("fd44::5"), false},
+	} {
+		before := kube.count()
+		ask(t, s, tc.name, dns.TypePTR)
+		if got := kube.count() > before; got != tc.kube {
+			t.Errorf("%s: sent to kubernetes = %v, want %v", tc.name, got, tc.kube)
+		}
+	}
+}
+
 func TestPreservesIDAndCase(t *testing.T) {
 	up := startFake(t, answerWith("192.0.2.1"))
 	s := start(t, Config{Kubernetes: []netip.AddrPort{up.addr}, Upstream: up.addr})
@@ -421,6 +463,7 @@ func TestNewChecks(t *testing.T) {
 		"no directory":  {Upstream: up, Kubernetes: []netip.AddrPort{up}},
 		"no upstream":   {Directory: NewMemoryDirectory(), Kubernetes: []netip.AddrPort{up}},
 		"no kubernetes": {Directory: NewMemoryDirectory(), Upstream: up},
+		"reverse only":  {Directory: NewMemoryDirectory(), Upstream: up, LocalDomains: []string{}, KubernetesReverse: []netip.Prefix{netip.MustParsePrefix("10.42.0.0/16")}},
 	} {
 		if _, err := New(t.Context(), cfg); err == nil {
 			t.Errorf("%s: no error", name)
