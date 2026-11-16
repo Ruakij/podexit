@@ -394,7 +394,7 @@ func TestWebhook(t *testing.T) {
 		"-routed-namespaces=vpn", "-pod-cidr-ipv4=10.42.0.0/16", "-image=ghcr.io/ruakij/podexit:1.0.0",
 	}
 	r, err := parseWebhook(t, valid...).Resolve()
-	if err != nil || !r.Addr.Has(addr.IPv4) || r.Flags.Listen != ":9443" || r.Flags.TLSDir != "/etc/podexit/tls" {
+	if err != nil || !r.Addr.Has(addr.IPv4) || r.Flags.Listen != ":8443" || r.Flags.HealthListen != ":8081" || r.Flags.TLSDir != "/etc/podexit/tls" {
 		t.Fatalf("got %+v, %v", r, err)
 	}
 	extra := func(a ...string) []string { return append(append([]string(nil), valid...), a...) }
@@ -407,6 +407,8 @@ func TestWebhook(t *testing.T) {
 		"no image":          {extra("-image="), "-image is required"},
 		"no tls dir":        {extra("-tls-dir="), "-tls-dir"},
 		"bad listen":        {extra("-listen=9443"), "-listen"},
+		"bad health listen": {extra("-health-listen=8081"), "-health-listen"},
+		"same listen":       {extra("-listen=:8081"), "must differ"},
 		"listen port":       {extra("-listen=:0"), "-listen"},
 		"tunnel shape":      {extra("-tunnel-ipv4=198.16.0.0/14"), "one bit shorter"},
 		"tunnel overlap":    {extra("-local-cidrs=198.18.0.0/16"), "overlaps -local-cidrs"},

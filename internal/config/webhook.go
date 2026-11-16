@@ -13,8 +13,11 @@ import (
 )
 
 const (
-	// DefaultWebhookListen is the address the webhook serves HTTPS on.
-	DefaultWebhookListen = ":9443"
+	// DefaultWebhookListen is the address the webhook serves HTTPS on. Ports above
+	// 1024 keep the webhook free of capabilities.
+	DefaultWebhookListen = ":8443"
+	// DefaultHealthListen is the address of the plain HTTP probe port.
+	DefaultHealthListen = ":8081"
 	// DefaultTLSDir holds tls.crt and tls.key of the cert-manager Certificate.
 	DefaultTLSDir = "/etc/podexit/tls"
 )
@@ -29,6 +32,8 @@ type Webhook struct {
 	Image  string
 	TLSDir string
 	Listen string
+	// HealthListen serves /healthz and /readyz over plain HTTP for the kubelet.
+	HealthListen string
 }
 
 // Register adds the flags to fs, with the defaults as values.
@@ -39,6 +44,7 @@ func (w *Webhook) Register(fs *flag.FlagSet) {
 	fs.StringVar(&w.Image, "image", "", "image of the injected client container, required")
 	fs.StringVar(&w.TLSDir, "tls-dir", DefaultTLSDir, "directory with tls.crt and tls.key, reloaded on change")
 	fs.StringVar(&w.Listen, "listen", DefaultWebhookListen, "address to serve HTTPS on")
+	fs.StringVar(&w.HealthListen, "health-listen", DefaultHealthListen, "address to serve the plain HTTP /healthz and /readyz probes on")
 }
 
 // ResolvedWebhook holds the checked values of Webhook.
@@ -87,10 +93,17 @@ func (w Webhook) Resolve() (*ResolvedWebhook, error) {
 	if w.TLSDir == "" {
 		errs.addf("-tls-dir must not be empty")
 	}
-	if _, port, err := net.SplitHostPort(w.Listen); err != nil {
-		errs.addf("-listen %q: want [host]:port", w.Listen)
-	} else if _, err := parsePort(port); err != nil {
-		errs.addf("-listen %q: %w", w.Listen, err)
+	checkListen := func(flag, v string) {
+		if _, port, err := net.SplitHostPort(v); err != nil {
+			errs.addf("-%s %q: want [host]:port", flag, v)
+		} else if _, err := parsePort(port); err != nil {
+			errs.addf("-%s %q: %w", flag, v, err)
+		}
+	}
+	checkListen("listen", w.Listen)
+	checkListen("health-listen", w.HealthListen)
+	if w.Listen == w.HealthListen {
+		errs.addf("-listen and -health-listen must differ")
 	}
 	if err := errs.err(); err != nil {
 		return nil, err
