@@ -42,6 +42,10 @@ const defaultVerbosity = "2"
 // procRoot is where gateway-sysctl finds /proc. Tests point it at a temporary tree.
 var procRoot = "/"
 
+// runClientLoop is the sidecar loop. Tests replace it, since the real one locks
+// the network namespace of the process.
+var runClientLoop = client.Run
+
 // env is the process environment and the output streams, replaced in tests.
 type env struct {
 	lookup         func(string) (string, bool)
@@ -198,7 +202,11 @@ func runClient(ctx context.Context, e env, args []string) error {
 	if err != nil {
 		return usageError{err}
 	}
-	return client.Run(ctx, r)
+	if c.Probe {
+		return client.Probe()
+	}
+	r.Version = version
+	return runClientLoop(ctx, r)
 }
 
 func runGatewaySysctl(_ context.Context, e env, args []string) error {

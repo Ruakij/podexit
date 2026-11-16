@@ -1,0 +1,41 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+package client
+
+import (
+	"net/netip"
+
+	"github.com/Ruakij/podexit/internal/addr"
+	"github.com/Ruakij/podexit/internal/nft"
+	"github.com/Ruakij/podexit/internal/route"
+	"github.com/Ruakij/podexit/internal/tunnel"
+)
+
+// host is the kernel side of the client: the leak lock, the routes and the tunnel
+// devices of one network namespace. The linux implementation talks netlink, the
+// unit tests replace it with a recorder, so the start sequence is tested without
+// a kernel.
+type host interface {
+	// ApplyLock installs or replaces the leak lock in one transaction.
+	ApplyLock(spec nft.ClientSpec) error
+	// Confine deletes every default route and routes cidrs via the pod network
+	// gateway.
+	Confine(cidrs []netip.Prefix) error
+	// PodLink reads the pod network interface.
+	PodLink() (podLink, error)
+	// SetupTunnel builds the tunnel of the named driver and returns the device
+	// that carries each inner family of cfg. It is idempotent.
+	SetupTunnel(driver string, cfg tunnel.ClientConfig, gw tunnel.Peer) (map[addr.Family]string, error)
+	// SetDefaults makes defs the only default routes.
+	SetDefaults(defs []route.TunnelDefault) error
+	// Close releases the sockets.
+	Close()
+}
+
+// podLink is what the client reads from the pod network interface.
+type podLink struct {
+	// MTU is the interface MTU.
+	MTU int
+	// IPs is the first global address of each family on the interface.
+	IPs map[addr.Family]netip.Addr
+}
