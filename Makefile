@@ -17,8 +17,8 @@ lint:
 # Netns tests need root and a Linux kernel, so they run in a privileged container.
 # On a non-Linux machine that container is inside colima or another VM.
 NETNSTEST = docker run --rm --privileged -v $(CURDIR):/src -w /src -e GOFLAGS=-buildvcs=false \
-	golang:1.27-alpine go test -tags netnstest
+	golang:1.27-alpine sh -c 'apk add --no-cache -q nftables iproute2 && go test -tags netnstest -count=1 ./...'
 
 .PHONY: test-netns
 test-netns:
-	$(NETNSTEST) -count=1 -v ./...
+	$(NETNSTEST)
