@@ -131,7 +131,7 @@ type GatewayConfig struct {
 	// ignores its default routes (ip rule add lookup main suppress_prefixlength 0),
 	// so the routes of the local CIDRs win and everything else falls through to
 	// the table of the VPN client. It is for the vpn exit, a direct exit needs no
-	// rule.
+	// rule. Without Suppress the rule is removed again.
 	Suppress bool
 	// Families lists the families the rule is installed for, both when empty.
 	Families []addr.Family
@@ -160,9 +160,6 @@ func (r *Router) ReconcileGateway(cfg GatewayConfig) error {
 	if err := r.apply(del, add); err != nil {
 		return err
 	}
-	if !cfg.Suppress {
-		return nil
-	}
 	prio := cfg.RulePriority
 	if prio == 0 {
 		prio = DefaultRulePriority
@@ -172,7 +169,13 @@ func (r *Router) ReconcileGateway(cfg GatewayConfig) error {
 		families = addr.Families
 	}
 	for _, f := range families {
-		if err := r.ensureSuppressRule(f, prio); err != nil {
+		var err error
+		if cfg.Suppress {
+			err = r.ensureSuppressRule(f, prio)
+		} else {
+			err = r.removeSuppressRule(f, prio)
+		}
+		if err != nil {
 			return err
 		}
 	}
@@ -310,6 +313,24 @@ func (r *Router) ensureSuppressRule(f addr.Family, prio int) error {
 	rule.SuppressPrefixlen = 0
 	if err := r.h.RuleAdd(rule); err != nil && !errors.Is(err, syscall.EEXIST) {
 		return fmt.Errorf("add %s suppress rule: %w", f, err)
+	}
+	return nil
+}
+
+// removeSuppressRule deletes every rule ensureSuppressRule could have added, so a
+// gateway that no longer wants the rule does not leave one of an earlier run.
+func (r *Router) removeSuppressRule(f addr.Family, prio int) error {
+	rules, err := r.h.RuleList(nlFamily(f))
+	if err != nil {
+		return fmt.Errorf("list %s rules: %w", f, err)
+	}
+	for _, ru := range rules {
+		if !isSuppressRule(ru, prio) {
+			continue
+		}
+		if err := r.h.RuleDel(&ru); err != nil && !errors.Is(err, syscall.ENOENT) && !errors.Is(err, syscall.ESRCH) {
+			return fmt.Errorf("delete %s suppress rule: %w", f, err)
+		}
 	}
 	return nil
 }

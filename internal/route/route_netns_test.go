@@ -387,6 +387,21 @@ func TestReconcileGateway(t *testing.T) {
 	if _, ok := rs["10.0.0.0/8"]; !ok {
 		t.Error("kept CIDR lost its route")
 	}
+	if countRules(netlink.FAMILY_V4) != 0 || countRules(netlink.FAMILY_V6) != 0 {
+		t.Error("suppress rule survived Suppress=false")
+	}
+
+	// Back on, then off for one family only.
+	cfg.Suppress = true
+	e.must(e.r.ReconcileGateway(cfg))
+	if countRules(netlink.FAMILY_V4) != 1 || countRules(netlink.FAMILY_V6) != 1 {
+		t.Error("suppress rule not reinstalled")
+	}
+	cfg.Suppress, cfg.Families = false, []addr.Family{addr.IPv4}
+	e.must(e.r.ReconcileGateway(cfg))
+	if countRules(netlink.FAMILY_V4) != 0 || countRules(netlink.FAMILY_V6) != 1 {
+		t.Error("Families did not limit the removal")
+	}
 }
 
 func TestReconcileGatewayDirectExit(t *testing.T) {
