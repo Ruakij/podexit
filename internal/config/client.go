@@ -100,6 +100,9 @@ func (c *Client) Register(fs *flag.FlagSet) {
 // ResolvedClient holds the checked values of Client.
 type ResolvedClient struct {
 	Flags Client
+	// Version is the version of the running binary, set by main. The client sends
+	// it in the hello.
+	Version string
 	ResolvedClientArgs
 }
 

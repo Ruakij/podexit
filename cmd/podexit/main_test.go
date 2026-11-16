@@ -5,12 +5,15 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Ruakij/podexit/internal/config"
 )
 
 func testEnv(vars map[string]string) (env, *bytes.Buffer, *bytes.Buffer) {
@@ -24,7 +27,32 @@ func testEnv(vars map[string]string) (env, *bytes.Buffer, *bytes.Buffer) {
 
 var validClient = []string{"-gateway=gw.vpn.svc.cluster.local", "-dns-kubernetes=10.43.0.10", "-local-cidrs=10.0.0.0/8"}
 
+// stubClientLoop replaces the sidecar loop and returns where it leaves its config.
+func stubClientLoop(t *testing.T) **config.ResolvedClient {
+	t.Helper()
+	var got *config.ResolvedClient
+	old := runClientLoop
+	t.Cleanup(func() { runClientLoop = old })
+	runClientLoop = func(_ context.Context, r *config.ResolvedClient) error {
+		got = r
+		return errors.New("client loop ran")
+	}
+	return &got
+}
+
+func TestClientLoopGetsConfigAndVersion(t *testing.T) {
+	got := stubClientLoop(t)
+	e, _, errOut := testEnv(nil)
+	if code := run(context.Background(), append([]string{"client"}, validClient...), e); code != exitError {
+		t.Fatalf("exit code = %d\nstderr: %s", code, errOut)
+	}
+	if *got == nil || (*got).Version != version || (*got).Flags.GatewayName != "gw.vpn.svc.cluster.local" {
+		t.Errorf("the loop got %+v", *got)
+	}
+}
+
 func TestRun(t *testing.T) {
+	stubClientLoop(t)
 	tests := []struct {
 		name     string
 		args     []string
@@ -41,15 +69,15 @@ func TestRun(t *testing.T) {
 		{name: "subcommand help", args: []string{"client", "-h"}, wantCode: exitOK, wantErr: "-keepalive-misses"},
 		{name: "unknown flag", args: []string{"client", "-nope"}, wantCode: exitUsage, wantErr: "flag provided but not defined"},
 		{name: "client config error", args: []string{"client"}, wantCode: exitUsage, wantErr: "-gateway is required"},
-		{name: "client stub", args: append([]string{"client"}, validClient...), wantCode: exitError, wantErr: "not implemented"},
+		{name: "client runs", args: append([]string{"client"}, validClient...), wantCode: exitError, wantErr: "client loop ran"},
 		{name: "client from env", args: []string{"client"}, vars: map[string]string{
 			"GATEWAY": "gw.vpn.svc.cluster.local", "DNS_KUBERNETES": "10.43.0.10", "LOCAL_CIDRS": "10.0.0.0/8",
-		}, wantCode: exitError, wantErr: "not implemented"},
+		}, wantCode: exitError, wantErr: "client loop ran"},
 		{name: "invalid env", args: []string{"client"}, vars: map[string]string{"KEEPALIVE_MISSES": "x"}, wantCode: exitUsage, wantErr: "invalid $KEEPALIVE_MISSES"},
-		{name: "probe needs nothing else", args: []string{"client", "-probe"}, wantCode: exitError, wantErr: "not implemented"},
+		{name: "probe needs nothing else", args: []string{"client", "-probe"}, wantCode: exitError, wantErr: "has not built its tunnel yet"},
 		{name: "gateway config errors", args: []string{"gateway", "-exit=x"}, wantCode: exitUsage, wantErr: `-exit "x"`},
 		{name: "webhook config errors", args: []string{"webhook"}, wantCode: exitUsage, wantErr: "-image is required"},
-		{name: "verbosity", args: []string{"client", "-probe", "-v=4"}, wantCode: exitError, wantErr: "not implemented"},
+		{name: "verbosity", args: []string{"client", "-probe", "-v=4"}, wantCode: exitError, wantErr: "has not built its tunnel yet"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
