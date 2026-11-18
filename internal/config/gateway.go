@@ -78,6 +78,17 @@ type Gateway struct {
 	EvictStale    bool
 	EvictInterval time.Duration
 	WebhookURL    string
+	// WebhookCA is the PEM file that verifies the TLS certificate of -webhook-url.
+	WebhookCA string
+
+	// PodCIDRIPv6 and ServiceCIDRs only select the reverse DNS names that the
+	// Kubernetes DNS servers answer. The pod CIDR of IPv4 is -pod-cidr-ipv4.
+	PodCIDRIPv6  string
+	ServiceCIDRs List
+
+	// Kubeconfig is the client configuration of the API server, the in-cluster one if empty.
+	Kubeconfig   string
+	HealthListen string
 }
 
 // Register adds the flags to fs, with the defaults as values.
@@ -114,6 +125,13 @@ func (g *Gateway) Register(fs *flag.FlagSet) {
 	fs.BoolVar(&g.EvictStale, "evict-stale", true, "evict pods with a stale sidecar digest, one at a time")
 	fs.DurationVar(&g.EvictInterval, "evict-interval", 30*time.Second, "minimum time between two evictions")
 	fs.StringVar(&g.WebhookURL, "webhook-url", "", "https URL of the webhook Service, where the gateway reads the webhook digest")
+	fs.StringVar(&g.WebhookCA, "webhook-ca", "", "PEM file with the CA of the webhook certificate, required while -evict-stale is on")
+
+	fs.StringVar(&g.PodCIDRIPv6, "pod-cidr-ipv6", "", "cluster pod CIDR of IPv6, its reverse names are answered by -dns-kubernetes; optional")
+	fs.Var(&g.ServiceCIDRs, "service-cidr", "comma separated service CIDRs, their reverse names are answered by -dns-kubernetes; optional")
+
+	fs.StringVar(&g.Kubeconfig, "kubeconfig", "", "kubeconfig file for the API server, the in-cluster configuration if empty")
+	fs.StringVar(&g.HealthListen, "health-listen", DefaultHealthListen, "address to serve the plain HTTP /healthz and /readyz probes on")
 }
 
 // ForwardAllowEntry grants the pods of one ServiceAccount a set of ports.
@@ -158,6 +176,12 @@ type ResolvedGateway struct {
 	NAT         NAT
 
 	ForwardAllow []ForwardAllowEntry
+
+	// KubernetesReverse are the pod and service CIDRs whose reverse names the
+	// Kubernetes DNS servers answer.
+	KubernetesReverse []netip.Prefix
+	// HealthPort is the port of -health-listen. The gateway nftables accept it.
+	HealthPort uint16
 }
 
 // Validate checks the flags without touching the kernel.
@@ -203,6 +227,9 @@ func (g Gateway) Resolve() (*ResolvedGateway, error) {
 		if g.WebhookURL == "" {
 			errs.addf("-webhook-url is required while -evict-stale is on, set -evict-stale=false to only warn")
 		}
+		if g.WebhookCA == "" {
+			errs.addf("-webhook-ca is required while -evict-stale is on, set -evict-stale=false to only warn")
+		}
 	}
 	if g.WebhookURL != "" {
 		if u, err := url.Parse(g.WebhookURL); err != nil || u.Scheme != "https" || u.Hostname() == "" {
@@ -210,10 +237,39 @@ func (g Gateway) Resolve() (*ResolvedGateway, error) {
 		}
 	}
 
+	r.KubernetesReverse = g.resolveKubernetesReverse(&errs)
+	if len(r.KubernetesReverse) > 0 && len(r.DNSKubernetes) == 0 {
+		errs.addf("-dns-kubernetes is required while pod or service CIDRs are set")
+	}
+	if _, port, err := net.SplitHostPort(g.HealthListen); err != nil {
+		errs.addf("-health-listen %q: want [host]:port", g.HealthListen)
+	} else if r.HealthPort, err = parsePort(port); err != nil {
+		errs.addf("-health-listen %q: %w", g.HealthListen, err)
+	}
+
 	if err := errs.err(); err != nil {
 		return nil, err
 	}
 	return r, nil
+}
+
+// resolveKubernetesReverse returns the CIDRs of -pod-cidr-ipv4, -pod-cidr-ipv6 and
+// -service-cidr. -pod-cidr-ipv4 is checked by the Addressing.
+func (g Gateway) resolveKubernetesReverse(errs *errList) []netip.Prefix {
+	var out []netip.Prefix
+	if p, err := parsePrefix(g.PodCIDRIPv4); g.PodCIDRIPv4 != "" && err == nil {
+		out = append(out, p)
+	}
+	if g.PodCIDRIPv6 != "" {
+		if p, err := parsePrefix(g.PodCIDRIPv6); err != nil {
+			errs.addf("-pod-cidr-ipv6: %w", err)
+		} else if !p.Addr().Is6() {
+			errs.addf("-pod-cidr-ipv6 %s is not an IPv6 prefix", p)
+		} else {
+			out = append(out, p)
+		}
+	}
+	return append(out, parsePrefixes("service-cidr", g.ServiceCIDRs, errs)...)
 }
 
 func (g Gateway) resolveNamespaces(errs *errList) []string {

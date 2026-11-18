@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 // Package dns is the DNS forwarder of the gateway. It splits queries by name:
-// the local domains go to the kube-dns servers, everything else to the upstream
-// resolver. It answers the names of the routed pods and the reverse names of the
+// the local domains and the reverse names of the pod and service CIDRs go to the
+// kube-dns servers, everything else to the upstream resolver. It answers the names of the routed pods and the reverse names of the
 // tunnel prefixes itself and never forwards a name inside those zones, so tunnel
 // names do not leak. There is no cache.
 package dns
@@ -51,6 +51,10 @@ type Config struct {
 	// Kubernetes are the kube-dns servers of both families, tried in order. Port 0
 	// means 53. Required if LocalDomains is not empty.
 	Kubernetes []netip.AddrPort
+	// KubernetesReverse are the pod and service CIDRs whose reverse names go to
+	// Kubernetes. Reverse names of the tunnel prefixes are still answered here.
+	// Required: Kubernetes, if not empty.
+	KubernetesReverse []netip.Prefix
 	// Upstream resolves all other names. Port 0 means 53. Required.
 	Upstream netip.AddrPort
 	// Timeout is the time one server gets per query, DefaultTimeout if zero.
@@ -209,6 +213,7 @@ type handler struct {
 	ctx        context.Context
 	zones      *zones
 	local      []string
+	reverse    []netip.Prefix
 	kubernetes *pool
 	upstream   *pool
 }
@@ -239,9 +244,10 @@ func newHandler(ctx context.Context, cfg Config) (*handler, error) {
 	for _, d := range locals {
 		h.local = append(h.local, canonical(d))
 	}
-	if len(h.local) > 0 {
+	h.reverse = cfg.KubernetesReverse
+	if len(h.local) > 0 || len(h.reverse) > 0 {
 		if len(cfg.Kubernetes) == 0 {
-			return nil, errors.New("dns: Kubernetes is required with local domains")
+			return nil, errors.New("dns: Kubernetes is required with local domains or reverse CIDRs")
 		}
 		h.kubernetes = newPool(cfg.Kubernetes, cfg.Timeout)
 	}
@@ -257,6 +263,23 @@ func (h *handler) isLocal(name string) bool {
 	for _, d := range h.local {
 		if name == d || strings.HasSuffix(name, "."+d) {
 			return true
+		}
+	}
+	return false
+}
+
+// isKubernetesReverse reports whether name is a reverse name inside one of the
+// Kubernetes CIDRs. Only the names below the CIDR count, its parents go upstream.
+func (h *handler) isKubernetesReverse(name string) bool {
+	for _, p := range h.reverse {
+		f, suffix := addr.IPv4, "in-addr.arpa."
+		if p.Addr().Is6() {
+			f, suffix = addr.IPv6, "ip6.arpa."
+		}
+		if labels, ok := reverseLabels(name, suffix); ok {
+			if _, inside := classifyReverse(labels, f, p, name); inside {
+				return true
+			}
 		}
 	}
 	return false
@@ -296,7 +319,7 @@ func (h *handler) resolve(w dns.ResponseWriter, r *dns.Msg) (resp *dns.Msg, name
 	}
 
 	p := h.upstream
-	if q.Qclass == dns.ClassINET && h.isLocal(name) {
+	if q.Qclass == dns.ClassINET && (h.isLocal(name) || h.isKubernetesReverse(name)) {
 		p = h.kubernetes
 	}
 	_, isTCP := w.RemoteAddr().(*net.TCPAddr)
