@@ -163,6 +163,15 @@ func (SetMark) stmt() {}
 
 func (s SetMark) String() string { return "meta mark set " + string(s.From) + " map @" + s.Map }
 
+// ClearMark clears the bits of Mask in the packet mark.
+type ClearMark struct{ Mask uint32 }
+
+func (ClearMark) stmt() {}
+
+func (c ClearMark) String() string {
+	return fmt.Sprintf("meta mark set meta mark & 0x%08x", ^c.Mask)
+}
+
 // DNAT rewrites the destination. A zero Addr keeps the address, a zero Port keeps
 // the port.
 type DNAT struct {

@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -199,6 +200,11 @@ func TestRenderGatewayErrors(t *testing.T) {
 		},
 		"invalid peer scope": func(s *GatewaySpec) {
 			s.PeerTraffic.Groups = []PeerGroup{{Scope: "none", Name: "x"}}
+		},
+		"too many peer groups": func(s *GatewaySpec) {
+			for i := range maxPeerGroups + 1 {
+				s.PeerTraffic.Groups = append(s.PeerTraffic.Groups, PeerGroup{Scope: annot.ScopeNamespace, Name: strconv.Itoa(i)})
+			}
 		},
 		"conflicting map entries": func(s *GatewaySpec) {
 			s.PeerTraffic.Groups = []PeerGroup{

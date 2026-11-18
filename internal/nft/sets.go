@@ -26,7 +26,7 @@ func vPort(p uint16) val {
 func vIf(name string) val { return val{name, name} }
 
 func vMark(m uint32) val {
-	return val{strconv.FormatUint(uint64(m), 10), string(binary.BigEndian.AppendUint32(nil, m))}
+	return val{"0x" + fmt.Sprintf("%08x", m), string(binary.BigEndian.AppendUint32(nil, m))}
 }
 
 // entry is the key and, for a map, the data of one element.

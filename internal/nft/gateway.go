@@ -16,6 +16,16 @@ import (
 	"github.com/Ruakij/podexit/internal/tunnel"
 )
 
+// Peer groups are numbered in the high 16 bits of the packet mark, so a group mark
+// never equals the marks other software keeps in the low 16 bits (fwmark 51820 of
+// WireGuard, 0x4000 of kube-proxy). The rules clear the high bits again before a
+// packet leaves the forward chain. A gateway has at most maxPeerGroups groups.
+const (
+	groupMarkShift = 16
+	groupMarkMask  = uint32(0xffff) << groupMarkShift
+	maxPeerGroups  = 1<<16 - 1
+)
+
 // Set names of the gateway table.
 const (
 	setTunnelIfs   = "tunnel_ifs"
@@ -324,6 +334,9 @@ var scopes = []annot.Scope{annot.ScopeWorkload, annot.ScopeNamespace, annot.Scop
 // marks do not depend on the order the caller lists the groups in.
 func (g *gateway) groupMarks() ([]PeerGroup, error) {
 	groups := append([]PeerGroup(nil), g.s.PeerTraffic.Groups...)
+	if len(groups) > maxPeerGroups {
+		return nil, fmt.Errorf("%d peer groups, at most %d fit into the mark", len(groups), maxPeerGroups)
+	}
 	rank := func(sc annot.Scope) int {
 		for i, s := range scopes {
 			if s == sc {
@@ -355,7 +368,7 @@ func (g *gateway) peerSets(add func(Set, error) error) error {
 		maps := map[annot.Scope][]entry{}
 		var allow, explicit []entry
 		for i, gr := range groups {
-			mark := vMark(uint32(i + 1))
+			mark := vMark(uint32(i+1) << groupMarkShift)
 			for _, m := range gr.Members {
 				if addr.FamilyOf(m) == f {
 					maps[gr.Scope] = append(maps[gr.Scope], entry{key: []val{vAddr(m)}, data: &mark})
@@ -468,16 +481,23 @@ func (g *gateway) forward() Chain {
 
 // peerRules lets a source reach a destination if both are in a group of the same
 // scope (source mark from the group map, then the mark and destination in the
-// allow set) or the pair is listed.
+// allow set) or the pair is listed. The mark is cleared before the accept, and by
+// a rule after the group rules for a packet no group let through, so no group
+// mark stays on a packet that another table or the tunnel route lookup sees.
 func (g *gateway) peerRules() []Rule {
 	var out []Rule
 	for _, f := range addr.Families {
+		grouped := false
 		for _, sc := range scopes {
 			m := setPeerGroup + string(sc) + famDigit(f)
 			if g.hasSet(m) && g.hasSet(setPeerAllow+famDigit(f)) {
 				out = append(out, rule(fromTunnel, toTunnel, SetMark{From: saddr(f), Map: m},
-					In(setPeerAllow+famDigit(f), Mark, daddr(f)), Accept))
+					In(setPeerAllow+famDigit(f), Mark, daddr(f)), ClearMark{Mask: groupMarkMask}, Accept))
+				grouped = true
 			}
+		}
+		if grouped {
+			out = append(out, rule(fromTunnel, toTunnel, ClearMark{Mask: groupMarkMask}))
 		}
 		if p := setPeerPairs + famDigit(f); g.hasSet(p) {
 			out = append(out, rule(fromTunnel, toTunnel, In(p, saddr(f), daddr(f)), Accept))

@@ -10,7 +10,9 @@ import (
 	"net"
 	"net/netip"
 	"os/exec"
+	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -19,6 +21,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/Ruakij/podexit/internal/addr"
+	"github.com/Ruakij/podexit/internal/annot"
 	"github.com/Ruakij/podexit/internal/config"
 	"github.com/Ruakij/podexit/internal/tunnel"
 )
@@ -237,7 +240,7 @@ func TestApplyGatewayRulesDecode(t *testing.T) {
 		"@th,224,16 0x86dd ip saddr . @th,304,128 @vxlan_src6 accept",
 		"reject with icmpv6 admin-prohibited",
 		"meta mark set ip saddr map @peer_workload4",
-		"meta mark . ip daddr @peer_allow4 accept",
+		"meta mark . ip daddr @peer_allow4 meta mark set meta mark & 0x0000ffff accept",
 		"tcp flags & (syn | rst) == syn tcp option maxseg size set rt mtu",
 		"masquerade",
 	)
@@ -627,5 +630,56 @@ func TestGatewayInputChecksTunnelSource(t *testing.T) {
 	}
 	if !received(ctl) {
 		t.Error("without the table the foreign source must get through")
+	}
+}
+
+// The peer group lives in the packet mark while the rules decide. No group mark
+// may be left on a packet that passed, since later hooks and the route lookup of
+// the tunnel read the mark.
+func TestGatewayPeerTrafficLeavesNoMark(t *testing.T) {
+	gw, c1, c2 := newNetns(t, "gwmk"), newNetns(t, "c1mk"), newNetns(t, "c2mk")
+	for _, n := range []*netns{gw, c1, c2} {
+		n.noRPFilter()
+	}
+	gw.run("sysctl", "-qw", "net.ipv4.ip_forward=1")
+	for i, c := range []*netns{c1, c2} {
+		dev, tun, sub := []string{"pxa4", "pxb4"}[i], []string{"198.18.0.5", "198.18.1.9"}[i], "10.88."+strconv.Itoa(i)
+		gw.ip("link", "add", dev, "type", "veth", "peer", "name", "eth0", "netns", c.name)
+		gw.ip("addr", "add", sub+".1/24", "dev", dev)
+		gw.ip("link", "set", dev, "up")
+		gw.ip("route", "add", tun+"/32", "dev", dev)
+		c.ip("addr", "add", sub+".5/24", "dev", "eth0")
+		c.ip("addr", "add", tun+"/32", "dev", "eth0")
+		c.ip("link", "set", "eth0", "up")
+		c.ip("route", "add", "default", "via", sub+".1", "src", tun)
+	}
+	// A table of another program that counts the packets with a mark at the end of
+	// the forward path.
+	gw.run("nft", "add", "table", "inet", "other")
+	gw.run("nft", "add", "chain", "inet", "other", "post", "{ type filter hook postrouting priority 300; }")
+	gw.run("nft", "add", "rule", "inet", "other", "post", "ip", "daddr", "198.18.1.9", "meta", "mark", "!=", "0", "counter")
+	gw.run("nft", "add", "rule", "inet", "other", "post", "ip", "daddr", "198.18.1.9", "counter")
+
+	s := gatewaySpec()
+	s.NAT = config.NATNone
+	s.PeerTraffic = PeerTraffic{Groups: []PeerGroup{{
+		Scope: annot.ScopeNamespace, Name: "vpn",
+		Members:   []netip.Addr{a("198.18.0.5"), a("198.18.1.9")},
+		Receivers: []netip.Addr{a("198.18.0.5"), a("198.18.1.9")},
+	}}}
+	if err := ApplyGateway(gw.fd, s); err != nil {
+		t.Fatal(err)
+	}
+	pc := listen(t, c2, "198.18.1.9:9000")
+	if err := send(c1, "198.18.0.5", "198.18.1.9:9000", []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	if !received(pc) {
+		t.Fatal("peer traffic inside the group must pass")
+	}
+	text := gw.table("inet", "other")
+	if !regexp.MustCompile(`meta mark != 0x0+ counter packets 0 `).MatchString(text) ||
+		!regexp.MustCompile(`daddr 198\.18\.1\.9 counter packets 1 `).MatchString(text) {
+		t.Errorf("the packet carried a mark after the forward path or was not counted:\n%s", text)
 	}
 }
