@@ -578,3 +578,54 @@ func TestGatewayEstablishedFlowDoesNotFallThroughToPodInterface(t *testing.T) {
 		t.Error("without the table the packet must take the fallback route")
 	}
 }
+
+// Tunnel packets are accepted by the device of the peer and its tunnel address
+// only, so a pod cannot reach the control server with the address of another.
+func TestGatewayInputChecksTunnelSource(t *testing.T) {
+	gw, cl := newNetns(t, "gwin"), newNetns(t, "clin")
+	gw.noRPFilter()
+	cl.noRPFilter()
+	gw.ip("link", "add", "pxa4", "type", "veth", "peer", "name", "eth0", "netns", cl.name)
+	gw.ip("addr", "add", "10.88.0.1/24", "dev", "pxa4")
+	gw.ip("addr", "add", "198.19.0.1/32", "dev", "lo")
+	gw.ip("link", "set", "pxa4", "up")
+	gw.ip("route", "add", "198.18.0.0/16", "dev", "pxa4")
+	cl.ip("addr", "add", "10.88.0.5/24", "dev", "eth0")
+	cl.ip("addr", "add", "198.18.0.5/32", "dev", "eth0")
+	cl.ip("addr", "add", "198.18.0.77/32", "dev", "eth0")
+	cl.ip("link", "set", "eth0", "up")
+	cl.ip("route", "add", "198.19.0.1/32", "via", "10.88.0.1")
+
+	s := gatewaySpec()
+	if err := ApplyGateway(gw.fd, s); err != nil {
+		t.Fatal(err)
+	}
+	ctl := listen(t, gw, "198.19.0.1:4790")
+	dns := listen(t, gw, "198.19.0.1:5353")
+	for _, c := range []struct {
+		name, src, dst string
+		pc             net.PacketConn
+		want           bool
+	}{
+		{"control from the peer", "198.18.0.5", "198.19.0.1:4790", ctl, true},
+		{"dns from the peer", "198.18.0.5", "198.19.0.1:5353", dns, true},
+		{"control with a foreign source", "198.18.0.77", "198.19.0.1:4790", ctl, false},
+		{"dns with a foreign source", "198.18.0.77", "198.19.0.1:5353", dns, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if err := send(cl, c.src, c.dst, []byte("x")); err != nil {
+				t.Fatal(err)
+			}
+			if got := received(c.pc); got != c.want {
+				t.Errorf("received = %v, want %v", got, c.want)
+			}
+		})
+	}
+	gw.run("nft", "delete", "table", "inet", "podexit")
+	if err := send(cl, "198.18.0.77", "198.19.0.1:4790", []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	if !received(ctl) {
+		t.Error("without the table the foreign source must get through")
+	}
+}

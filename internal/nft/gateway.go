@@ -488,8 +488,16 @@ func (g *gateway) peerRules() []Rule {
 
 func (g *gateway) input() Chain {
 	c := Chain{Name: "input", Type: "filter", Hook: "input", Policy: "drop"}
+	c.Rules = append(c.Rules, rule(Is(IIfName, "lo"), Accept))
+	// A pod must not borrow the address of another one to reach the DNS forwarder
+	// or the control server. The vxlan driver has no device per peer: its inner
+	// source is checked against the outer source on the pod interface.
+	if g.l3 {
+		for _, f := range addr.Families {
+			c.Rules = append(c.Rules, rule(fromTunnel, NotIn(setTunnelSrc+famDigit(f), IIfName, saddr(f)), Drop))
+		}
+	}
 	c.Rules = append(c.Rules,
-		rule(Is(IIfName, "lo"), Accept),
 		rule(CTMatch{Key: "state", Flags: []string{"invalid"}}, Drop),
 		rule(CTMatch{Key: "state", Flags: []string{"established", "related"}}, Accept),
 	)
