@@ -166,8 +166,10 @@ func TestPodDeleteRemovesPeerAndFlushesConntrack(t *testing.T) {
 	}
 }
 
-// A pod that is shutting down loses its peer before the pod is gone.
-func TestTerminatingPodLosesPeer(t *testing.T) {
+// A terminating pod keeps its tunnel while its object exists with a non-terminal
+// phase, so a sidecar that runs through the grace period keeps its traffic. The
+// peer goes when the pod reaches a terminal phase or is deleted.
+func TestTerminatingPodKeepsPeerUntilTerminalOrDeleted(t *testing.T) {
 	cfg := testConfig(t)
 	dig := digestOf(cfg)
 	now := metav1.Now()
@@ -175,8 +177,28 @@ func TestTerminatingPodLosesPeer(t *testing.T) {
 		mkPod("a", "10.42.1.5", 0, withAnn(annot.KeyInjected, dig), func(p *corev1.Pod) { p.DeletionTimestamp = &now }),
 	)
 	r.reconcile(t)
+	if len(r.tun.peers) != 1 || len(r.fw.last(t).Peers) != 1 {
+		t.Fatalf("peers %v spec %v", r.tun.peers, r.fw.last(t).Peers)
+	}
+	if got := hello(r, "10.42.1.5"); got.Status != api.StatusOK {
+		t.Errorf("hello of the terminating pod: %+v", got)
+	}
+
+	pod, err := r.cs.CoreV1().Pods("vpn").Get(r.ctx, "a", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pod.Status.Phase = corev1.PodSucceeded
+	if _, err := r.cs.CoreV1().Pods("vpn").UpdateStatus(r.ctx, pod, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the terminal phase in the cache", func() bool {
+		ps, _ := r.a.watch.list()
+		return len(ps) == 1 && ps[0].Status.Phase == corev1.PodSucceeded
+	})
+	r.reconcile(t)
 	if len(r.tun.peers) != 0 || len(r.fw.last(t).Peers) != 0 {
-		t.Errorf("peers %v spec %v", r.tun.peers, r.fw.last(t).Peers)
+		t.Errorf("after the terminal phase: peers %v spec %v", r.tun.peers, r.fw.last(t).Peers)
 	}
 }
 

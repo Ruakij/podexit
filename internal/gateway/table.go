@@ -5,6 +5,7 @@ package gateway
 import (
 	"fmt"
 	"net/netip"
+	"slices"
 	"sort"
 
 	corev1 "k8s.io/api/core/v1"
@@ -88,14 +89,17 @@ func (t *Table) PeerByTunnel(a netip.Addr) (*Peer, bool) {
 
 func podKey(p *corev1.Pod) string { return p.Namespace + "/" + p.Name }
 
-// live reports whether the pod can have a working network: it runs on its own
-// network namespace and is not on its way out. The peer of a pod with a
-// deletionTimestamp goes away before the pod is deleted, so its address is free
-// before a replacement pod with the same IP appears.
-func live(p *corev1.Pod) bool {
-	return !p.Spec.HostNetwork && p.DeletionTimestamp == nil &&
+// routable reports whether the pod can have a working network: it runs on its own
+// network namespace and has not reached a terminal phase. A terminating pod stays
+// routable, since its containers may run through the grace period and its
+// sidecar must keep its tunnel until the pod object is gone or terminal.
+func routable(p *corev1.Pod) bool {
+	return !p.Spec.HostNetwork &&
 		p.Status.Phase != corev1.PodSucceeded && p.Status.Phase != corev1.PodFailed
 }
+
+// live is routable and not on its way out.
+func live(p *corev1.Pod) bool { return routable(p) && p.DeletionTimestamp == nil }
 
 // podIP returns the pod IP of family outer.
 func podIP(p *corev1.Pod, outer addr.Family) (netip.Addr, bool) {
@@ -133,13 +137,16 @@ func hasSidecar(p *corev1.Pod) bool {
 type claim struct {
 	peer *Peer
 	cand addr.Candidate
-	lost string
+	// dying is set for a terminating pod. It loses every collision against a pod
+	// that is not, since its IP may already belong to a new pod.
+	dying bool
+	lost  string
 }
 
 // BuildTable derives the peer table from pods. It is a pure function of its
 // arguments, so a rebuild from scratch gives the same table.
 //
-// A peer exists for every pod that is live, has a pod IP of the outer family and
+// A peer exists for every pod that is routable, has a pod IP of the outer family and
 // carries the sidecar. Two pods that want the same tunnel address (or have the same
 // pod IP) collide: the older keeps it and the other gets no peer at all, so it
 // stays locked. The problems list what the pod authors should hear about.
@@ -155,7 +162,7 @@ func BuildTable(cfg addr.Config, outer addr.Family, pods []*corev1.Pod) (*Table,
 	var problems []Problem
 	var claims []*claim
 	for _, pod := range sorted {
-		if !live(pod) {
+		if !routable(pod) {
 			continue
 		}
 		ip, ok := podIP(pod, outer)
@@ -171,7 +178,7 @@ func BuildTable(cfg addr.Config, outer addr.Family, pods []*corev1.Pod) (*Table,
 		if p == nil {
 			continue
 		}
-		claims = append(claims, &claim{peer: p, cand: addr.Candidate{
+		claims = append(claims, &claim{peer: p, dying: pod.DeletionTimestamp != nil, cand: addr.Candidate{
 			Key: p.Key, Created: pod.CreationTimestamp.Time, UID: string(pod.UID),
 		}})
 	}
@@ -260,16 +267,25 @@ func resolveCollisions(claims []*claim) []Problem {
 		}
 		sort.Slice(contested, func(i, j int) bool { return contested[i].Less(contested[j]) })
 		a := contested[0]
-		cands := make([]addr.Candidate, len(holders[a]))
-		for i, c := range holders[a] {
+		pool := holders[a]
+		if living := slices.DeleteFunc(slices.Clone(pool), func(c *claim) bool { return c.dying }); len(living) > 0 {
+			pool = living
+		}
+		cands := make([]addr.Candidate, len(pool))
+		for i, c := range pool {
 			cands[i] = c.cand
 		}
-		winner := holders[a][addr.Winner(cands)]
+		winner := pool[addr.Winner(cands)]
 		for _, c := range holders[a] {
 			if c == winner {
 				continue
 			}
 			c.lost = fmt.Sprintf("address %s is also used by the older pod %s, so this pod gets no tunnel", a, winner.peer.Key)
+			if c.dying {
+				// The pod is going away, a warning on it helps nobody.
+				c.lost = fmt.Sprintf("address %s is used by the pod %s", a, winner.peer.Key)
+				continue
+			}
 			problems = append(problems, Problem{c.peer.Pod, "AddressCollision", c.lost})
 		}
 	}

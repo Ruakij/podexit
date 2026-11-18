@@ -335,6 +335,19 @@ func (r *rig) reconcile(t *testing.T) {
 	}
 }
 
+// waitFor polls cond for up to five seconds.
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timeout waiting for %s", what)
+}
+
 // waitPods waits until the cache holds n pods.
 func (r *rig) waitPods(t *testing.T, n int) {
 	t.Helper()
