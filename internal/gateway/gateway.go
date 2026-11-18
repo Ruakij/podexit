@@ -441,8 +441,8 @@ func (a *Agent) tunnelMTU(linkMTU int, st exit.State) (int, error) {
 // IPv6 needs an MTU of 1280, so a smaller one makes the tunnel carry IPv4 only.
 // A carried family the exit cannot serve is withdrawn: the hello reply leaves it
 // out, so clients stop routing it into the tunnel and its traffic stays dropped.
-// If the exit serves none, nothing is withdrawn, since the forward policy drops
-// everything anyway and clients keep their tunnels for when the exit returns.
+// If the exit serves none, both are withdrawn, so no client works against a closed
+// exit and the rules drop every tunnel packet that does not leave through it.
 func (a *Agent) families(mtu int, st exit.State) (carried, avail []addr.Family) {
 	for _, f := range a.cfg.Addr.Active() {
 		if f == addr.IPv6 && mtu < tunnel.MinIPv6MTU {
@@ -451,15 +451,10 @@ func (a *Agent) families(mtu int, st exit.State) (carried, avail []addr.Family) 
 		}
 		carried = append(carried, f)
 	}
-	var usable []addr.Family
 	for _, f := range carried {
 		if st.Usable(f) {
-			usable = append(usable, f)
+			avail = append(avail, f)
 		}
-	}
-	avail = usable
-	if len(usable) == 0 {
-		avail = carried
 	}
 	for _, f := range carried {
 		if slices.Contains(avail, f) {

@@ -158,7 +158,7 @@ table inet podexit {
 		iifname @tunnel_ifs oifname @tunnel_ifs meta mark set ip6 saddr map @peer_cluster6 meta mark . ip6 daddr @peer_allow6 accept
 		iifname @tunnel_ifs oifname @tunnel_ifs ip6 saddr . ip6 daddr @peer_pairs6 accept
 		iifname @tunnel_ifs oifname @tunnel_ifs drop
-		ct state established,related accept
+		oifname @tunnel_ifs ct state established,related accept
 		iifname @tunnel_ifs oifname "tun0" accept
 		iifname @tunnel_ifs oifname "eth0" ip daddr @local4 accept
 		iifname @tunnel_ifs oifname "eth0" ip6 daddr @local6 accept

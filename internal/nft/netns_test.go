@@ -481,3 +481,100 @@ func TestApplyClientLock(t *testing.T) {
 	text := cl.table("inet", "podexit-client")
 	mustContain(t, text, "policy drop", "ip daddr @cluster4 accept", "ip6 daddr fe80::/10 accept")
 }
+
+// noRPFilter turns the reverse path filter off, so the lab routes are enough.
+func (n *netns) noRPFilter() {
+	n.t.Helper()
+	n.run("sysctl", "-qw", "net.ipv4.conf.all.rp_filter=0", "net.ipv4.conf.default.rp_filter=0")
+}
+
+// A flow that is established through the exit must not leave through the pod
+// interface when the route of the exit disappears.
+func TestGatewayEstablishedFlowDoesNotFallThroughToPodInterface(t *testing.T) {
+	gw, cl, inet, pod := newNetns(t, "gwest"), newNetns(t, "clest"), newNetns(t, "inest"), newNetns(t, "podest")
+	for _, n := range []*netns{gw, cl, inet, pod} {
+		n.noRPFilter()
+	}
+	gw.run("sysctl", "-qw", "net.ipv4.ip_forward=1")
+	// The client reaches the gateway over pxa4, the exit wg0 leads to the internet
+	// and eth0 to the pod network, where a fallback default route points.
+	pair := func(a *netns, devA, addrA string, b *netns, devB, addrB string) {
+		a.ip("link", "add", devA, "type", "veth", "peer", "name", devB, "netns", b.name)
+		a.ip("addr", "add", addrA, "dev", devA)
+		b.ip("addr", "add", addrB, "dev", devB)
+		a.ip("link", "set", devA, "up")
+		b.ip("link", "set", devB, "up")
+	}
+	pair(gw, "pxa4", "10.88.0.1/24", cl, "eth0", "10.88.0.5/24")
+	pair(gw, "wg0", "192.0.2.1/30", inet, "eth0", "192.0.2.2/30")
+	pair(gw, "eth0", "10.42.0.1/24", pod, "eth0", "10.42.0.99/24")
+	cl.ip("addr", "add", "198.18.0.5/32", "dev", "lo")
+	cl.ip("route", "add", "default", "via", "10.88.0.1", "src", "198.18.0.5")
+	gw.ip("route", "add", "198.18.0.5/32", "dev", "pxa4")
+	gw.ip("route", "add", "default", "via", "192.0.2.2", "dev", "wg0", "metric", "100")
+	gw.ip("route", "add", "default", "via", "10.42.0.99", "dev", "eth0", "metric", "200")
+	inet.ip("addr", "add", "203.0.113.9/32", "dev", "lo")
+	inet.ip("route", "add", "198.18.0.0/16", "via", "192.0.2.1")
+	pod.ip("addr", "add", "203.0.113.9/32", "dev", "lo")
+	pod.ip("route", "add", "198.18.0.0/16", "via", "10.42.0.1")
+
+	s := gatewaySpec()
+	s.ExitInterface, s.NAT = "wg0", config.NATNone
+	if err := ApplyGateway(gw.fd, s); err != nil {
+		t.Fatal(err)
+	}
+	server := listen(t, inet, "203.0.113.9:7000")
+	go func() {
+		buf := make([]byte, 64)
+		for {
+			n, from, err := server.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			_, _ = server.WriteTo(buf[:n], from)
+		}
+	}()
+	fallback := listen(t, pod, "203.0.113.9:7000")
+
+	var conn *net.UDPConn
+	cl.do(func() {
+		var err error
+		conn, err = net.DialUDP("udp", &net.UDPAddr{IP: net.ParseIP("198.18.0.5"), Port: 40000}, &net.UDPAddr{IP: net.ParseIP("203.0.113.9"), Port: 7000})
+		if err != nil {
+			t.Error(err)
+		}
+	})
+	if conn == nil {
+		return
+	}
+	defer func() { _ = conn.Close() }()
+	roundTrip := func() bool {
+		if _, err := conn.Write([]byte("x")); err != nil {
+			t.Fatal(err)
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+		_, err := conn.Read(make([]byte, 8))
+		return err == nil
+	}
+	if !roundTrip() {
+		t.Fatal("the flow through the exit must work")
+	}
+	if received(fallback) {
+		t.Fatal("nothing may reach the pod network while the exit route exists")
+	}
+
+	gw.ip("route", "del", "default", "dev", "wg0")
+	if roundTrip() {
+		t.Error("the established flow must not get an answer without the exit route")
+	}
+	if received(fallback) {
+		t.Error("the packet of the established flow left through the pod interface")
+	}
+
+	// A control: without the table of the gateway the same packet takes the fallback.
+	gw.run("nft", "delete", "table", "inet", "podexit")
+	_, _ = conn.Write([]byte("x"))
+	if !received(fallback) {
+		t.Error("without the table the packet must take the fallback route")
+	}
+}

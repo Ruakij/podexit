@@ -448,7 +448,10 @@ func (g *gateway) forward() Chain {
 	if !g.s.IPv6Available {
 		c.Rules = append(c.Rules, rule(fromTunnel, Is(NFProto, "ipv6"), Reject{Family: addr.IPv6}))
 	}
-	c.Rules = append(c.Rules, rule(est, Accept))
+	// Only replies toward the clients are accepted by state. A flow that leaves the
+	// tunnel is accepted by the exit and local rules below, so it cannot fall
+	// through to another interface when the route of the exit disappears.
+	c.Rules = append(c.Rules, rule(toTunnel, est, Accept))
 	c.Rules = append(c.Rules, rule(fromTunnel, Is(OIfName, g.exit), Accept))
 	if g.vpn {
 		for _, f := range addr.Families {

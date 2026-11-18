@@ -82,7 +82,7 @@ table inet podexit {
 		oifname @tunnel_ifs tcp flags & (syn | rst) == syn tcp option maxseg size set rt mtu
 		iifname @tunnel_ifs oifname @tunnel_ifs ct state established,related accept
 		iifname @tunnel_ifs oifname @tunnel_ifs drop
-		ct state established,related accept
+		oifname @tunnel_ifs ct state established,related accept
 		iifname @tunnel_ifs oifname "tun0" accept
 		iifname @tunnel_ifs oifname "eth0" ip daddr @local4 accept
 		iifname @tunnel_ifs oifname "eth0" ip6 daddr @local6 accept

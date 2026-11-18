@@ -265,11 +265,15 @@ func TestFamilyWithdrawal(t *testing.T) {
 		t.Errorf("IPv6 returned: %+v", got)
 	}
 
-	// Without any usable family nothing is withdrawn: the forward policy drops.
+	// Without any usable family both are withdrawn, so no client builds a tunnel
+	// into a closed exit.
 	r.ex.set(exitState(false, false, 1320))
 	r.reconcile(t)
-	if got := hello(r, "10.42.1.5"); len(got.Families) != 2 {
+	if got := hello(r, "10.42.1.5"); got.Status == api.StatusOK || len(got.Families) != 0 || r.fw.last(t).IPv6Available {
 		t.Errorf("no exit: %+v", got)
+	}
+	if e := r.a.handler.HandleEcho(tunnelAddr(t, cfg, "10.42.1.5", addr.IPv4), &api.Echo{}); len(e.Families) != 0 {
+		t.Errorf("echo families %v", e.Families)
 	}
 }
 
@@ -329,8 +333,8 @@ func TestExitMTUSurvivesAFlap(t *testing.T) {
 	down := exit.State{Interface: "wg0"}
 	r.ex.set(down)
 	r.reconcile(t)
-	if got := hello(r, "10.42.1.5"); got.MTU != 1320 {
-		t.Errorf("mtu %d after the interface vanished", got.MTU)
+	if got := r.a.handler.snap.Load().mtu; got != 1320 {
+		t.Errorf("mtu %d after the interface vanished", got)
 	}
 }
 
