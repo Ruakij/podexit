@@ -482,7 +482,7 @@ func TestApplyClientLock(t *testing.T) {
 		t.Error("the new gateway must be reachable after the reapply")
 	}
 	text := cl.table("inet", "podexit-client")
-	mustContain(t, text, "policy drop", "ip daddr @cluster4 accept", "ip6 daddr fe80::/10 accept")
+	mustContain(t, text, "policy drop", "ip daddr @cluster4 accept", "ip6 daddr @nd_dests accept")
 }
 
 // noRPFilter turns the reverse path filter off, so the lab routes are enough.
@@ -682,4 +682,174 @@ func TestGatewayPeerTrafficLeavesNoMark(t *testing.T) {
 		!regexp.MustCompile(`daddr 198\.18\.1\.9 counter packets 1 `).MatchString(text) {
 		t.Errorf("the packet carried a mark after the forward path or was not counted:\n%s", text)
 	}
+}
+
+// linkLocal returns the link-local address of dev.
+func (n *netns) linkLocal(dev string) string {
+	n.t.Helper()
+	for range 20 {
+		f := strings.Fields(n.run("ip", "-6", "-o", "addr", "show", "dev", dev, "scope", "link"))
+		for i, w := range f {
+			if w == "inet6" && i+1 < len(f) && !strings.Contains(n.run("ip", "-6", "-o", "addr", "show", "dev", dev, "tentative"), "inet6") {
+				addr, _, _ := strings.Cut(f[i+1], "/")
+				return addr
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	n.t.Fatalf("no link-local address on %s of %s", dev, n.name)
+	return ""
+}
+
+// The lock lets neighbour discovery through and nothing else toward a link-local
+// address of the pod interface, so a neighbor pod cannot be used outside the tunnel.
+func TestClientLockLinkLocal(t *testing.T) {
+	cl, nb := newNetns(t, "cllk"), newNetns(t, "nblk")
+	for _, n := range []*netns{cl, nb} {
+		n.run("sysctl", "-qw", "net.ipv6.conf.default.accept_dad=0")
+	}
+	pair(t, cl, nb, "fd00:42::1/64", "fd00:42::7/64")
+	cl.ip("link", "set", "eth0", "up")
+	nb.ip("link", "set", "eth0", "up")
+	nbLL := nb.linkLocal("eth0")
+
+	var ln net.Listener
+	var err error
+	nb.do(func() { ln, err = net.Listen("tcp6", "["+nbLL+"%eth0]:9000") })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+	dial := func() error {
+		var err error
+		cl.do(func() {
+			var c net.Conn
+			if c, err = net.DialTimeout("tcp6", "["+nbLL+"%eth0]:9000", 500*time.Millisecond); err == nil {
+				_ = c.Close()
+			}
+		})
+		return err
+	}
+	if err := dial(); err != nil {
+		t.Fatalf("without the lock the link-local connection must work: %v", err)
+	}
+
+	s := ClientSpec{
+		GatewayIPs:    []netip.Addr{a("fd00:42::7")},
+		ControlPort:   4790,
+		TunnelPorts:   []uint16{5555},
+		ClusterCIDRs:  []netip.Prefix{pf("fd00:43::/64")},
+		TunnelDevices: []string{"podexit6"},
+	}
+	if err := ApplyClient(cl.fd, s); err != nil {
+		t.Fatal(err)
+	}
+	if err := dial(); err == nil {
+		t.Error("TCP to a link-local address of the pod interface must be blocked")
+	}
+
+	// A cluster destination behind the neighbor needs the neighbor resolved: the
+	// solicitation goes to the solicited-node multicast address.
+	cl.ip("-6", "route", "add", "fd00:43::/64", "via", nbLL, "dev", "eth0")
+	cl.ip("-6", "neigh", "flush", "dev", "eth0")
+	if err := send(cl, "", "[fd00:43::9]:9", []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if out := cl.run("ip", "-6", "neigh", "show", "to", nbLL, "dev", "eth0"); !strings.Contains(out, "lladdr") || strings.Contains(out, "FAILED") || strings.Contains(out, "INCOMPLETE") {
+		t.Errorf("neighbour discovery must work through the lock, got %q", out)
+	}
+}
+
+// sendProto sends a raw IP packet of the protocol from src to dst.
+func sendProto(from *netns, src, dst string, proto string) error {
+	var err error
+	from.do(func() {
+		var c *net.IPConn
+		if c, err = net.DialIP("ip4:"+proto, &net.IPAddr{IP: net.ParseIP(src)}, &net.IPAddr{IP: net.ParseIP(dst)}); err != nil {
+			return
+		}
+		defer func() { _ = c.Close() }()
+		_, err = c.Write(make([]byte, 40))
+	})
+	return err
+}
+
+// Only the gateway may send tunnel packets to the client: the tunnel device
+// accepts every packet that reaches its port or protocol.
+func TestClientInputAcceptsTunnelPacketsOfTheGatewayOnly(t *testing.T) {
+	cl, other := newNetns(t, "clin"), newNetns(t, "othin")
+	pair(t, cl, other, "10.42.0.1/24", "10.42.0.7/24", "10.42.0.77/24")
+	cl.ip("link", "set", "eth0", "up")
+	other.ip("link", "set", "eth0", "up")
+	s := ClientSpec{
+		GatewayIPs:      []netip.Addr{a("10.42.0.7")},
+		ControlPort:     4790,
+		TunnelPorts:     []uint16{4789},
+		TunnelProtocols: []uint8{4},
+		ClusterCIDRs:    []netip.Prefix{pf("10.42.0.0/16")},
+		TunnelDevices:   []string{"podexit4"},
+	}
+	if err := ApplyClient(cl.fd, s); err != nil {
+		t.Fatal(err)
+	}
+	vx := listen(t, cl, "10.42.0.1:4789")
+	plain := listen(t, cl, "10.42.0.1:5000")
+	var raw *net.IPConn
+	var err error
+	cl.do(func() { raw, err = net.ListenIP("ip4:4", &net.IPAddr{IP: net.ParseIP("10.42.0.1")}) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = raw.Close() }()
+	gotRaw := func() bool {
+		_ = raw.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+		_, _, err := raw.ReadFrom(make([]byte, 128))
+		return err == nil
+	}
+
+	for _, c := range []struct {
+		name, src string
+		port      string
+		pc        net.PacketConn
+		want      bool
+	}{
+		{"vxlan port from the gateway", "10.42.0.7", "4789", vx, true},
+		{"vxlan port from another pod", "10.42.0.77", "4789", vx, false},
+		{"another port from another pod", "10.42.0.77", "5000", plain, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if err := send(other, c.src, "10.42.0.1:"+c.port, []byte("x")); err != nil {
+				t.Fatal(err)
+			}
+			if got := received(c.pc); got != c.want {
+				t.Errorf("received = %v, want %v", got, c.want)
+			}
+		})
+	}
+	t.Run("ipip from the gateway", func(t *testing.T) {
+		if err := sendProto(other, "10.42.0.7", "10.42.0.1", "4"); err != nil {
+			t.Fatal(err)
+		}
+		if !gotRaw() {
+			t.Error("protocol 4 from the gateway must be delivered")
+		}
+	})
+	t.Run("ipip from another pod", func(t *testing.T) {
+		if err := sendProto(other, "10.42.0.77", "10.42.0.1", "4"); err != nil {
+			t.Fatal(err)
+		}
+		if gotRaw() {
+			t.Error("protocol 4 from another pod must be dropped")
+		}
+	})
 }
