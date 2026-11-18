@@ -203,10 +203,11 @@ type Agent struct {
 	ready   atomic.Bool
 
 	// The fields below belong to the reconcile.
-	setup     *setupKey
-	exitMTU   int
-	reported  map[problemKey]string
-	prevAvail map[addr.Family]string
+	setup      *setupKey
+	exitServes bool
+	exitMTU    int
+	reported   map[problemKey]string
+	prevAvail  map[addr.Family]string
 }
 
 // setupKey is what SetupGateway depends on. A change runs it again and re-adds
@@ -390,11 +391,19 @@ func (a *Agent) loop(ctx context.Context) {
 		if err := a.reconcile(); err != nil {
 			klog.ErrorS(err, "reconcile failed, retrying", "after", a.opts.Retry)
 			retry = time.After(a.opts.Retry)
-			continue
 		}
-		if !a.ready.Swap(true) {
-			klog.InfoS("gateway ready")
-		}
+	}
+}
+
+// setReady publishes the readiness and logs its changes.
+func (a *Agent) setReady(ready bool, why string) {
+	if a.ready.Swap(ready) == ready {
+		return
+	}
+	if ready {
+		klog.InfoS("gateway ready")
+	} else {
+		klog.InfoS("gateway not ready", "reason", why)
 	}
 }
 
@@ -518,10 +527,28 @@ func (a *Agent) gatewayAddrs(fams []addr.Family) api.Addrs {
 	return out
 }
 
-// reconcile makes the system equal to the pods and the exit. The order keeps
+// reconcile runs one pass and sets the readiness from it: the gateway is ready
+// while the last pass succeeded and, in vpn mode, the exit serves a family. A
+// failed pass or a closed exit takes it out of the Service endpoints, since its
+// clients are locked or would lose their traffic.
+func (a *Agent) reconcile() error {
+	a.exitServes = true
+	err := a.apply()
+	switch {
+	case err != nil:
+		a.setReady(false, "the last reconcile failed: "+err.Error())
+	case !a.exitServes:
+		a.setReady(false, "the exit serves no family")
+	default:
+		a.setReady(true, "")
+	}
+	return err
+}
+
+// apply makes the system equal to the pods and the exit. The order keeps
 // traffic whole: a peer is added before the firewall admits it and the snapshot
 // answers its hello, and removed after both stopped mentioning it.
-func (a *Agent) reconcile() error {
+func (a *Agent) apply() error {
 	cfg := a.cfg
 	link, err := a.deps.Pod.Info()
 	if err != nil {
@@ -540,6 +567,7 @@ func (a *Agent) reconcile() error {
 	if len(carried) == 0 {
 		return errors.New("no tunnel family is left")
 	}
+	a.exitServes = cfg.Exit != config.ExitVPN || len(avail) > 0
 
 	pods, err := a.watch.list()
 	if err != nil {

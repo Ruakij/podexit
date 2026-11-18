@@ -338,6 +338,65 @@ func TestExitMTUSurvivesAFlap(t *testing.T) {
 	}
 }
 
+// Ready follows the last pass and the exit: a failed pass or a vpn exit that
+// serves no family is not ready, and it recovers with the next good pass.
+func TestReadinessFollowsReconcileAndExit(t *testing.T) {
+	cfg := testConfig(t)
+	r := newRig(t, cfg, mkPod("a", "10.42.1.5", 0, withAnn(annot.KeyInjected, digestOf(cfg))))
+	if r.a.ready.Load() {
+		t.Fatal("ready before the first pass")
+	}
+	r.reconcile(t)
+	if !r.a.ready.Load() {
+		t.Fatal("not ready after a good pass")
+	}
+
+	r.tun.peersErr = context.DeadlineExceeded
+	if err := r.a.reconcile(); err == nil {
+		t.Fatal("no error")
+	}
+	if r.a.ready.Load() {
+		t.Error("ready after a failed pass")
+	}
+	r.tun.peersErr = nil
+	r.reconcile(t)
+	if !r.a.ready.Load() {
+		t.Error("not ready after the repair")
+	}
+
+	r.ex.set(exit.State{Interface: "wg0"})
+	r.reconcile(t)
+	if r.a.ready.Load() {
+		t.Error("ready while the exit interface is missing")
+	}
+	r.ex.set(exitState(false, true, 1400))
+	r.reconcile(t)
+	if !r.a.ready.Load() {
+		t.Error("not ready while one family is usable")
+	}
+	r.ex.set(exitState(false, false, 1400))
+	r.reconcile(t)
+	if r.a.ready.Load() {
+		t.Error("ready while the exit has no usable family")
+	}
+	r.ex.set(exitState(true, true, 1400))
+	r.reconcile(t)
+	if !r.a.ready.Load() {
+		t.Error("not ready after the exit returned")
+	}
+}
+
+// Direct mode has no VPN interface, so the exit state does not gate readiness.
+func TestDirectModeIsReadyWithoutExitFamilies(t *testing.T) {
+	cfg := testConfig(t, "-exit=direct", "-vpn-interface=", "-vpn-endpoints=", "-vpn-ports=", "-dns-upstream=1.1.1.1")
+	r := newRig(t, cfg, mkPod("a", "10.42.1.5", 0, withAnn(annot.KeyInjected, digestOf(cfg))))
+	r.ex.set(exit.State{})
+	r.reconcile(t)
+	if !r.a.ready.Load() {
+		t.Error("not ready in direct mode")
+	}
+}
+
 func TestFailedAddKeepsThePodOutOfTheFirewall(t *testing.T) {
 	cfg := testConfig(t)
 	dig := digestOf(cfg)
