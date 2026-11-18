@@ -113,24 +113,40 @@ func NewLab(t testing.TB) *Lab {
 		v4, v6 netip.Addr
 	}{{l.G, GatewayPod4, GatewayPod6}, {l.C, ClientPod4, ClientPod6}, {l.X, ForeignPod4, ForeignPod6}}
 	for _, p := range pods {
-		peer := "p-" + p.ns.Name
-		veth := &netlink.Veth{
-			LinkAttrs:     netlink.LinkAttrs{Name: "eth0", MTU: LinkMTU},
-			PeerName:      peer,
-			PeerNamespace: netlink.NsFd(int(l.sw.Fd)),
-		}
-		must(t, "add veth", p.ns.H.LinkAdd(veth))
-		port, err := l.sw.H.LinkByName(peer)
-		must(t, "find bridge port", err)
-		must(t, "enslave port", l.sw.H.LinkSetMaster(port, br))
-		must(t, "port up", l.sw.H.LinkSetUp(port))
-		eth, err := p.ns.H.LinkByName("eth0")
-		must(t, "find eth0", err)
-		must(t, "eth0 up", p.ns.H.LinkSetUp(eth))
-		must(t, "add IPv4", p.ns.H.AddrAdd(eth, &netlink.Addr{IPNet: &net.IPNet{IP: p.v4.AsSlice(), Mask: net.CIDRMask(24, 32)}}))
-		must(t, "add IPv6", p.ns.H.AddrAdd(eth, &netlink.Addr{IPNet: &net.IPNet{IP: p.v6.AsSlice(), Mask: net.CIDRMask(64, 128)}, Flags: unix.IFA_F_NODAD}))
+		l.attach(t, p.ns, p.v4, p.v6)
 	}
 	return l
+}
+
+// AddPod adds a pod with the addresses v4 and v6 to the segment.
+func (l *Lab) AddPod(t testing.TB, name string, v4, v6 netip.Addr) *NS {
+	t.Helper()
+	n := NewNS(t, name)
+	l.attach(t, n, v4, v6)
+	return n
+}
+
+// attach connects n to the bridge with eth0 and the addresses v4 and v6.
+func (l *Lab) attach(t testing.TB, n *NS, v4, v6 netip.Addr) {
+	t.Helper()
+	br, err := l.sw.H.LinkByName("br0")
+	must(t, "find bridge", err)
+	peer := "p-" + n.Name
+	veth := &netlink.Veth{
+		LinkAttrs:     netlink.LinkAttrs{Name: "eth0", MTU: LinkMTU},
+		PeerName:      peer,
+		PeerNamespace: netlink.NsFd(int(l.sw.Fd)),
+	}
+	must(t, "add veth", n.H.LinkAdd(veth))
+	port, err := l.sw.H.LinkByName(peer)
+	must(t, "find bridge port", err)
+	must(t, "enslave port", l.sw.H.LinkSetMaster(port, br))
+	must(t, "port up", l.sw.H.LinkSetUp(port))
+	eth, err := n.H.LinkByName("eth0")
+	must(t, "find eth0", err)
+	must(t, "eth0 up", n.H.LinkSetUp(eth))
+	must(t, "add IPv4", n.H.AddrAdd(eth, &netlink.Addr{IPNet: &net.IPNet{IP: v4.AsSlice(), Mask: net.CIDRMask(24, 32)}}))
+	must(t, "add IPv6", n.H.AddrAdd(eth, &netlink.Addr{IPNet: &net.IPNet{IP: v6.AsSlice(), Mask: net.CIDRMask(64, 128)}, Flags: unix.IFA_F_NODAD}))
 }
 
 // Pod returns the pod IP of n, IPv4 if v4 is set.
