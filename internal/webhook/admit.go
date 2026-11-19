@@ -8,6 +8,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"strings"
 
 	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -126,6 +127,10 @@ func (s *server) decide(req *admissionv1.AdmissionRequest) (*corev1.Pod, decisio
 		return &pod, deny(http.StatusForbidden,
 			"pods with hostNetwork cannot be routed through the gateway, and namespace %s is routed", req.Namespace)
 	}
+	if msg := privilegedContainer(&pod); msg != "" {
+		return &pod, deny(http.StatusForbidden,
+			"%s, and namespace %s is routed: a container that can change the network of the pod can lift the leak lock of the sidecar", msg, req.Namespace)
+	}
 	if _, err := annot.Parse(pod.Annotations, s.inject.Addr); err != nil {
 		return &pod, deny(http.StatusUnprocessableEntity, "invalid podexit annotations: %v", err)
 	}
@@ -137,6 +142,52 @@ func (s *server) decide(req *admissionv1.AdmissionRequest) (*corev1.Pod, decisio
 		patch = nil
 	}
 	return &pod, decision{allowed: true, patch: patch}
+}
+
+// privilegedContainer describes the first container of a routed pod that is
+// privileged or adds a capability that rewrites the network stack, or returns "".
+// Such a container can remove the leak lock of the sidecar. The webhook replaces
+// an init container named like the sidecar, so that one is not checked.
+func privilegedContainer(pod *corev1.Pod) string {
+	check := func(kind string, c *corev1.Container) string {
+		sc := c.SecurityContext
+		if sc == nil {
+			return ""
+		}
+		if sc.Privileged != nil && *sc.Privileged {
+			return fmt.Sprintf("%s %q is privileged", kind, c.Name)
+		}
+		if sc.Capabilities != nil {
+			for _, cp := range sc.Capabilities.Add {
+				// ALL includes both.
+				switch strings.ToUpper(string(cp)) {
+				case "NET_ADMIN", "SYS_ADMIN", "ALL":
+					return fmt.Sprintf("%s %q adds the capability %s", kind, c.Name, cp)
+				}
+			}
+		}
+		return ""
+	}
+	for i := range pod.Spec.InitContainers {
+		c := &pod.Spec.InitContainers[i]
+		if c.Name == inject.ContainerName {
+			continue
+		}
+		if m := check("init container", c); m != "" {
+			return m
+		}
+	}
+	for i := range pod.Spec.Containers {
+		if m := check("container", &pod.Spec.Containers[i]); m != "" {
+			return m
+		}
+	}
+	for i := range pod.Spec.EphemeralContainers {
+		if m := check("ephemeral container", (*corev1.Container)(&pod.Spec.EphemeralContainers[i].EphemeralContainerCommon)); m != "" {
+			return m
+		}
+	}
+	return ""
 }
 
 func logAdmission(req *admissionv1.AdmissionRequest, pod *corev1.Pod, d decision) {
