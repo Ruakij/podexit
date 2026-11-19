@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
 	clienttesting "k8s.io/client-go/testing"
 
@@ -80,6 +81,65 @@ func TestEvictsOnlyWhenTheWebhookAgrees(t *testing.T) {
 	// The oldest stale pod with a controller goes first, one per call.
 	if got := evictions(r); !reflect.DeepEqual(got, []string{"old-stale"}) {
 		t.Errorf("evicted %v", got)
+	}
+}
+
+// A stale pod created after the webhook rendered the current digest was not
+// mutated, so admission does not reach it. Evicting it only recreates it stale.
+func TestNoEvictionInANamespaceThatBypassesAdmission(t *testing.T) {
+	cfg := testConfig(t, "-routed-namespaces=vpn,other")
+	dig := digestOf(cfg)
+	inNS := func(ns string) podOpt { return func(p *corev1.Pod) { p.Namespace = ns } }
+	r := newRig(t, cfg,
+		// Created before the webhook had the digest: legitimately stale.
+		mkPod("old-stale", "10.42.1.7", 1, withAnn(annot.KeyInjected, "0000"), withController("ReplicaSet", "x"), inNS("other")),
+		mkPod("bypassed", "10.42.1.6", 5, withAnn(annot.KeyInjected, "0000"), withController("ReplicaSet", "x"), inNS("vpn")),
+		mkPod("older-in-vpn", "10.42.1.8", 1, withAnn(annot.KeyInjected, "0000"), withController("ReplicaSet", "x"), inNS("vpn")),
+		mkPod("current", "10.42.1.5", 0, withAnn(annot.KeyInjected, dig), withController("ReplicaSet", "x"), inNS("vpn")),
+	)
+	r.a.deps.Digest = func(context.Context) (string, error) { return dig, nil }
+	r.a.now = func() time.Time { return epoch.Add(3 * time.Minute) }
+
+	r.a.evictOne(r.ctx)
+	r.a.evictOne(r.ctx)
+	// The namespace "other" is fine, the namespace "vpn" is skipped as a whole,
+	// even for the stale pod that is older than the digest.
+	if got := evictions(r); !reflect.DeepEqual(got, []string{"old-stale", "old-stale"}) {
+		t.Errorf("evicted %v", got)
+	}
+	if !r.a.bypassed["vpn"] || r.a.bypassed["other"] {
+		t.Errorf("bypassed %v", r.a.bypassed)
+	}
+}
+
+// The digest time restarts when the webhook leaves the digest, so a webhook that
+// returns with it has to be seen again before a pod counts as bypassed.
+func TestBypassGuardNeedsTheWebhookOnTheCurrentDigest(t *testing.T) {
+	var answer string
+	r := staleRig(t, func(context.Context) (string, error) { return answer, nil })
+	now := epoch.Add(3 * time.Minute)
+	r.a.now = func() time.Time { return now }
+
+	answer = "0000"
+	r.a.evictOne(r.ctx)
+	if !r.a.digestSince.IsZero() || len(evictions(r)) != 0 {
+		t.Fatalf("since %v evictions %v with an old webhook", r.a.digestSince, evictions(r))
+	}
+	answer = r.a.digest
+	r.a.evictOne(r.ctx)
+	if !r.a.digestSince.Equal(now) {
+		t.Errorf("since %v, want %v", r.a.digestSince, now)
+	}
+	// young-stale (5 min) is newer than the digest, old-stale is not: the namespace is
+	// skipped.
+	if got := evictions(r); len(got) != 0 {
+		t.Errorf("evicted %v in a namespace with a bypassed pod", got)
+	}
+	// Later evictions keep the first time, not the latest.
+	now = now.Add(time.Hour)
+	r.a.evictOne(r.ctx)
+	if !r.a.digestSince.Equal(epoch.Add(3 * time.Minute)) {
+		t.Errorf("since moved to %v", r.a.digestSince)
 	}
 }
 
