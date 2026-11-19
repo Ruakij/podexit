@@ -6,6 +6,8 @@
 package annot
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -30,10 +32,14 @@ const (
 	KeyFamilies = Prefix + "families"
 	// KeyInjected is the render digest, set by the webhook.
 	KeyInjected = Prefix + "injected"
+	// KeyAdmitted is the Hash of the pod author annotations at admission, set by the
+	// webhook. The gateway honours static addresses and peers only while the
+	// annotations still hash to it.
+	KeyAdmitted = Prefix + "admitted"
 )
 
 var knownKeys = map[string]bool{
-	KeyPorts: true, KeyIPv4: true, KeyIPv6: true, KeyPeers: true, KeyFamilies: true, KeyInjected: true,
+	KeyPorts: true, KeyIPv4: true, KeyIPv6: true, KeyPeers: true, KeyFamilies: true, KeyInjected: true, KeyAdmitted: true,
 }
 
 // maxInjected bounds the length of the digest value, which is hex.
@@ -52,6 +58,8 @@ type Annotations struct {
 	Peers Peers
 	// Injected is the digest the webhook stamped, empty if none.
 	Injected string
+	// Admitted is the annotation hash the webhook stamped, empty if none.
+	Admitted string
 }
 
 // Routes reports whether the pod routes inner family f.
@@ -157,8 +165,36 @@ func Parse(annotations map[string]string, cfg addr.Config) (Annotations, error) 
 			out.Injected = v
 		}
 	}
+	if v, ok := annotations[KeyAdmitted]; ok {
+		if v == "" || len(v) > maxInjected {
+			fail(KeyAdmitted, fmt.Errorf("must be 1 to %d bytes", maxInjected))
+		} else {
+			out.Admitted = v
+		}
+	}
 	return out, errors.Join(errs...)
 }
+
+// Hash digests the annotations a pod author sets: every key under Prefix except the
+// two the webhook stamps. Key and value are length prefixed, so no two sets share
+// a hash by concatenation.
+func Hash(annotations map[string]string) string {
+	keys := make([]string, 0, len(annotations))
+	for k := range annotations {
+		if strings.HasPrefix(k, Prefix) && k != KeyInjected && k != KeyAdmitted {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	h := sha256.New()
+	for _, k := range keys {
+		fmt.Fprintf(h, "%d:%s=%d:%s\n", len(k), k, len(annotations[k]), annotations[k])
+	}
+	return hex.EncodeToString(h.Sum(nil))[:hashLength]
+}
+
+// hashLength is the number of hex characters of a Hash, 128 bits.
+const hashLength = 32
 
 // parseFamilies parses "ipv4", "ipv6" or "ipv4,ipv6" in any order.
 func parseFamilies(s string, cfg addr.Config) ([]addr.Family, error) {

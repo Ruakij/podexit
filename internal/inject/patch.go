@@ -101,12 +101,18 @@ func dnsOps(c Config, pod *corev1.Pod, namespace string) []Operation {
 }
 
 func annotationOps(c Config, pod *corev1.Pod) []Operation {
-	digest := Digest(c)
+	want := map[string]string{
+		annot.KeyInjected: Digest(c),
+		annot.KeyAdmitted: annot.Hash(pod.Annotations),
+	}
 	if pod.Annotations == nil {
-		return []Operation{{Op: "add", Path: "/metadata/annotations", Value: map[string]string{annot.KeyInjected: digest}}}
+		return []Operation{{Op: "add", Path: "/metadata/annotations", Value: want}}
 	}
-	if pod.Annotations[annot.KeyInjected] == digest {
-		return nil
+	var ops []Operation
+	for _, k := range []string{annot.KeyInjected, annot.KeyAdmitted} {
+		if pod.Annotations[k] != want[k] {
+			ops = append(ops, Operation{Op: "add", Path: "/metadata/annotations/" + escapePointer(k), Value: want[k]})
+		}
 	}
-	return []Operation{{Op: "add", Path: "/metadata/annotations/" + escapePointer(annot.KeyInjected), Value: digest}}
+	return ops
 }

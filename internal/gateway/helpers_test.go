@@ -21,6 +21,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/Ruakij/podexit/internal/addr"
+	"github.com/Ruakij/podexit/internal/annot"
 	"github.com/Ruakij/podexit/internal/api"
 	"github.com/Ruakij/podexit/internal/config"
 	"github.com/Ruakij/podexit/internal/exit"
@@ -79,6 +80,8 @@ func mkPod(name, ip string, age int, opts ...podOpt) *corev1.Pod {
 	for _, o := range opts {
 		o(p)
 	}
+	// The webhook stamps the hash of the annotations at admission.
+	p.Annotations[annot.KeyAdmitted] = annot.Hash(p.Annotations)
 	return p
 }
 

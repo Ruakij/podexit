@@ -196,6 +196,46 @@ func TestBuildTableFamiliesAndStaticAddresses(t *testing.T) {
 	}
 }
 
+// An annotation that changed after admission, or a pod without the stamp, loses
+// its static address and its peers. The pod keeps a tunnel at the derived address.
+func TestAnnotationsChangedAfterAdmissionAreIgnored(t *testing.T) {
+	cfg := testConfig(t, "-peer-traffic=namespace")
+	first, _, _ := cfg.Addr.StaticRange(addr.IPv4)
+	changed := mkPod("changed", "10.42.1.5", 0, withAnn(annot.KeyIPv4, first.String()), withAnn(annot.KeyPeers, "workload"))
+	changed.Annotations[annot.KeyPeers] = "cluster"
+	unstamped := mkPod("unstamped", "10.42.1.6", 1, withAnn(annot.KeyIPv4, first.String()))
+	delete(unstamped.Annotations, annot.KeyAdmitted)
+	late := mkPod("late", "10.42.1.7", 2)
+	late.Annotations[annot.KeyIPv4] = first.String()
+	plain := mkPod("plain", "10.42.1.8", 3)
+	delete(plain.Annotations, annot.KeyAdmitted)
+	intact := mkPod("intact", "10.42.1.9", 4, withAnn(annot.KeyIPv4, first.String()))
+	// Only the stamp of intact matches, so it is the one that keeps the static address.
+	tbl, problems := BuildTable(cfg.Addr, addr.IPv4, []*corev1.Pod{changed, unstamped, late, plain, intact})
+	byKey := map[string]*Peer{}
+	for _, p := range tbl.Peers {
+		byKey[p.Key] = p
+	}
+	if p := byKey["vpn/intact"]; p == nil || p.IPv4 != first {
+		t.Errorf("intact: %+v", p)
+	}
+	for _, name := range []string{"changed", "unstamped", "late"} {
+		p := byKey["vpn/"+name]
+		if p == nil || p.IPv4 == first || !p.Ann.Peers.IsZero() || p.Ann.IPv4.IsValid() {
+			t.Errorf("%s keeps what was not admitted: %+v", name, p)
+		}
+		if got := reasons(problems, "vpn/"+name); !reflect.DeepEqual(got, []string{"AnnotationChanged"}) {
+			t.Errorf("problems of %s: %v", name, got)
+		}
+	}
+	if got := reasons(problems, "vpn/plain"); len(got) != 0 {
+		t.Errorf("a pod without annotations needs no finding: %v", got)
+	}
+	if p := byKey["vpn/plain"]; p == nil {
+		t.Error("a pod without a stamp and annotations has no peer")
+	}
+}
+
 func TestPeerGroupsByScope(t *testing.T) {
 	cfg := testConfig(t, "-peer-traffic=workload")
 	rs := func(name string) podOpt { return withController("ReplicaSet", name) }

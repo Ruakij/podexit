@@ -78,5 +78,10 @@
     "op": "add",
     "path": "/metadata/annotations/podexit.ruakij.github.io~1injected",
     "value": "09265259d0893c78"
+  },
+  {
+    "op": "add",
+    "path": "/metadata/annotations/podexit.ruakij.github.io~1admitted",
+    "value": "e3b0c44298fc1c149afbf4c8996fb924"
   }
 ]

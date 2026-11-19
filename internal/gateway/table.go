@@ -209,6 +209,9 @@ func newPeer(cfg addr.Config, pod *corev1.Pod, ip netip.Addr) (*Peer, []Problem)
 		// the closed choice: no forwards, no peers.
 		problems = append(problems, Problem{pod, "InvalidAnnotation", err.Error()})
 	}
+	if pr := distrust(&ann, pod); pr != nil {
+		problems = append(problems, *pr)
+	}
 	p := &Peer{Pod: pod, Key: podKey(pod), PodIP: ip, Ann: ann}
 	for _, f := range cfg.Active() {
 		if !ann.Routes(f) {
@@ -237,6 +240,22 @@ func newPeer(cfg addr.Config, pod *corev1.Pod, ip netip.Addr) (*Peer, []Problem)
 		return nil, problems
 	}
 	return p, problems
+}
+
+// distrust drops the parts of ann that a pod author could use to take over an
+// address or open the pod to peers: the static addresses and the peers. They only
+// count while the annotations still hash to the stamp of the webhook, so an
+// annotation changed after admission leaves the pod at its derived address with
+// the default peer scope. It returns the finding, nil if nothing was dropped.
+func distrust(ann *annot.Annotations, pod *corev1.Pod) *Problem {
+	if !ann.IPv4.IsValid() && !ann.IPv6.IsValid() && ann.Peers.IsZero() {
+		return nil
+	}
+	if ann.Admitted != "" && ann.Admitted == annot.Hash(pod.Annotations) {
+		return nil
+	}
+	ann.IPv4, ann.IPv6, ann.Peers = netip.Addr{}, netip.Addr{}, annot.Peers{}
+	return &Problem{pod, "AnnotationChanged", "the podexit annotations differ from the ones the webhook admitted (or carry no admission stamp), so the static addresses and the peers are ignored: recreate the pod to apply them"}
 }
 
 // resolveCollisions marks the claims that lose an address. A claim that loses

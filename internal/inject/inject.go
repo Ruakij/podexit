@@ -168,6 +168,7 @@ func Apply(c Config, pod *corev1.Pod, namespace string) (*corev1.Pod, error) {
 	if out.Annotations == nil {
 		out.Annotations = map[string]string{}
 	}
+	out.Annotations[annot.KeyAdmitted] = annot.Hash(out.Annotations)
 	out.Annotations[annot.KeyInjected] = Digest(c)
 	return out, nil
 }
