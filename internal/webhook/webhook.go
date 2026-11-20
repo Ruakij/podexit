@@ -43,9 +43,10 @@ type DigestResponse struct {
 }
 
 type server struct {
-	inject     inject.Config
-	namespaces map[string]bool
-	certs      *certReloader
+	inject         inject.Config
+	namespaces     map[string]bool
+	certs          *certReloader
+	denyPrivileged bool
 }
 
 func newServer(cfg *config.ResolvedWebhook) (*server, error) {
@@ -62,8 +63,9 @@ func newServer(cfg *config.ResolvedWebhook) (*server, error) {
 		return nil, errors.New("webhook: image is empty")
 	}
 	s := &server{
-		inject:     ic,
-		namespaces: map[string]bool{},
+		denyPrivileged: cfg.Flags.DenyPrivileged,
+		inject:         ic,
+		namespaces:     map[string]bool{},
 		certs: &certReloader{
 			certFile: filepath.Join(cfg.Flags.TLSDir, certFile),
 			keyFile:  filepath.Join(cfg.Flags.TLSDir, keyFile),

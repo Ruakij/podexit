@@ -410,7 +410,13 @@ func TestWebhook(t *testing.T) {
 	if err != nil || !r.Addr.Has(addr.IPv4) || r.Flags.Listen != ":8443" || r.Flags.HealthListen != ":8081" || r.Flags.TLSDir != "/etc/podexit/tls" {
 		t.Fatalf("got %+v, %v", r, err)
 	}
+	if !r.Flags.DenyPrivileged {
+		t.Error("-deny-privileged is not on by default")
+	}
 	extra := func(a ...string) []string { return append(append([]string(nil), valid...), a...) }
+	if r, err := parseWebhook(t, extra("-deny-privileged=false")...).Resolve(); err != nil || r.Flags.DenyPrivileged {
+		t.Errorf("-deny-privileged=false: %+v, %v", r, err)
+	}
 	for name, tt := range map[string]struct {
 		args []string
 		want string

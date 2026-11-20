@@ -127,7 +127,7 @@ func (s *server) decide(req *admissionv1.AdmissionRequest) (*corev1.Pod, decisio
 		return &pod, deny(http.StatusForbidden,
 			"pods with hostNetwork cannot be routed through the gateway, and namespace %s is routed", req.Namespace)
 	}
-	if msg := privilegedContainer(&pod); msg != "" {
+	if msg := privilegedContainer(&pod); s.denyPrivileged && msg != "" {
 		return &pod, deny(http.StatusForbidden,
 			"%s, and namespace %s is routed: a container that can change the network of the pod can lift the leak lock of the sidecar", msg, req.Namespace)
 	}
@@ -146,9 +146,12 @@ func (s *server) decide(req *admissionv1.AdmissionRequest) (*corev1.Pod, decisio
 
 // privilegedContainer describes the first container of a routed pod that is
 // privileged or adds a capability that rewrites the network stack, or returns "".
-// Such a container can remove the leak lock of the sidecar. The webhook replaces
-// an init container named like the sidecar, so that one is not checked.
+// Such a container can remove the leak lock of the sidecar. With a shared process
+// namespace, SYS_PTRACE reaches the sidecar as well, which holds NET_ADMIN. The
+// webhook replaces an init container named like the sidecar, so that one is not
+// checked.
 func privilegedContainer(pod *corev1.Pod) string {
+	shared := pod.Spec.ShareProcessNamespace != nil && *pod.Spec.ShareProcessNamespace
 	check := func(kind string, c *corev1.Container) string {
 		sc := c.SecurityContext
 		if sc == nil {
@@ -159,10 +162,15 @@ func privilegedContainer(pod *corev1.Pod) string {
 		}
 		if sc.Capabilities != nil {
 			for _, cp := range sc.Capabilities.Add {
-				// ALL includes both.
-				switch strings.ToUpper(string(cp)) {
+				// The runtime accepts the name with or without CAP_ in any case.
+				// ALL includes every capability.
+				switch strings.TrimPrefix(strings.ToUpper(string(cp)), "CAP_") {
 				case "NET_ADMIN", "SYS_ADMIN", "ALL":
 					return fmt.Sprintf("%s %q adds the capability %s", kind, c.Name, cp)
+				case "SYS_PTRACE":
+					if shared {
+						return fmt.Sprintf("%s %q adds the capability %s in a pod with shareProcessNamespace", kind, c.Name, cp)
+					}
 				}
 			}
 		}

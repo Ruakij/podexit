@@ -34,6 +34,9 @@ type Webhook struct {
 	Listen string
 	// HealthListen serves /healthz and /readyz over plain HTTP for the kubelet.
 	HealthListen string
+	// DenyPrivileged rejects pods of routed namespaces that hold a container able to
+	// lift the leak lock. It is no part of the client digest.
+	DenyPrivileged bool
 }
 
 // Register adds the flags to fs, with the defaults as values.
@@ -44,6 +47,7 @@ func (w *Webhook) Register(fs *flag.FlagSet) {
 	fs.StringVar(&w.Image, "image", "", "image of the injected client container, required")
 	fs.StringVar(&w.TLSDir, "tls-dir", DefaultTLSDir, "directory with tls.crt and tls.key, reloaded on change")
 	fs.StringVar(&w.Listen, "listen", DefaultWebhookListen, "address to serve HTTPS on")
+	fs.BoolVar(&w.DenyPrivileged, "deny-privileged", true, "reject pods of routed namespaces with a privileged container or one that adds NET_ADMIN, SYS_ADMIN, ALL or (with a shared process namespace) SYS_PTRACE, which can lift the leak lock. Off leaves the NetworkPolicy as the only guard")
 	fs.StringVar(&w.HealthListen, "health-listen", DefaultHealthListen, "address to serve the plain HTTP /healthz and /readyz probes on")
 }
 
