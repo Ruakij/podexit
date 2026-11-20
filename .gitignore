@@ -8,3 +8,5 @@
 !.helmignore
 !.vscode/
 !.golangci.yml
+core.[0-9]*
+core
