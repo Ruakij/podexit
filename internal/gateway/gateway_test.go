@@ -4,9 +4,11 @@ package gateway
 
 import (
 	"context"
+	"errors"
 	"net/netip"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -430,6 +432,9 @@ func TestFailedAddKeepsThePodOutOfTheFirewall(t *testing.T) {
 	if err := r.a.reconcile(); err == nil {
 		t.Fatal("a failed AddPeer is not reported")
 	}
+	if !r.a.ready.Load() {
+		t.Error("one pod without a tunnel takes the gateway out of the Service")
+	}
 	if got := len(r.fw.last(t).Peers); got != 1 {
 		t.Errorf("nft peers %d, want only the pod with a tunnel", got)
 	}
@@ -441,6 +446,68 @@ func TestFailedAddKeepsThePodOutOfTheFirewall(t *testing.T) {
 	r.reconcile(t)
 	if got := hello(r, "10.42.2.6"); got.Status != api.StatusOK {
 		t.Errorf("after the repair: %+v", got)
+	}
+}
+
+// Only a failure of the gateway as a whole takes it out of the Service. The error
+// of a single pod is retried, and the pods that work keep their tunnels.
+func TestReadinessCountsOnlyGlobalFailures(t *testing.T) {
+	cfg := testConfig(t)
+	dig := digestOf(cfg)
+	r := newRig(t, cfg,
+		mkPod("a", "10.42.1.5", 0, withAnn(annot.KeyInjected, dig)),
+		mkPod("b", "10.42.2.6", 1, withAnn(annot.KeyInjected, dig)),
+	)
+	r.reconcile(t)
+	if !r.a.ready.Load() {
+		t.Fatal("not ready after a good pass")
+	}
+
+	// The tunnel of a pod that goes away cannot be removed, and neither can its
+	// conntrack entries be flushed.
+	if err := r.cs.CoreV1().Pods("vpn").Delete(r.ctx, "b", metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the deletion in the cache", func() bool {
+		ps, _ := r.a.watch.list()
+		return len(ps) == 1
+	})
+	r.tun.failRemove[netip.MustParseAddr("10.42.2.6")] = true
+	if err := r.a.reconcile(); err == nil || !strings.Contains(err.Error(), "remove the tunnel of 10.42.2.6") {
+		t.Fatalf("a failed RemovePeer: %v", err)
+	}
+	if !r.a.ready.Load() {
+		t.Error("a tunnel that cannot be removed takes the gateway out of the Service")
+	}
+	delete(r.tun.failRemove, netip.MustParseAddr("10.42.2.6"))
+	r.rt.flushErr = errors.New("flush refused")
+	if err := r.a.reconcile(); err == nil || !strings.Contains(err.Error(), "flush the conntrack entries") {
+		t.Fatalf("a failed flush: %v", err)
+	}
+	if !r.a.ready.Load() {
+		t.Error("a failed conntrack flush takes the gateway out of the Service")
+	}
+	r.rt.flushErr = nil
+
+	// A failure of the gateway as a whole does.
+	r.fw.err = errors.New("nft refused")
+	if err := r.a.reconcile(); err == nil {
+		t.Fatal("a failed nft apply is not reported")
+	}
+	if r.a.ready.Load() {
+		t.Error("ready after a failed nft apply")
+	}
+	r.fw.err = nil
+	r.reconcile(t)
+	if !r.a.ready.Load() {
+		t.Fatal("not ready after the repair")
+	}
+	r.rt.reconcileErr = errors.New("netlink refused")
+	if err := r.a.reconcile(); err == nil {
+		t.Fatal("a failed route reconcile is not reported")
+	}
+	if r.a.ready.Load() {
+		t.Error("ready after a failed route reconcile")
 	}
 }
 
