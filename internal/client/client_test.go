@@ -58,6 +58,8 @@ type setupCall struct {
 	driver string
 	cfg    tunnel.ClientConfig
 	gw     tunnel.Peer
+	// lock is the last lock spec applied when the driver was called, nil if none.
+	lock *nft.ClientSpec
 }
 
 type fakeHost struct {
@@ -112,7 +114,11 @@ func (h *fakeHost) SetupTunnel(driver string, cfg tunnel.ClientConfig, gw tunnel
 	if h.setupErr != nil {
 		return nil, h.setupErr
 	}
-	h.setups = append(h.setups, setupCall{driver, cfg, gw})
+	call := setupCall{driver: driver, cfg: cfg, gw: gw}
+	if len(h.locks) > 0 {
+		call.lock = &h.locks[len(h.locks)-1]
+	}
+	h.setups = append(h.setups, call)
 	out := map[addr.Family]string{}
 	for _, f := range cfg.Families {
 		out[f] = h.devices[f]
@@ -490,6 +496,29 @@ func TestIPIPOpensTheProtocols(t *testing.T) {
 	got := h.host.lastLock()
 	if !slices.Equal(got.TunnelProtocols, []uint8{4, 41}) || len(got.TunnelPorts) != 0 {
 		t.Errorf("lock = %+v", got)
+	}
+}
+
+// The lock carries the tunnel ports of the reply before the driver binds them, on
+// the first build and on a reconfigure alike.
+func TestLockOpensThePortsBeforeTheDriverBinds(t *testing.T) {
+	h := newHarness(t)
+	h.start()
+	waitFor(t, "ready", h.ready)
+	n := h.host.setupCount()
+	h.gw.update(func(g *fakeGateway) {
+		g.reply.InstanceID, g.reply.ParamsDigest = "inst-2", "digest-2"
+		g.reply.Ports = []api.Port{{Family: addr.IPv4, Proto: "udp", Number: 6001}, {Family: addr.IPv6, Proto: "udp", Number: 6002}}
+	})
+	waitFor(t, "a second setup", func() bool { return h.host.setupCount() > n })
+
+	h.host.mu.Lock()
+	defer h.host.mu.Unlock()
+	if first := h.host.setups[0]; first.lock == nil || !slices.Equal(first.lock.TunnelPorts, []uint16{5555, 5556}) {
+		t.Errorf("lock at the first setup: %+v", first.lock)
+	}
+	if again := h.host.setups[n]; again.lock == nil || !slices.Equal(again.lock.TunnelPorts, []uint16{6001, 6002}) {
+		t.Errorf("lock at the setup after the change: %+v", again.lock)
 	}
 }
 
