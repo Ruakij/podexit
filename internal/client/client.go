@@ -72,7 +72,7 @@ type deps struct {
 	resolve func(ctx context.Context, name string, servers []netip.Addr) ([]netip.Addr, error)
 	// echo sends one echo to the gateway tunnel address gw from the tunnel
 	// address self.
-	echo func(ctx context.Context, gw, self netip.Addr, seq uint64) (*api.EchoReply, error)
+	echo func(ctx context.Context, gw, self netip.Addr, seq uint64, nonce, instanceID string) (*api.EchoReply, error)
 
 	readyFile   string
 	controlPort uint16
@@ -96,9 +96,9 @@ func newDeps(h host) deps {
 	return d
 }
 
-func (d deps) echoOverTunnel(ctx context.Context, gw, self netip.Addr, seq uint64) (*api.EchoReply, error) {
+func (d deps) echoOverTunnel(ctx context.Context, gw, self netip.Addr, seq uint64, nonce, instanceID string) (*api.EchoReply, error) {
 	return control.Echo(ctx, netip.AddrPortFrom(gw, d.controlPort), seq,
-		control.WithLocalAddr(self), control.WithTimeout(echoTimeout), control.WithRetries(echoRetries))
+		control.WithLocalAddr(self), control.WithNonce(nonce, instanceID), control.WithTimeout(echoTimeout), control.WithRetries(echoRetries))
 }
 
 // session is the tunnel one successful hello built.
@@ -456,7 +456,7 @@ func (c *client) echoRound(ctx context.Context, s *session) ([]*api.EchoReply, e
 	var out []*api.EchoReply
 	for _, f := range s.families {
 		c.seq++
-		r, err := c.d.echo(ctx, s.gwTunnel[f], s.selfTunnel[f], c.seq)
+		r, err := c.d.echo(ctx, s.gwTunnel[f], s.selfTunnel[f], c.seq, s.reply.Nonce, s.reply.InstanceID)
 		if err != nil {
 			return nil, fmt.Errorf("echo over the tunnel, %s: %w", f, err)
 		}

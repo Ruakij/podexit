@@ -262,6 +262,50 @@ func TestEchoOnlyOverTheTunnel(t *testing.T) {
 	}
 }
 
+// The hello reply carries a nonce that every echo reply repeats. It differs per
+// pod and, with another key, per gateway process, and is stable across reconciles,
+// so no table of nonces is needed.
+func TestNonceBindsHelloAndEcho(t *testing.T) {
+	cfg := testConfig(t)
+	dig := digestOf(cfg)
+	pods := []*corev1.Pod{
+		mkPod("a", "10.42.1.5", 0, withAnn(annot.KeyInjected, dig)),
+		mkPod("b", "10.42.2.6", 1, withAnn(annot.KeyInjected, dig)),
+	}
+	r := newRig(t, cfg, pods...)
+	r.reconcile(t)
+	a, b := hello(r, "10.42.1.5"), hello(r, "10.42.2.6")
+	if len(a.Nonce) != 2*api.NonceBytes || a.Nonce == b.Nonce {
+		t.Fatalf("nonces %q and %q", a.Nonce, b.Nonce)
+	}
+	for _, f := range []addr.Family{addr.IPv4, addr.IPv6} {
+		if e := r.a.handler.HandleEcho(tunnelAddr(t, cfg, "10.42.1.5", f), &api.Echo{}); e == nil || e.Nonce != a.Nonce {
+			t.Errorf("echo reply over %s: %+v, want nonce %s", f, e, a.Nonce)
+		}
+	}
+	if e := r.a.handler.HandleEcho(tunnelAddr(t, cfg, "10.42.2.6", addr.IPv4), &api.Echo{}); e == nil || e.Nonce != b.Nonce {
+		t.Errorf("echo reply of the other pod: %+v, want nonce %s", e, b.Nonce)
+	}
+	// A new reconcile keeps the nonce.
+	r.a.kick()
+	r.reconcile(t)
+	if got := hello(r, "10.42.1.5"); got.Nonce != a.Nonce {
+		t.Errorf("nonce after a reconcile %s, want %s", got.Nonce, a.Nonce)
+	}
+
+	// Another process of the gateway has another key, hence another nonce.
+	r2 := newRig(t, cfg, pods...)
+	r2.a.opts.NonceKey = []byte("another key of the gateway start")
+	r2.reconcile(t)
+	if got := hello(r2, "10.42.1.5"); got.Nonce == a.Nonce {
+		t.Error("two gateway processes hand out the same nonce")
+	}
+	// A hello reply without status ok carries none.
+	if got := hello(r, "10.42.9.9"); got.Nonce != "" {
+		t.Errorf("nonce for an unknown pod: %+v", got)
+	}
+}
+
 // A family the exit cannot serve is withdrawn from the replies and the firewall,
 // and returns with the exit. The parameters digest stays, so no client rebuilds.
 func TestFamilyWithdrawal(t *testing.T) {

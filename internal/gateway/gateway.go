@@ -123,6 +123,10 @@ type Options struct {
 	Interval time.Duration
 	// InstanceID identifies this agent start, random if empty.
 	InstanceID string
+	// NonceKey keys the per-peer nonces of the control protocol, random if empty.
+	// It stays in memory, so a restarted gateway hands out other nonces and every
+	// client says hello again.
+	NonceKey []byte
 }
 
 func (o Options) withDefaults() Options {
@@ -139,6 +143,10 @@ func (o Options) withDefaults() Options {
 		var b [8]byte
 		_, _ = rand.Read(b[:])
 		o.InstanceID = hex.EncodeToString(b[:])
+	}
+	if len(o.NonceKey) == 0 {
+		o.NonceKey = make([]byte, 32)
+		_, _ = rand.Read(o.NonceKey)
 	}
 	return o
 }
@@ -643,7 +651,7 @@ func (a *Agent) apply() (soft []error, err error) {
 	}
 
 	base := snapshot{
-		instance: a.opts.InstanceID, version: cfg.Version,
+		instance: a.opts.InstanceID, version: cfg.Version, nonceKey: a.opts.NonceKey,
 		driver: cfg.Flags.TunnelDriver, outer: cfg.OuterFamily,
 		mtu: mtu, gateway: gw, avail: avail,
 		dns: dnsAddrs(gw),

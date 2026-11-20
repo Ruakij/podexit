@@ -29,8 +29,11 @@ func okReply() *HelloReply {
 		GatewayVersion: "1.0.0",
 		InstanceID:     "7d1c0a3e",
 		ParamsDigest:   "0123456789abcdef",
+		Nonce:          testNonce,
 	}
 }
+
+const testNonce = "00112233445566778899aabbccddeeff"
 
 func TestRoundTrip(t *testing.T) {
 	msgs := []Message{
@@ -40,7 +43,7 @@ func TestRoundTrip(t *testing.T) {
 		&HelloReply{Status: StatusCollision, Message: "198.19.0.20 is held by vpn/other", InstanceID: "x"},
 		&HelloReply{Status: StatusStale, InstanceID: "x"},
 		&Echo{Seq: 7},
-		&EchoReply{Seq: 7, InstanceID: "x", ParamsDigest: "d", Families: []addr.Family{addr.IPv4}},
+		&EchoReply{Seq: 7, InstanceID: "x", ParamsDigest: "d", Nonce: testNonce, Families: []addr.Family{addr.IPv4}},
 	}
 	for _, m := range msgs {
 		t.Run(string(m.MessageType()), func(t *testing.T) {
@@ -90,7 +93,7 @@ func TestHelloReplyWire(t *testing.T) {
 		`"gateway":{"ipv4":"198.19.0.1","ipv6":"fd00:172:16::1"},"driver":"fou",` +
 		`"ports":[{"family":"ipv4","proto":"udp","port":5555},{"family":"ipv6","proto":"udp","port":5556}],` +
 		`"outer":"ipv4","families":["ipv4","ipv6"],"mtu":1292,"dns":["198.19.0.1","fd00:172:16::1"],` +
-		`"gatewayVersion":"1.0.0","instanceId":"7d1c0a3e","paramsDigest":"0123456789abcdef"}`
+		`"gatewayVersion":"1.0.0","instanceId":"7d1c0a3e","paramsDigest":"0123456789abcdef","nonce":"` + testNonce + `"}`
 	if string(b) != want {
 		t.Errorf("wire format changed\n got %s\nwant %s", b, want)
 	}
@@ -154,6 +157,9 @@ func TestMarshalErrors(t *testing.T) {
 		{"empty hello", &Hello{}, "clientVersion"},
 		{"hello reply without status", &HelloReply{InstanceID: "x"}, "invalid status"},
 		{"echo reply without instance", &EchoReply{}, "instanceId"},
+		{"echo reply without nonce", &EchoReply{InstanceID: "x"}, "nonce is missing"},
+		{"hello reply without nonce", func() Message { r := okReply(); r.Nonce = ""; return r }(), "nonce is missing"},
+		{"bad nonce", &EchoReply{InstanceID: "x", Nonce: "zz"}, "nonce must be"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -174,6 +180,9 @@ func TestUnmarshalErrors(t *testing.T) {
 		{"not json", `hello`, "decoding header"},
 		{"empty", ``, "decoding header"},
 		{"version too new", `{"v":2,"type":"echo","seq":1}`, "unsupported protocol version 2"},
+		{"echo reply without nonce", `{"v":1,"type":"echo-reply","seq":1,"instanceId":"x","paramsDigest":"d","families":["ipv4"]}`, "nonce is missing"},
+		{"short nonce", `{"v":1,"type":"echo-reply","seq":1,"instanceId":"x","paramsDigest":"d","nonce":"0011","families":["ipv4"]}`, "nonce must be 16 bytes"},
+		{"uppercase nonce", `{"v":1,"type":"echo-reply","seq":1,"instanceId":"x","paramsDigest":"d","nonce":"00112233445566778899AABBCCDDEEFF","families":["ipv4"]}`, "nonce must be 16 bytes"},
 		{"version zero", `{"type":"echo","seq":1}`, "unsupported protocol version 0"},
 		{"unknown type", `{"v":1,"type":"bye"}`, "unknown message type"},
 		{"unknown field", `{"v":1,"type":"echo","seq":1,"extra":true}`, "unknown field"},
@@ -228,5 +237,11 @@ func TestMaxDatagramFitsIPv6MinimumMTU(t *testing.T) {
 	b, _ := Marshal(okReply())
 	if len(b) > MaxDatagram/2 {
 		t.Errorf("a normal reply uses %d of %d bytes", len(b), MaxDatagram)
+	}
+}
+
+func TestHelloReplyWithoutOKNeedsNoNonce(t *testing.T) {
+	if _, err := Marshal(&HelloReply{Status: StatusCollision, InstanceID: "x"}); err != nil {
+		t.Error(err)
 	}
 }
