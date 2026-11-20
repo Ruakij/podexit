@@ -475,6 +475,9 @@ func TestDigestEndpoint(t *testing.T) {
 	if want := inject.Digest(s.inject); got.Digest != want || want == "" {
 		t.Errorf("digest = %q, want %q", got.Digest, want)
 	}
+	if got.Since.IsZero() || !got.Since.Equal(s.since) || got.Since != got.Since.Truncate(time.Second) {
+		t.Errorf("since = %v, want the start of the server %v at second resolution", got.Since, s.since)
+	}
 	// The stamp on an injected pod is the digest the endpoint serves.
 	var review admissionv1.AdmissionReview
 	if err := json.Unmarshal(post(t, s.handler(), request(t, "allowed")).Body.Bytes(), &review); err != nil {

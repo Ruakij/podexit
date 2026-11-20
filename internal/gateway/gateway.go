@@ -202,11 +202,9 @@ type Agent struct {
 	trigger chan struct{}
 	ready   atomic.Bool
 
-	// now is the clock of the eviction guard.
-	now func() time.Time
-	// The fields below belong to the eviction loop.
-	digestSince time.Time
-	bypassed    map[string]bool
+	// bypassed is the state of the eviction guard that was last logged. It belongs
+	// to the eviction loop.
+	bypassed map[string]bool
 
 	// The fields below belong to the reconcile.
 	setup      *setupKey
@@ -236,7 +234,6 @@ func newAgent(cfg *config.ResolvedGateway, deps Deps, opts Options) (*Agent, err
 		handler:   &handler{instance: opts.InstanceID, version: cfg.Version},
 		dir:       &directory{},
 		trigger:   make(chan struct{}, 1),
-		now:       time.Now,
 		bypassed:  map[string]bool{},
 		reported:  map[problemKey]string{},
 		prevAvail: map[addr.Family]string{},
