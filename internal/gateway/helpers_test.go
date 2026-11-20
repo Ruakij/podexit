@@ -74,8 +74,9 @@ func mkPod(name, ip string, age int, opts ...podOpt) *corev1.Pod {
 			CreationTimestamp: metav1.NewTime(epoch.Add(time.Duration(age) * time.Minute)),
 			Annotations:       map[string]string{},
 		},
-		Spec:   corev1.PodSpec{InitContainers: []corev1.Container{{Name: inject.ContainerName}}},
-		Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: ip, PodIPs: []corev1.PodIP{{IP: ip}}},
+		Spec: corev1.PodSpec{InitContainers: []corev1.Container{{Name: inject.ContainerName}}},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: ip, PodIPs: []corev1.PodIP{{IP: ip}},
+			InitContainerStatuses: []corev1.ContainerStatus{{Name: inject.ContainerName, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}}},
 	}
 	for _, o := range opts {
 		o(p)
@@ -94,7 +95,12 @@ func withController(kind, name string) podOpt {
 	}
 }
 
-func noSidecar(p *corev1.Pod) { p.Spec.InitContainers = nil }
+func noSidecar(p *corev1.Pod) { p.Spec.InitContainers, p.Status.InitContainerStatuses = nil, nil }
+
+// sidecarStopped marks the podexit client of the pod as terminated.
+func sidecarStopped(p *corev1.Pod) {
+	p.Status.InitContainerStatuses = []corev1.ContainerStatus{{Name: inject.ContainerName, State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{}}}}
+}
 
 // callLog orders the calls of all fakes.
 type callLog struct {
