@@ -17,11 +17,23 @@ const (
 	clientCluster  = "cluster"
 	clientTunnels  = "tunnel_ifs"
 	clientPorts    = "ports"
+	clientTunPorts = "tunnel_ports"
+	clientND       = "nd_dests"
 )
+
+// ndDests are the destinations of neighbour and router discovery: link-local
+// unicast, the solicited-node multicast range, all nodes and all routers.
+var ndDests = []netip.Prefix{
+	netip.MustParsePrefix("fe80::/10"),
+	netip.MustParsePrefix("ff02::1:ff00:0/104"),
+	netip.MustParsePrefix("ff02::1/128"),
+	netip.MustParsePrefix("ff02::2/128"),
+}
 
 // RenderClient turns a spec into the leak lock, the rule set of table inet
 // podexit-client. Output and forward drop everything the rules do not allow. The
-// table has no input chain, so the lock never blocks what reaches the pod.
+// input chain accepts by default and only drops tunnel packets that do not come
+// from a gateway, so the lock never blocks what else reaches the pod.
 func RenderClient(s ClientSpec) (Ruleset, error) {
 	pod := s.PodInterface
 	if pod == "" {
@@ -87,6 +99,18 @@ func RenderClient(s ClientSpec) (Ruleset, error) {
 			rs.Sets = append(rs.Sets, intervalSet(clientCluster+famDigit(f), keyType(f), ps))
 		}
 	}
+	rs.Sets = append(rs.Sets, intervalSet(clientND, TypeIPv6, ndDests))
+	if len(s.TunnelPorts) > 0 {
+		var tp []entry
+		for _, p := range s.TunnelPorts {
+			tp = append(tp, entry{key: []val{vPort(p)}})
+		}
+		set, err := buildSet(clientTunPorts, []KeyType{TypePort}, "", tp)
+		if err != nil {
+			return Ruleset{}, err
+		}
+		rs.Sets = append(rs.Sets, set)
+	}
 	has := func(name string) bool {
 		for _, set := range rs.Sets {
 			if set.Name == name && len(set.Elements) > 0 {
@@ -107,11 +131,11 @@ func RenderClient(s ClientSpec) (Ruleset, error) {
 			out.Rules = append(out.Rules, rule(Is(OIfName, pod), In(clientCluster+famDigit(f), daddr(f)), Accept))
 		}
 	}
-	// Neighbour and router discovery and everything link-local, so the pod
-	// network keeps working without a cluster CIDR for them.
+	// Neighbour and router discovery, so the pod network keeps working without a
+	// cluster CIDR for them. Nothing else is link-local: another protocol to a
+	// neighbour on the pod interface would bypass the tunnel.
 	out.Rules = append(out.Rules,
-		rule(Is(OIfName, pod), Is(ICMP6Type, "nd-router-solicit", "nd-neighbor-solicit", "nd-neighbor-advert"), Accept),
-		rule(Is(OIfName, pod), Is(IP6Daddr, "fe80::/10"), Accept),
+		rule(Is(OIfName, pod), Is(ICMP6Type, "nd-router-solicit", "nd-neighbor-solicit", "nd-neighbor-advert"), In(clientND, IP6Daddr), Accept),
 	)
 	for _, f := range addr.Families {
 		if !has(clientGateways + famDigit(f)) {
@@ -127,6 +151,31 @@ func RenderClient(s ClientSpec) (Ruleset, error) {
 			out.Rules = append(out.Rules, rule(Is(OIfName, pod), gw, Is(L4Proto, protos...), Accept))
 		}
 	}
-	rs.Chains = []Chain{out, {Name: "forward", Type: "filter", Hook: "forward", Policy: "drop"}}
+	rs.Chains = []Chain{out}
+	if in := clientInput(s, pod); len(in.Rules) > 0 {
+		rs.Chains = append(rs.Chains, in)
+	}
+	rs.Chains = append(rs.Chains, Chain{Name: "forward", Type: "filter", Hook: "forward", Policy: "drop"})
 	return rs, nil
+}
+
+// clientInput drops the tunnel packets that arrive on the pod interface from
+// anyone but the gateway. The tunnel devices accept what the ports and protocols
+// deliver, so another pod could otherwise inject traffic into the tunnel.
+func clientInput(s ClientSpec, pod string) Chain {
+	in := Chain{Name: "input", Type: "filter", Hook: "input", Policy: "accept"}
+	for _, f := range addr.Families {
+		notGW := NotIn(clientGateways+famDigit(f), saddr(f))
+		if len(s.TunnelPorts) > 0 {
+			in.Rules = append(in.Rules, rule(Is(IIfName, pod), notGW, In(clientTunPorts, UDPDport), Drop))
+		}
+		if len(s.TunnelProtocols) > 0 {
+			protos := make([]string, len(s.TunnelProtocols))
+			for i, p := range s.TunnelProtocols {
+				protos[i] = strconv.Itoa(int(p))
+			}
+			in.Rules = append(in.Rules, rule(Is(IIfName, pod), notGW, Is(L4Proto, protos...), Drop))
+		}
+	}
+	return in
 }

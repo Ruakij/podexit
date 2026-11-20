@@ -349,3 +349,27 @@ func TestPeerEntryMatches(t *testing.T) {
 		}
 	}
 }
+
+func TestHash(t *testing.T) {
+	base := map[string]string{KeyIPv4: "198.19.0.5", KeyPeers: "x", "other/key": "1"}
+	h := Hash(base)
+	if len(h) != hashLength {
+		t.Fatalf("hash %q", h)
+	}
+	same := map[string]string{KeyPeers: "x", KeyIPv4: "198.19.0.5", KeyInjected: "abcd", KeyAdmitted: "ffff", "other/key": "2"}
+	if Hash(same) != h {
+		t.Error("the stamps and foreign keys must not change the hash")
+	}
+	for name, m := range map[string]map[string]string{
+		"changed value": {KeyIPv4: "198.19.0.6", KeyPeers: "x"},
+		"added key":     {KeyIPv4: "198.19.0.5", KeyPeers: "x", KeyIPv6: "fd00::1"},
+		"removed key":   {KeyIPv4: "198.19.0.5"},
+	} {
+		if Hash(m) == h {
+			t.Errorf("%s: the hash did not change", name)
+		}
+	}
+	if Hash(nil) != Hash(map[string]string{}) {
+		t.Error("nil and empty differ")
+	}
+}

@@ -10,7 +10,9 @@ import (
 	"net"
 	"net/netip"
 	"os/exec"
+	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -19,6 +21,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/Ruakij/podexit/internal/addr"
+	"github.com/Ruakij/podexit/internal/annot"
 	"github.com/Ruakij/podexit/internal/config"
 	"github.com/Ruakij/podexit/internal/tunnel"
 )
@@ -237,7 +240,7 @@ func TestApplyGatewayRulesDecode(t *testing.T) {
 		"@th,224,16 0x86dd ip saddr . @th,304,128 @vxlan_src6 accept",
 		"reject with icmpv6 admin-prohibited",
 		"meta mark set ip saddr map @peer_workload4",
-		"meta mark . ip daddr @peer_allow4 accept",
+		"meta mark . ip daddr @peer_allow4 meta mark set meta mark & 0x0000ffff accept",
 		"tcp flags & (syn | rst) == syn tcp option maxseg size set rt mtu",
 		"masquerade",
 	)
@@ -479,5 +482,374 @@ func TestApplyClientLock(t *testing.T) {
 		t.Error("the new gateway must be reachable after the reapply")
 	}
 	text := cl.table("inet", "podexit-client")
-	mustContain(t, text, "policy drop", "ip daddr @cluster4 accept", "ip6 daddr fe80::/10 accept")
+	mustContain(t, text, "policy drop", "ip daddr @cluster4 accept", "ip6 daddr @nd_dests accept")
+}
+
+// noRPFilter turns the reverse path filter off, so the lab routes are enough.
+func (n *netns) noRPFilter() {
+	n.t.Helper()
+	n.run("sysctl", "-qw", "net.ipv4.conf.all.rp_filter=0", "net.ipv4.conf.default.rp_filter=0")
+}
+
+// A flow that is established through the exit must not leave through the pod
+// interface when the route of the exit disappears.
+func TestGatewayEstablishedFlowDoesNotFallThroughToPodInterface(t *testing.T) {
+	gw, cl, inet, pod := newNetns(t, "gwest"), newNetns(t, "clest"), newNetns(t, "inest"), newNetns(t, "podest")
+	for _, n := range []*netns{gw, cl, inet, pod} {
+		n.noRPFilter()
+	}
+	gw.run("sysctl", "-qw", "net.ipv4.ip_forward=1")
+	// The client reaches the gateway over pxa4, the exit wg0 leads to the internet
+	// and eth0 to the pod network, where a fallback default route points.
+	pair := func(a *netns, devA, addrA string, b *netns, devB, addrB string) {
+		a.ip("link", "add", devA, "type", "veth", "peer", "name", devB, "netns", b.name)
+		a.ip("addr", "add", addrA, "dev", devA)
+		b.ip("addr", "add", addrB, "dev", devB)
+		a.ip("link", "set", devA, "up")
+		b.ip("link", "set", devB, "up")
+	}
+	pair(gw, "pxa4", "10.88.0.1/24", cl, "eth0", "10.88.0.5/24")
+	pair(gw, "wg0", "192.0.2.1/30", inet, "eth0", "192.0.2.2/30")
+	pair(gw, "eth0", "10.42.0.1/24", pod, "eth0", "10.42.0.99/24")
+	cl.ip("addr", "add", "198.18.0.5/32", "dev", "lo")
+	cl.ip("route", "add", "default", "via", "10.88.0.1", "src", "198.18.0.5")
+	gw.ip("route", "add", "198.18.0.5/32", "dev", "pxa4")
+	gw.ip("route", "add", "default", "via", "192.0.2.2", "dev", "wg0", "metric", "100")
+	gw.ip("route", "add", "default", "via", "10.42.0.99", "dev", "eth0", "metric", "200")
+	inet.ip("addr", "add", "203.0.113.9/32", "dev", "lo")
+	inet.ip("route", "add", "198.18.0.0/16", "via", "192.0.2.1")
+	pod.ip("addr", "add", "203.0.113.9/32", "dev", "lo")
+	pod.ip("route", "add", "198.18.0.0/16", "via", "10.42.0.1")
+
+	s := gatewaySpec()
+	s.ExitInterface, s.NAT = "wg0", config.NATNone
+	if err := ApplyGateway(gw.fd, s); err != nil {
+		t.Fatal(err)
+	}
+	server := listen(t, inet, "203.0.113.9:7000")
+	go func() {
+		buf := make([]byte, 64)
+		for {
+			n, from, err := server.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			_, _ = server.WriteTo(buf[:n], from)
+		}
+	}()
+	fallback := listen(t, pod, "203.0.113.9:7000")
+
+	var conn *net.UDPConn
+	cl.do(func() {
+		var err error
+		conn, err = net.DialUDP("udp", &net.UDPAddr{IP: net.ParseIP("198.18.0.5"), Port: 40000}, &net.UDPAddr{IP: net.ParseIP("203.0.113.9"), Port: 7000})
+		if err != nil {
+			t.Error(err)
+		}
+	})
+	if conn == nil {
+		return
+	}
+	defer func() { _ = conn.Close() }()
+	roundTrip := func() bool {
+		if _, err := conn.Write([]byte("x")); err != nil {
+			t.Fatal(err)
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+		_, err := conn.Read(make([]byte, 8))
+		return err == nil
+	}
+	if !roundTrip() {
+		t.Fatal("the flow through the exit must work")
+	}
+	if received(fallback) {
+		t.Fatal("nothing may reach the pod network while the exit route exists")
+	}
+
+	gw.ip("route", "del", "default", "dev", "wg0")
+	if roundTrip() {
+		t.Error("the established flow must not get an answer without the exit route")
+	}
+	if received(fallback) {
+		t.Error("the packet of the established flow left through the pod interface")
+	}
+
+	// A control: without the table of the gateway the same packet takes the fallback.
+	gw.run("nft", "delete", "table", "inet", "podexit")
+	_, _ = conn.Write([]byte("x"))
+	if !received(fallback) {
+		t.Error("without the table the packet must take the fallback route")
+	}
+}
+
+// Tunnel packets are accepted by the device of the peer and its tunnel address
+// only, so a pod cannot reach the control server with the address of another.
+func TestGatewayInputChecksTunnelSource(t *testing.T) {
+	gw, cl := newNetns(t, "gwin"), newNetns(t, "clin")
+	gw.noRPFilter()
+	cl.noRPFilter()
+	gw.ip("link", "add", "pxa4", "type", "veth", "peer", "name", "eth0", "netns", cl.name)
+	gw.ip("addr", "add", "10.88.0.1/24", "dev", "pxa4")
+	gw.ip("addr", "add", "198.19.0.1/32", "dev", "lo")
+	gw.ip("link", "set", "pxa4", "up")
+	gw.ip("route", "add", "198.18.0.0/16", "dev", "pxa4")
+	cl.ip("addr", "add", "10.88.0.5/24", "dev", "eth0")
+	cl.ip("addr", "add", "198.18.0.5/32", "dev", "eth0")
+	cl.ip("addr", "add", "198.18.0.77/32", "dev", "eth0")
+	cl.ip("link", "set", "eth0", "up")
+	cl.ip("route", "add", "198.19.0.1/32", "via", "10.88.0.1")
+
+	s := gatewaySpec()
+	if err := ApplyGateway(gw.fd, s); err != nil {
+		t.Fatal(err)
+	}
+	ctl := listen(t, gw, "198.19.0.1:4790")
+	dns := listen(t, gw, "198.19.0.1:5353")
+	for _, c := range []struct {
+		name, src, dst string
+		pc             net.PacketConn
+		want           bool
+	}{
+		{"control from the peer", "198.18.0.5", "198.19.0.1:4790", ctl, true},
+		{"dns from the peer", "198.18.0.5", "198.19.0.1:5353", dns, true},
+		{"control with a foreign source", "198.18.0.77", "198.19.0.1:4790", ctl, false},
+		{"dns with a foreign source", "198.18.0.77", "198.19.0.1:5353", dns, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if err := send(cl, c.src, c.dst, []byte("x")); err != nil {
+				t.Fatal(err)
+			}
+			if got := received(c.pc); got != c.want {
+				t.Errorf("received = %v, want %v", got, c.want)
+			}
+		})
+	}
+	gw.run("nft", "delete", "table", "inet", "podexit")
+	if err := send(cl, "198.18.0.77", "198.19.0.1:4790", []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	if !received(ctl) {
+		t.Error("without the table the foreign source must get through")
+	}
+}
+
+// The peer group lives in the packet mark while the rules decide. No group mark
+// may be left on a packet that passed, since later hooks and the route lookup of
+// the tunnel read the mark.
+func TestGatewayPeerTrafficLeavesNoMark(t *testing.T) {
+	gw, c1, c2 := newNetns(t, "gwmk"), newNetns(t, "c1mk"), newNetns(t, "c2mk")
+	for _, n := range []*netns{gw, c1, c2} {
+		n.noRPFilter()
+	}
+	gw.run("sysctl", "-qw", "net.ipv4.ip_forward=1")
+	for i, c := range []*netns{c1, c2} {
+		dev, tun, sub := []string{"pxa4", "pxb4"}[i], []string{"198.18.0.5", "198.18.1.9"}[i], "10.88."+strconv.Itoa(i)
+		gw.ip("link", "add", dev, "type", "veth", "peer", "name", "eth0", "netns", c.name)
+		gw.ip("addr", "add", sub+".1/24", "dev", dev)
+		gw.ip("link", "set", dev, "up")
+		gw.ip("route", "add", tun+"/32", "dev", dev)
+		c.ip("addr", "add", sub+".5/24", "dev", "eth0")
+		c.ip("addr", "add", tun+"/32", "dev", "eth0")
+		c.ip("link", "set", "eth0", "up")
+		c.ip("route", "add", "default", "via", sub+".1", "src", tun)
+	}
+	// A table of another program that counts the packets with a mark at the end of
+	// the forward path.
+	gw.run("nft", "add", "table", "inet", "other")
+	gw.run("nft", "add", "chain", "inet", "other", "post", "{ type filter hook postrouting priority 300; }")
+	gw.run("nft", "add", "rule", "inet", "other", "post", "ip", "daddr", "198.18.1.9", "meta", "mark", "!=", "0", "counter")
+	gw.run("nft", "add", "rule", "inet", "other", "post", "ip", "daddr", "198.18.1.9", "counter")
+
+	s := gatewaySpec()
+	s.NAT = config.NATNone
+	s.PeerTraffic = PeerTraffic{Groups: []PeerGroup{{
+		Scope: annot.ScopeNamespace, Name: "vpn",
+		Members:   []netip.Addr{a("198.18.0.5"), a("198.18.1.9")},
+		Receivers: []netip.Addr{a("198.18.0.5"), a("198.18.1.9")},
+	}}}
+	if err := ApplyGateway(gw.fd, s); err != nil {
+		t.Fatal(err)
+	}
+	pc := listen(t, c2, "198.18.1.9:9000")
+	if err := send(c1, "198.18.0.5", "198.18.1.9:9000", []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	if !received(pc) {
+		t.Fatal("peer traffic inside the group must pass")
+	}
+	text := gw.table("inet", "other")
+	if !regexp.MustCompile(`meta mark != 0x0+ counter packets 0 `).MatchString(text) ||
+		!regexp.MustCompile(`daddr 198\.18\.1\.9 counter packets 1 `).MatchString(text) {
+		t.Errorf("the packet carried a mark after the forward path or was not counted:\n%s", text)
+	}
+}
+
+// linkLocal returns the link-local address of dev.
+func (n *netns) linkLocal(dev string) string {
+	n.t.Helper()
+	for range 20 {
+		f := strings.Fields(n.run("ip", "-6", "-o", "addr", "show", "dev", dev, "scope", "link"))
+		for i, w := range f {
+			if w == "inet6" && i+1 < len(f) && !strings.Contains(n.run("ip", "-6", "-o", "addr", "show", "dev", dev, "tentative"), "inet6") {
+				addr, _, _ := strings.Cut(f[i+1], "/")
+				return addr
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	n.t.Fatalf("no link-local address on %s of %s", dev, n.name)
+	return ""
+}
+
+// The lock lets neighbour discovery through and nothing else toward a link-local
+// address of the pod interface, so a neighbor pod cannot be used outside the tunnel.
+func TestClientLockLinkLocal(t *testing.T) {
+	cl, nb := newNetns(t, "cllk"), newNetns(t, "nblk")
+	for _, n := range []*netns{cl, nb} {
+		n.run("sysctl", "-qw", "net.ipv6.conf.default.accept_dad=0")
+	}
+	pair(t, cl, nb, "fd00:42::1/64", "fd00:42::7/64")
+	cl.ip("link", "set", "eth0", "up")
+	nb.ip("link", "set", "eth0", "up")
+	nbLL := nb.linkLocal("eth0")
+
+	var ln net.Listener
+	var err error
+	nb.do(func() { ln, err = net.Listen("tcp6", "["+nbLL+"%eth0]:9000") })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+	dial := func() error {
+		var err error
+		cl.do(func() {
+			var c net.Conn
+			if c, err = net.DialTimeout("tcp6", "["+nbLL+"%eth0]:9000", 500*time.Millisecond); err == nil {
+				_ = c.Close()
+			}
+		})
+		return err
+	}
+	if err := dial(); err != nil {
+		t.Fatalf("without the lock the link-local connection must work: %v", err)
+	}
+
+	s := ClientSpec{
+		GatewayIPs:    []netip.Addr{a("fd00:42::7")},
+		ControlPort:   4790,
+		TunnelPorts:   []uint16{5555},
+		ClusterCIDRs:  []netip.Prefix{pf("fd00:43::/64")},
+		TunnelDevices: []string{"podexit6"},
+	}
+	if err := ApplyClient(cl.fd, s); err != nil {
+		t.Fatal(err)
+	}
+	if err := dial(); err == nil {
+		t.Error("TCP to a link-local address of the pod interface must be blocked")
+	}
+
+	// A cluster destination behind the neighbor needs the neighbor resolved: the
+	// solicitation goes to the solicited-node multicast address.
+	cl.ip("-6", "route", "add", "fd00:43::/64", "via", nbLL, "dev", "eth0")
+	cl.ip("-6", "neigh", "flush", "dev", "eth0")
+	if err := send(cl, "", "[fd00:43::9]:9", []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if out := cl.run("ip", "-6", "neigh", "show", "to", nbLL, "dev", "eth0"); !strings.Contains(out, "lladdr") || strings.Contains(out, "FAILED") || strings.Contains(out, "INCOMPLETE") {
+		t.Errorf("neighbour discovery must work through the lock, got %q", out)
+	}
+}
+
+// sendProto sends a raw IP packet of the protocol from src to dst.
+func sendProto(from *netns, src, dst string, proto string) error {
+	var err error
+	from.do(func() {
+		var c *net.IPConn
+		if c, err = net.DialIP("ip4:"+proto, &net.IPAddr{IP: net.ParseIP(src)}, &net.IPAddr{IP: net.ParseIP(dst)}); err != nil {
+			return
+		}
+		defer func() { _ = c.Close() }()
+		_, err = c.Write(make([]byte, 40))
+	})
+	return err
+}
+
+// Only the gateway may send tunnel packets to the client: the tunnel device
+// accepts every packet that reaches its port or protocol.
+func TestClientInputAcceptsTunnelPacketsOfTheGatewayOnly(t *testing.T) {
+	cl, other := newNetns(t, "clin"), newNetns(t, "othin")
+	pair(t, cl, other, "10.42.0.1/24", "10.42.0.7/24", "10.42.0.77/24")
+	cl.ip("link", "set", "eth0", "up")
+	other.ip("link", "set", "eth0", "up")
+	s := ClientSpec{
+		GatewayIPs:      []netip.Addr{a("10.42.0.7")},
+		ControlPort:     4790,
+		TunnelPorts:     []uint16{4789},
+		TunnelProtocols: []uint8{4},
+		ClusterCIDRs:    []netip.Prefix{pf("10.42.0.0/16")},
+		TunnelDevices:   []string{"podexit4"},
+	}
+	if err := ApplyClient(cl.fd, s); err != nil {
+		t.Fatal(err)
+	}
+	vx := listen(t, cl, "10.42.0.1:4789")
+	plain := listen(t, cl, "10.42.0.1:5000")
+	var raw *net.IPConn
+	var err error
+	cl.do(func() { raw, err = net.ListenIP("ip4:4", &net.IPAddr{IP: net.ParseIP("10.42.0.1")}) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = raw.Close() }()
+	gotRaw := func() bool {
+		_ = raw.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+		_, _, err := raw.ReadFrom(make([]byte, 128))
+		return err == nil
+	}
+
+	for _, c := range []struct {
+		name, src string
+		port      string
+		pc        net.PacketConn
+		want      bool
+	}{
+		{"vxlan port from the gateway", "10.42.0.7", "4789", vx, true},
+		{"vxlan port from another pod", "10.42.0.77", "4789", vx, false},
+		{"another port from another pod", "10.42.0.77", "5000", plain, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if err := send(other, c.src, "10.42.0.1:"+c.port, []byte("x")); err != nil {
+				t.Fatal(err)
+			}
+			if got := received(c.pc); got != c.want {
+				t.Errorf("received = %v, want %v", got, c.want)
+			}
+		})
+	}
+	t.Run("ipip from the gateway", func(t *testing.T) {
+		if err := sendProto(other, "10.42.0.7", "10.42.0.1", "4"); err != nil {
+			t.Fatal(err)
+		}
+		if !gotRaw() {
+			t.Error("protocol 4 from the gateway must be delivered")
+		}
+	})
+	t.Run("ipip from another pod", func(t *testing.T) {
+		if err := sendProto(other, "10.42.0.77", "10.42.0.1", "4"); err != nil {
+			t.Fatal(err)
+		}
+		if gotRaw() {
+			t.Error("protocol 4 from another pod must be dropped")
+		}
+	})
 }

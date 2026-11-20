@@ -417,6 +417,12 @@ func (c *compiler) stmt(rc *ruleCtx, s Stmt) error {
 		rc.out = append(rc.out, &expr.Reject{Type: unix.NFT_REJECT_ICMP_UNREACH, Code: code})
 	case SetMark:
 		return c.setMark(rc, s)
+	case ClearMark:
+		rc.out = append(rc.out,
+			&expr.Meta{Key: expr.MetaKeyMARK, Register: reg0},
+			&expr.Bitwise{SourceRegister: reg0, DestRegister: reg0, Len: 4, Mask: binaryutil.NativeEndian.PutUint32(^s.Mask), Xor: make([]byte, 4)},
+			&expr.Meta{Key: expr.MetaKeyMARK, SourceRegister: true, Register: reg0},
+		)
 	case DNAT:
 		return dnat(rc, s)
 	case SNAT:

@@ -287,6 +287,34 @@ func TestPatchForeignDigestOverwritten(t *testing.T) {
 	}
 }
 
+// The admitted stamp is the hash of the annotations the author set, and a forged
+// one is replaced.
+func TestPatchStampsAdmittedHash(t *testing.T) {
+	c := testConfig(t)
+	p := pod(func(p *corev1.Pod) {
+		p.Annotations = map[string]string{annot.KeyIPv4: "198.19.0.5", annot.KeyAdmitted: "forged"}
+	})
+	want := annot.Hash(p.Annotations)
+	if want == "forged" {
+		t.Fatal("the hash collides with the forgery")
+	}
+	got := applyPatch(t, p, mustPatch(t, c, p))
+	if got.Annotations[annot.KeyAdmitted] != want {
+		t.Errorf("admitted = %q, want %q", got.Annotations[annot.KeyAdmitted], want)
+	}
+	applied, err := Apply(c, p, "vpn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if applied.Annotations[annot.KeyAdmitted] != want {
+		t.Errorf("Apply stamps %q, want %q", applied.Annotations[annot.KeyAdmitted], want)
+	}
+	// A pod that carries the stamp and the digest needs no patch.
+	if string(mustPatch(t, c, applied)) != "[]" {
+		t.Errorf("patch of an admitted pod: %s", mustPatch(t, c, applied))
+	}
+}
+
 func TestPatchIPv4Only(t *testing.T) {
 	c := testConfig(t)
 	a, err := addr.New(netip.MustParsePrefix("10.42.0.0/16"), netip.MustParsePrefix("198.18.0.0/15"), netip.Prefix{})

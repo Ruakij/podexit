@@ -130,6 +130,11 @@ func TestAdmissionGolden(t *testing.T) {
 		{"unrouted", true, false, 0},
 		{"staticinside", true, true, 0},
 		{"hostnetwork", false, false, http.StatusForbidden},
+		{"privileged", false, false, http.StatusForbidden},
+		{"netadmininit", false, false, http.StatusForbidden},
+		{"sysadmin", false, false, http.StatusForbidden},
+		{"capall", false, false, http.StatusForbidden},
+		{"ownsidecarname", true, true, 0},
 		{"badannotation", false, false, http.StatusUnprocessableEntity},
 		{"staticoutside", false, false, http.StatusUnprocessableEntity},
 	} {
@@ -482,5 +487,30 @@ func TestNewServerRejectsUnrenderableConfig(t *testing.T) {
 	r := &config.ResolvedWebhook{Flags: w}
 	if _, err := newServer(r); err == nil {
 		t.Error("an empty config was accepted")
+	}
+}
+
+func TestPrivilegedContainerCoversEveryContainerList(t *testing.T) {
+	yes := true
+	priv := &corev1.SecurityContext{Privileged: &yes}
+	capAdd := func(c ...corev1.Capability) *corev1.SecurityContext {
+		return &corev1.SecurityContext{Capabilities: &corev1.Capabilities{Add: c}}
+	}
+	for _, tt := range []struct {
+		name string
+		spec corev1.PodSpec
+		want string
+	}{
+		{"none", corev1.PodSpec{Containers: []corev1.Container{{Name: "a", SecurityContext: capAdd("NET_BIND_SERVICE")}}}, ""},
+		{"own sidecar", corev1.PodSpec{InitContainers: []corev1.Container{{Name: inject.ContainerName, SecurityContext: priv}}}, ""},
+		{"init", corev1.PodSpec{InitContainers: []corev1.Container{{Name: "i", SecurityContext: priv}}}, `init container "i" is privileged`},
+		{"app", corev1.PodSpec{Containers: []corev1.Container{{Name: "a", SecurityContext: capAdd("net_admin")}}}, `container "a" adds the capability net_admin`},
+		{"ephemeral", corev1.PodSpec{EphemeralContainers: []corev1.EphemeralContainer{{EphemeralContainerCommon: corev1.EphemeralContainerCommon{Name: "e", SecurityContext: capAdd("SYS_ADMIN")}}}}, `ephemeral container "e" adds the capability SYS_ADMIN`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := privilegedContainer(&corev1.Pod{Spec: tt.spec}); got != tt.want {
+				t.Errorf("got %q, want %q", got, tt.want)
+			}
+		})
 	}
 }

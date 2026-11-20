@@ -1,0 +1,15 @@
+{
+  "apiVersion": "admission.k8s.io/v1",
+  "kind": "AdmissionReview",
+  "response": {
+    "allowed": false,
+    "status": {
+      "code": 403,
+      "message": "init container \"setup\" adds the capability NET_ADMIN, and namespace vpn is routed: a container that can change the network of the pod can lift the leak lock of the sidecar",
+      "metadata": {},
+      "reason": "Forbidden",
+      "status": "Failure"
+    },
+    "uid": "705ab4f5-6393-11e8-b7cc-42010a800002"
+  }
+}

@@ -74,12 +74,14 @@ table inet podexit {
 		oifname @tunnel_ifs tcp flags & (syn | rst) == syn tcp option maxseg size set rt mtu
 		iifname @tunnel_ifs oifname @tunnel_ifs ct state established,related accept
 		iifname @tunnel_ifs oifname @tunnel_ifs drop
-		ct state established,related accept
+		oifname @tunnel_ifs ct state established,related accept
 		iifname @tunnel_ifs oifname "eth0" accept
 	}
 	chain input {
 		type filter hook input priority 0; policy drop;
 		iifname "lo" accept
+		iifname @tunnel_ifs iifname . ip saddr != @tunnel_src4 drop
+		iifname @tunnel_ifs iifname . ip6 saddr != @tunnel_src6 drop
 		ct state invalid drop
 		ct state established,related accept
 		icmp type { echo-request, destination-unreachable, time-exceeded, parameter-problem } accept

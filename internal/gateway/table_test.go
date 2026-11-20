@@ -51,11 +51,12 @@ func TestBuildTableSelectsPeers(t *testing.T) {
 		mkPod("v6only", "", 6, v6),
 		mkPod("bare", "10.42.1.10", 7, noSidecar),
 	})
-	if got := keys(tbl); !reflect.DeepEqual(got, []string{"vpn/a-ok", "vpn/z-ok"}) {
+	if got := keys(tbl); !reflect.DeepEqual(got, []string{"vpn/a-ok", "vpn/dying", "vpn/z-ok"}) {
 		t.Errorf("peers %v", got)
 	}
-	// The sources of the control port are every live pod with an IP of the outer family.
-	want := []netip.Addr{netip.MustParseAddr("10.42.1.5"), netip.MustParseAddr("10.42.1.6"), netip.MustParseAddr("10.42.1.10")}
+	// The sources of the control port are every pod with a network and an IP of the
+	// outer family, a terminating one included.
+	want := []netip.Addr{netip.MustParseAddr("10.42.1.5"), netip.MustParseAddr("10.42.1.6"), netip.MustParseAddr("10.42.1.9"), netip.MustParseAddr("10.42.1.10")}
 	if !reflect.DeepEqual(tbl.PodIPs, want) {
 		t.Errorf("pod IPs %v, want %v", tbl.PodIPs, want)
 	}
@@ -74,6 +75,7 @@ func TestBuildTableSelectsPeers(t *testing.T) {
 func TestBuildTableCollisionOldestWins(t *testing.T) {
 	cfg := testConfig(t)
 	first, last, _ := cfg.Addr.StaticRange(addr.IPv4)
+	now := metav1.Now()
 	tests := []struct {
 		name       string
 		pods       []*corev1.Pod
@@ -118,6 +120,15 @@ func TestBuildTableCollisionOldestWins(t *testing.T) {
 			peers:      []string{"vpn/old"},
 			rejected:   map[string]string{"10.42.1.5": "vpn/new"},
 			problemFor: "vpn/new",
+		},
+		{
+			name: "a terminating pod loses its address to a new pod without a warning",
+			pods: []*corev1.Pod{
+				mkPod("dying", "10.42.1.5", 1, func(p *corev1.Pod) { p.DeletionTimestamp = &now }),
+				mkPod("new", "10.42.1.5", 5),
+			},
+			peers:    []string{"vpn/new"},
+			rejected: map[string]string{"10.42.1.5": "vpn/dying"},
 		},
 	}
 	for _, tt := range tests {
@@ -182,6 +193,46 @@ func TestBuildTableFamiliesAndStaticAddresses(t *testing.T) {
 	}
 	if p := byKey["vpn/badstatic"]; p == nil {
 		t.Error("an invalid annotation removes the pod from the tunnel")
+	}
+}
+
+// An annotation that changed after admission, or a pod without the stamp, loses
+// its static address and its peers. The pod keeps a tunnel at the derived address.
+func TestAnnotationsChangedAfterAdmissionAreIgnored(t *testing.T) {
+	cfg := testConfig(t, "-peer-traffic=namespace")
+	first, _, _ := cfg.Addr.StaticRange(addr.IPv4)
+	changed := mkPod("changed", "10.42.1.5", 0, withAnn(annot.KeyIPv4, first.String()), withAnn(annot.KeyPeers, "workload"))
+	changed.Annotations[annot.KeyPeers] = "cluster"
+	unstamped := mkPod("unstamped", "10.42.1.6", 1, withAnn(annot.KeyIPv4, first.String()))
+	delete(unstamped.Annotations, annot.KeyAdmitted)
+	late := mkPod("late", "10.42.1.7", 2)
+	late.Annotations[annot.KeyIPv4] = first.String()
+	plain := mkPod("plain", "10.42.1.8", 3)
+	delete(plain.Annotations, annot.KeyAdmitted)
+	intact := mkPod("intact", "10.42.1.9", 4, withAnn(annot.KeyIPv4, first.String()))
+	// Only the stamp of intact matches, so it is the one that keeps the static address.
+	tbl, problems := BuildTable(cfg.Addr, addr.IPv4, []*corev1.Pod{changed, unstamped, late, plain, intact})
+	byKey := map[string]*Peer{}
+	for _, p := range tbl.Peers {
+		byKey[p.Key] = p
+	}
+	if p := byKey["vpn/intact"]; p == nil || p.IPv4 != first {
+		t.Errorf("intact: %+v", p)
+	}
+	for _, name := range []string{"changed", "unstamped", "late"} {
+		p := byKey["vpn/"+name]
+		if p == nil || p.IPv4 == first || !p.Ann.Peers.IsZero() || p.Ann.IPv4.IsValid() {
+			t.Errorf("%s keeps what was not admitted: %+v", name, p)
+		}
+		if got := reasons(problems, "vpn/"+name); !reflect.DeepEqual(got, []string{"AnnotationChanged"}) {
+			t.Errorf("problems of %s: %v", name, got)
+		}
+	}
+	if got := reasons(problems, "vpn/plain"); len(got) != 0 {
+		t.Errorf("a pod without annotations needs no finding: %v", got)
+	}
+	if p := byKey["vpn/plain"]; p == nil {
+		t.Error("a pod without a stamp and annotations has no peer")
 	}
 }
 

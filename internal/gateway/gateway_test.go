@@ -166,8 +166,10 @@ func TestPodDeleteRemovesPeerAndFlushesConntrack(t *testing.T) {
 	}
 }
 
-// A pod that is shutting down loses its peer before the pod is gone.
-func TestTerminatingPodLosesPeer(t *testing.T) {
+// A terminating pod keeps its tunnel while its object exists with a non-terminal
+// phase, so a sidecar that runs through the grace period keeps its traffic. The
+// peer goes when the pod reaches a terminal phase or is deleted.
+func TestTerminatingPodKeepsPeerUntilTerminalOrDeleted(t *testing.T) {
 	cfg := testConfig(t)
 	dig := digestOf(cfg)
 	now := metav1.Now()
@@ -175,8 +177,28 @@ func TestTerminatingPodLosesPeer(t *testing.T) {
 		mkPod("a", "10.42.1.5", 0, withAnn(annot.KeyInjected, dig), func(p *corev1.Pod) { p.DeletionTimestamp = &now }),
 	)
 	r.reconcile(t)
+	if len(r.tun.peers) != 1 || len(r.fw.last(t).Peers) != 1 {
+		t.Fatalf("peers %v spec %v", r.tun.peers, r.fw.last(t).Peers)
+	}
+	if got := hello(r, "10.42.1.5"); got.Status != api.StatusOK {
+		t.Errorf("hello of the terminating pod: %+v", got)
+	}
+
+	pod, err := r.cs.CoreV1().Pods("vpn").Get(r.ctx, "a", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pod.Status.Phase = corev1.PodSucceeded
+	if _, err := r.cs.CoreV1().Pods("vpn").UpdateStatus(r.ctx, pod, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the terminal phase in the cache", func() bool {
+		ps, _ := r.a.watch.list()
+		return len(ps) == 1 && ps[0].Status.Phase == corev1.PodSucceeded
+	})
+	r.reconcile(t)
 	if len(r.tun.peers) != 0 || len(r.fw.last(t).Peers) != 0 {
-		t.Errorf("peers %v spec %v", r.tun.peers, r.fw.last(t).Peers)
+		t.Errorf("after the terminal phase: peers %v spec %v", r.tun.peers, r.fw.last(t).Peers)
 	}
 }
 
@@ -265,11 +287,15 @@ func TestFamilyWithdrawal(t *testing.T) {
 		t.Errorf("IPv6 returned: %+v", got)
 	}
 
-	// Without any usable family nothing is withdrawn: the forward policy drops.
+	// Without any usable family both are withdrawn, so no client builds a tunnel
+	// into a closed exit.
 	r.ex.set(exitState(false, false, 1320))
 	r.reconcile(t)
-	if got := hello(r, "10.42.1.5"); len(got.Families) != 2 {
+	if got := hello(r, "10.42.1.5"); got.Status == api.StatusOK || len(got.Families) != 0 || r.fw.last(t).IPv6Available {
 		t.Errorf("no exit: %+v", got)
+	}
+	if e := r.a.handler.HandleEcho(tunnelAddr(t, cfg, "10.42.1.5", addr.IPv4), &api.Echo{}); len(e.Families) != 0 {
+		t.Errorf("echo families %v", e.Families)
 	}
 }
 
@@ -329,8 +355,67 @@ func TestExitMTUSurvivesAFlap(t *testing.T) {
 	down := exit.State{Interface: "wg0"}
 	r.ex.set(down)
 	r.reconcile(t)
-	if got := hello(r, "10.42.1.5"); got.MTU != 1320 {
-		t.Errorf("mtu %d after the interface vanished", got.MTU)
+	if got := r.a.handler.snap.Load().mtu; got != 1320 {
+		t.Errorf("mtu %d after the interface vanished", got)
+	}
+}
+
+// Ready follows the last pass and the exit: a failed pass or a vpn exit that
+// serves no family is not ready, and it recovers with the next good pass.
+func TestReadinessFollowsReconcileAndExit(t *testing.T) {
+	cfg := testConfig(t)
+	r := newRig(t, cfg, mkPod("a", "10.42.1.5", 0, withAnn(annot.KeyInjected, digestOf(cfg))))
+	if r.a.ready.Load() {
+		t.Fatal("ready before the first pass")
+	}
+	r.reconcile(t)
+	if !r.a.ready.Load() {
+		t.Fatal("not ready after a good pass")
+	}
+
+	r.tun.peersErr = context.DeadlineExceeded
+	if err := r.a.reconcile(); err == nil {
+		t.Fatal("no error")
+	}
+	if r.a.ready.Load() {
+		t.Error("ready after a failed pass")
+	}
+	r.tun.peersErr = nil
+	r.reconcile(t)
+	if !r.a.ready.Load() {
+		t.Error("not ready after the repair")
+	}
+
+	r.ex.set(exit.State{Interface: "wg0"})
+	r.reconcile(t)
+	if r.a.ready.Load() {
+		t.Error("ready while the exit interface is missing")
+	}
+	r.ex.set(exitState(false, true, 1400))
+	r.reconcile(t)
+	if !r.a.ready.Load() {
+		t.Error("not ready while one family is usable")
+	}
+	r.ex.set(exitState(false, false, 1400))
+	r.reconcile(t)
+	if r.a.ready.Load() {
+		t.Error("ready while the exit has no usable family")
+	}
+	r.ex.set(exitState(true, true, 1400))
+	r.reconcile(t)
+	if !r.a.ready.Load() {
+		t.Error("not ready after the exit returned")
+	}
+}
+
+// Direct mode has no VPN interface, so the exit state does not gate readiness.
+func TestDirectModeIsReadyWithoutExitFamilies(t *testing.T) {
+	cfg := testConfig(t, "-exit=direct", "-vpn-interface=", "-vpn-endpoints=", "-vpn-ports=", "-dns-upstream=1.1.1.1")
+	r := newRig(t, cfg, mkPod("a", "10.42.1.5", 0, withAnn(annot.KeyInjected, digestOf(cfg))))
+	r.ex.set(exit.State{})
+	r.reconcile(t)
+	if !r.a.ready.Load() {
+		t.Error("not ready in direct mode")
 	}
 }
 

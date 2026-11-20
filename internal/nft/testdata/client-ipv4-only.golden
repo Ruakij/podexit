@@ -30,15 +30,35 @@ table inet podexit-client {
 			10.42.0.0/15
 		}
 	}
+	set nd_dests {
+		type ipv6_addr
+		flags interval
+		elements = {
+			fe80::/10,
+			ff02::1-ff02::2,
+			ff02::1:ff00:0/104
+		}
+	}
+	set tunnel_ports {
+		type inet_service
+		elements = {
+			5555,
+			5556
+		}
+	}
 	chain output {
 		type filter hook output priority 0; policy drop;
 		oifname "lo" accept
 		oifname @tunnel_ifs accept
 		oifname "eth0" ct state established,related accept
 		oifname "eth0" ip daddr @cluster4 accept
-		oifname "eth0" icmpv6 type { nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert } accept
-		oifname "eth0" ip6 daddr fe80::/10 accept
+		oifname "eth0" icmpv6 type { nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert } ip6 daddr @nd_dests accept
 		oifname "eth0" ip daddr @gateways4 udp dport @ports accept
+	}
+	chain input {
+		type filter hook input priority 0; policy accept;
+		iifname "eth0" ip saddr != @gateways4 udp dport @tunnel_ports drop
+		iifname "eth0" ip6 saddr != @gateways6 udp dport @tunnel_ports drop
 	}
 	chain forward {
 		type filter hook forward priority 0; policy drop;

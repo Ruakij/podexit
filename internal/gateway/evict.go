@@ -130,20 +130,15 @@ func (a *Agent) evictLoop(ctx context.Context) {
 
 // evictOne evicts the oldest stale pod with a controller, if there is one and the
 // webhook agrees on the digest.
+//
+// A pod that is stale although it was created after the webhook rendered the
+// current digest did not pass through the webhook: its namespace or the pod is
+// outside the webhook configuration. Evicting it only recreates it as stale, so
+// the namespace is skipped until its stale pods are older than the digest.
 func (a *Agent) evictOne(ctx context.Context) {
 	pods, err := a.watch.list()
 	if err != nil {
 		klog.ErrorS(err, "list pods for the stale check")
-		return
-	}
-	var victim *corev1.Pod
-	for _, p := range stalePods(pods, a.digest) {
-		if hasController(p) {
-			victim = p
-			break
-		}
-	}
-	if victim == nil {
 		return
 	}
 	got, err := a.deps.Digest(ctx)
@@ -153,9 +148,27 @@ func (a *Agent) evictOne(ctx context.Context) {
 		return
 	case got == "":
 		klog.InfoS("webhook returned no digest, no eviction")
+		a.digestSince = time.Time{}
 		return
 	case got != a.digest:
 		klog.InfoS("webhook digest differs from the gateway digest, no eviction", "webhook", got, "gateway", a.digest)
+		a.digestSince = time.Time{}
+		return
+	}
+	if a.digestSince.IsZero() {
+		a.digestSince = a.now()
+	}
+
+	stale := stalePods(pods, a.digest)
+	skip := a.noteBypassed(stale)
+	var victim *corev1.Pod
+	for _, p := range stale {
+		if hasController(p) && !skip[p.Namespace] {
+			victim = p
+			break
+		}
+	}
+	if victim == nil {
 		return
 	}
 	ev := &policyv1.Eviction{
@@ -167,4 +180,35 @@ func (a *Agent) evictOne(ctx context.Context) {
 		return
 	}
 	klog.InfoS("evicted a pod with a stale sidecar", "pod", klog.KObj(victim), "digest", victim.Annotations[annot.KeyInjected])
+}
+
+// noteBypassed returns the namespaces that hold a stale pod created after the
+// webhook first rendered the current digest, and logs each change of that state
+// once per namespace. The creation time has second resolution, so the comparison
+// rounds the digest time down.
+func (a *Agent) noteBypassed(stale []*corev1.Pod) map[string]bool {
+	since := a.digestSince.Truncate(time.Second)
+	now := map[string]bool{}
+	example := map[string]*corev1.Pod{}
+	for _, p := range stale {
+		if !p.CreationTimestamp.Time.Before(since) {
+			now[p.Namespace] = true
+			if example[p.Namespace] == nil {
+				example[p.Namespace] = p
+			}
+		}
+	}
+	for ns, p := range example {
+		if !a.bypassed[ns] {
+			klog.ErrorS(nil, "a pod created after the webhook got the current digest has a stale sidecar, so admission does not reach the webhook in this namespace: no eviction there until the webhook configuration covers the namespace",
+				"namespace", ns, "pod", klog.KObj(p), "digestSince", a.digestSince)
+		}
+	}
+	for ns := range a.bypassed {
+		if !now[ns] {
+			klog.InfoS("the stale pods of the namespace are older than the webhook digest again, eviction resumes", "namespace", ns)
+		}
+	}
+	a.bypassed = now
+	return now
 }
