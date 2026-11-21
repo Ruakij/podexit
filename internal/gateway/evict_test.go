@@ -39,6 +39,15 @@ func evictions(r *rig) []string {
 	return out
 }
 
+// since is the start time the test webhook reports by default: after every pod of
+// staleRig, so no pod counts as created after the webhook.
+var since = epoch.Add(time.Hour)
+
+// dig is a DigestFunc that reports a fixed digest and the start time since.
+func dig(digest string) DigestFunc {
+	return func(context.Context) (string, time.Time, error) { return digest, since, nil }
+}
+
 func staleRig(t *testing.T, digest DigestFunc, extra ...string) *rig {
 	cfg := testConfig(t, extra...)
 	dig := digestOf(cfg)
@@ -56,7 +65,7 @@ func staleRig(t *testing.T, digest DigestFunc, extra ...string) *rig {
 func TestEvictsOnlyWhenTheWebhookAgrees(t *testing.T) {
 	var answer string
 	var err error
-	r := staleRig(t, func(context.Context) (string, error) { return answer, err })
+	r := staleRig(t, func(context.Context) (string, time.Time, error) { return answer, since, err })
 	own := r.a.digest
 
 	// The webhook is down, still renders the old sidecar or answers nothing.
@@ -88,17 +97,16 @@ func TestEvictsOnlyWhenTheWebhookAgrees(t *testing.T) {
 // mutated, so admission does not reach it. Evicting it only recreates it stale.
 func TestNoEvictionInANamespaceThatBypassesAdmission(t *testing.T) {
 	cfg := testConfig(t, "-routed-namespaces=vpn,other")
-	dig := digestOf(cfg)
+	dg := digestOf(cfg)
 	inNS := func(ns string) podOpt { return func(p *corev1.Pod) { p.Namespace = ns } }
 	r := newRig(t, cfg,
 		// Created before the webhook had the digest: legitimately stale.
 		mkPod("old-stale", "10.42.1.7", 1, withAnn(annot.KeyInjected, "0000"), withController("ReplicaSet", "x"), inNS("other")),
 		mkPod("bypassed", "10.42.1.6", 5, withAnn(annot.KeyInjected, "0000"), withController("ReplicaSet", "x"), inNS("vpn")),
 		mkPod("older-in-vpn", "10.42.1.8", 1, withAnn(annot.KeyInjected, "0000"), withController("ReplicaSet", "x"), inNS("vpn")),
-		mkPod("current", "10.42.1.5", 0, withAnn(annot.KeyInjected, dig), withController("ReplicaSet", "x"), inNS("vpn")),
+		mkPod("current", "10.42.1.5", 0, withAnn(annot.KeyInjected, dg), withController("ReplicaSet", "x"), inNS("vpn")),
 	)
-	r.a.deps.Digest = func(context.Context) (string, error) { return dig, nil }
-	r.a.now = func() time.Time { return epoch.Add(3 * time.Minute) }
+	r.a.deps.Digest = func(context.Context) (string, time.Time, error) { return dg, epoch.Add(3 * time.Minute), nil }
 
 	r.a.evictOne(r.ctx)
 	r.a.evictOne(r.ctx)
@@ -112,40 +120,74 @@ func TestNoEvictionInANamespaceThatBypassesAdmission(t *testing.T) {
 	}
 }
 
-// The digest time restarts when the webhook leaves the digest, so a webhook that
-// returns with it has to be seen again before a pod counts as bypassed.
-func TestBypassGuardNeedsTheWebhookOnTheCurrentDigest(t *testing.T) {
-	var answer string
-	r := staleRig(t, func(context.Context) (string, error) { return answer, nil })
-	now := epoch.Add(3 * time.Minute)
-	r.a.now = func() time.Time { return now }
+// The guard takes the time from the webhook and keeps no state of the gateway, so
+// a restart of the gateway does not lift it. A webhook without a start time never
+// causes an eviction.
+func TestBypassGuardUsesTheWebhookTime(t *testing.T) {
+	var reported time.Time
+	r := staleRig(t, nil)
+	r.a.deps.Digest = func(context.Context) (string, time.Time, error) { return r.a.digest, reported, nil }
 
-	answer = "0000"
 	r.a.evictOne(r.ctx)
-	if !r.a.digestSince.IsZero() || len(evictions(r)) != 0 {
-		t.Fatalf("since %v evictions %v with an old webhook", r.a.digestSince, evictions(r))
+	if got := evictions(r); len(got) != 0 {
+		t.Fatalf("evicted %v for a webhook without a start time", got)
 	}
-	answer = r.a.digest
-	r.a.evictOne(r.ctx)
-	if !r.a.digestSince.Equal(now) {
-		t.Errorf("since %v, want %v", r.a.digestSince, now)
-	}
-	// young-stale (5 min) is newer than the digest, old-stale is not: the namespace is
+
+	// young-stale (5 min) is newer than the start, old-stale is not: the namespace is
 	// skipped.
+	reported = epoch.Add(4 * time.Minute)
+	r.a.evictOne(r.ctx)
 	if got := evictions(r); len(got) != 0 {
 		t.Errorf("evicted %v in a namespace with a bypassed pod", got)
 	}
-	// Later evictions keep the first time, not the latest.
-	now = now.Add(time.Hour)
+
+	// A fresh gateway state reaches the same decision.
+	r.a.bypassed = map[string]bool{}
 	r.a.evictOne(r.ctx)
-	if !r.a.digestSince.Equal(epoch.Add(3 * time.Minute)) {
-		t.Errorf("since moved to %v", r.a.digestSince)
+	if got := evictions(r); len(got) != 0 {
+		t.Errorf("evicted %v after the gateway lost its state", got)
+	}
+
+	// A webhook restart after the young pod moves the start time past it, and the
+	// stale pods are older than the digest again.
+	reported = epoch.Add(10 * time.Minute)
+	r.a.evictOne(r.ctx)
+	if got := evictions(r); !reflect.DeepEqual(got, []string{"old-stale"}) {
+		t.Errorf("evicted %v after a webhook restart", got)
+	}
+}
+
+// A pod created within the margin before the webhook start counts as created after
+// it, so the clock difference to the API server cannot cause an eviction loop.
+func TestBypassGuardMargin(t *testing.T) {
+	r := staleRig(t, nil)
+	young := epoch.Add(5 * time.Minute)
+	for _, tt := range []struct {
+		name   string
+		since  time.Time
+		evicts bool
+	}{
+		{"webhook started a minute after the pod", young.Add(time.Minute), true},
+		{"webhook started past the margin after the pod", young.Add(sinceMargin + time.Second), true},
+		{"webhook started within the margin after the pod", young.Add(sinceMargin), false},
+		{"webhook started a second after the pod", young.Add(time.Second), false},
+		{"webhook started before the pod", young.Add(-time.Second), false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r.cs.ClearActions()
+			r.a.bypassed = map[string]bool{}
+			r.a.deps.Digest = func(context.Context) (string, time.Time, error) { return r.a.digest, tt.since, nil }
+			r.a.evictOne(r.ctx)
+			if got := len(evictions(r)) > 0; got != tt.evicts {
+				t.Errorf("evicted %v", evictions(r))
+			}
+		})
 	}
 }
 
 func TestEvictionCarriesTheUIDPrecondition(t *testing.T) {
-	r := staleRig(t, func(context.Context) (string, error) { return "", nil })
-	r.a.deps.Digest = func(context.Context) (string, error) { return r.a.digest, nil }
+	r := staleRig(t, nil)
+	r.a.deps.Digest = func(context.Context) (string, time.Time, error) { return r.a.digest, since, nil }
 	r.a.evictOne(r.ctx)
 	for _, a := range r.cs.Actions() {
 		if a.Matches("create", "pods") && a.GetSubresource() == "eviction" {
@@ -161,7 +203,7 @@ func TestEvictionCarriesTheUIDPrecondition(t *testing.T) {
 }
 
 func TestStaleWithoutControllerOnlyGetsAnEvent(t *testing.T) {
-	r := staleRig(t, func(context.Context) (string, error) { return "", nil })
+	r := staleRig(t, dig(""))
 	r.reconcile(t)
 	if got := r.events.reasons("vpn/orphan"); !reflect.DeepEqual(got, []string{"StaleSidecar"}) {
 		t.Errorf("events of the orphan: %v", got)
@@ -188,7 +230,7 @@ func TestEvictLoopEvictsOnePerInterval(t *testing.T) {
 	cfg := testConfig(t, "-evict-interval=50ms")
 	r := staleRig(t, nil, "-evict-interval=50ms")
 	_ = cfg
-	r.a.deps.Digest = func(context.Context) (string, error) { return r.a.digest, nil }
+	r.a.deps.Digest = func(context.Context) (string, time.Time, error) { return r.a.digest, since, nil }
 	ctx, cancel := context.WithCancel(r.ctx)
 	defer cancel()
 	done := make(chan struct{})
@@ -208,6 +250,8 @@ func TestEvictLoopEvictsOnePerInterval(t *testing.T) {
 func TestDigestFunc(t *testing.T) {
 	var status atomic.Int32
 	status.Store(http.StatusOK)
+	var body atomic.Value
+	body.Store(`{"digest":"abc123","since":"2026-11-28T10:00:00Z"}`)
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != webhook.DigestPath || r.Method != http.MethodGet {
 			http.NotFound(w, r)
@@ -217,7 +261,7 @@ func TestDigestFunc(t *testing.T) {
 			http.Error(w, "no", int(status.Load()))
 			return
 		}
-		_, _ = w.Write([]byte(`{"digest":"abc123"}`))
+		_, _ = w.Write([]byte(body.Load().(string)))
 	}))
 	srv.TLS = &tls.Config{MinVersion: tls.VersionTLS12}
 	srv.StartTLS()
@@ -228,11 +272,20 @@ func TestDigestFunc(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, err := f(context.Background()); err != nil || got != "abc123" {
-		t.Errorf("digest %q, %v", got, err)
+	if got, since, err := f(context.Background()); err != nil || got != "abc123" || !since.Equal(time.Date(2026, 11, 28, 10, 0, 0, 0, time.UTC)) {
+		t.Errorf("digest %q since %v, %v", got, since, err)
+	}
+	// A response without a start time yields a zero time.
+	body.Store(`{"digest":"abc123"}`)
+	if got, since, err := f(context.Background()); err != nil || got != "abc123" || !since.IsZero() {
+		t.Errorf("digest %q since %v, %v", got, since, err)
+	}
+	body.Store(`{"digest":"abc123","since":"yesterday"}`)
+	if _, _, err := f(context.Background()); err == nil {
+		t.Error("an unparsable start time is accepted")
 	}
 	status.Store(http.StatusInternalServerError)
-	if _, err := f(context.Background()); err == nil {
+	if _, _, err := f(context.Background()); err == nil {
 		t.Error("a 500 is not an error")
 	}
 
@@ -240,7 +293,7 @@ func TestDigestFunc(t *testing.T) {
 	wrong := otherCA(t)
 	f, _ = NewDigestFunc(srv.URL, wrong)
 	status.Store(http.StatusOK)
-	if _, err := f(context.Background()); err == nil {
+	if _, _, err := f(context.Background()); err == nil {
 		t.Error("the digest is read from a server the CA does not vouch for")
 	}
 
@@ -250,7 +303,7 @@ func TestDigestFunc(t *testing.T) {
 	srv13.StartTLS()
 	defer srv13.Close()
 	f, _ = NewDigestFunc(srv13.URL, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv13.Certificate().Raw}))
-	if _, err := f(context.Background()); err == nil {
+	if _, _, err := f(context.Background()); err == nil {
 		t.Error("a TLS 1.2 server is accepted")
 	}
 

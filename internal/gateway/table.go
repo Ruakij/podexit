@@ -92,7 +92,9 @@ func podKey(p *corev1.Pod) string { return p.Namespace + "/" + p.Name }
 // routable reports whether the pod can have a working network: it runs on its own
 // network namespace and has not reached a terminal phase. A terminating pod stays
 // routable, since its containers may run through the grace period and its
-// sidecar must keep its tunnel until the pod object is gone or terminal.
+// sidecar must keep its tunnel until the pod object is gone or terminal. Once the
+// sidecar of a terminating pod has stopped, the pod IP may be released to a new
+// pod, so the pod no longer owns a peer (see ownsPeer).
 func routable(p *corev1.Pod) bool {
 	return !p.Spec.HostNetwork &&
 		p.Status.Phase != corev1.PodSucceeded && p.Status.Phase != corev1.PodFailed
@@ -100,6 +102,25 @@ func routable(p *corev1.Pod) bool {
 
 // live is routable and not on its way out.
 func live(p *corev1.Pod) bool { return routable(p) && p.DeletionTimestamp == nil }
+
+// sidecarRunning reports whether the podexit client of the pod is running.
+func sidecarRunning(p *corev1.Pod) bool {
+	for _, st := range p.Status.InitContainerStatuses {
+		if st.Name == inject.ContainerName {
+			return st.State.Running != nil
+		}
+	}
+	return false
+}
+
+// ownsPeer reports whether a pod with the sidecar may still hold a peer. A
+// terminating pod keeps it only while its client runs, since the kubelet clears
+// the pod IPs and the CNI may hand the address to a new pod once the sandbox goes.
+// A new pod that takes over the address must not meet the stale peer of the old
+// one.
+func ownsPeer(p *corev1.Pod) bool {
+	return p.DeletionTimestamp == nil || sidecarRunning(p)
+}
 
 // podIP returns the pod IP of family outer.
 func podIP(p *corev1.Pod, outer addr.Family) (netip.Addr, bool) {
@@ -169,10 +190,14 @@ func BuildTable(cfg addr.Config, outer addr.Family, pods []*corev1.Pod) (*Table,
 		if !ok {
 			continue
 		}
-		t.PodIPs = append(t.PodIPs, ip)
 		if !hasSidecar(pod) {
+			t.PodIPs = append(t.PodIPs, ip)
 			continue
 		}
+		if !ownsPeer(pod) {
+			continue
+		}
+		t.PodIPs = append(t.PodIPs, ip)
 		p, ps := newPeer(cfg, pod, ip)
 		problems = append(problems, ps...)
 		if p == nil {

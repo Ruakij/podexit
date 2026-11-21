@@ -122,6 +122,35 @@ func TestBuildTableCollisionOldestWins(t *testing.T) {
 			problemFor: "vpn/new",
 		},
 		{
+			name: "a terminating pod with a stopped sidecar has no peer, so its address goes to the new pod",
+			pods: []*corev1.Pod{
+				mkPod("dying", "10.42.1.5", 1, func(p *corev1.Pod) { p.DeletionTimestamp = &now }, sidecarStopped),
+				mkPod("new", "10.42.1.5", 5),
+			},
+			peers: []string{"vpn/new"},
+		},
+		{
+			name: "a terminating pod without a sidecar status has no peer",
+			pods: []*corev1.Pod{
+				mkPod("dying", "10.42.1.5", 1, func(p *corev1.Pod) { p.DeletionTimestamp = &now; p.Status.InitContainerStatuses = nil }),
+			},
+			peers: nil,
+		},
+		{
+			name: "a terminating pod whose IPs are cleared has no peer",
+			pods: []*corev1.Pod{
+				mkPod("dying", "10.42.1.5", 1, func(p *corev1.Pod) { p.DeletionTimestamp = &now; p.Status.PodIP, p.Status.PodIPs = "", nil }),
+			},
+			peers: nil,
+		},
+		{
+			name: "a live pod with a stopped sidecar keeps its peer, since the client restarts",
+			pods: []*corev1.Pod{
+				mkPod("live", "10.42.1.5", 1, sidecarStopped),
+			},
+			peers: []string{"vpn/live"},
+		},
+		{
 			name: "a terminating pod loses its address to a new pod without a warning",
 			pods: []*corev1.Pod{
 				mkPod("dying", "10.42.1.5", 1, func(p *corev1.Pod) { p.DeletionTimestamp = &now }),
@@ -295,5 +324,18 @@ func TestDirectoryBeforeTheFirstTable(t *testing.T) {
 	}
 	if _, _, ok := d.Reverse(netip.MustParseAddr("198.18.0.5")); ok {
 		t.Error("reverse in an empty directory")
+	}
+}
+
+// The pod IP of a terminating pod whose client stopped may belong to a new pod,
+// so it is neither a peer nor a source of the control port.
+func TestBuildTableDropsStoppedTerminatingPodFromSources(t *testing.T) {
+	cfg := testConfig(t)
+	now := metav1.Now()
+	tbl, _ := BuildTable(cfg.Addr, addr.IPv4, []*corev1.Pod{
+		mkPod("dying", "10.42.1.5", 1, func(p *corev1.Pod) { p.DeletionTimestamp = &now }, sidecarStopped),
+	})
+	if len(tbl.Peers) != 0 || len(tbl.PodIPs) != 0 {
+		t.Errorf("peers %v, pod IPs %v", keys(tbl), tbl.PodIPs)
 	}
 }

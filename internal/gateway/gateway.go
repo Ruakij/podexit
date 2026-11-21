@@ -123,6 +123,10 @@ type Options struct {
 	Interval time.Duration
 	// InstanceID identifies this agent start, random if empty.
 	InstanceID string
+	// NonceKey keys the per-peer nonces of the control protocol, random if empty.
+	// It stays in memory, so a restarted gateway hands out other nonces and every
+	// client says hello again.
+	NonceKey []byte
 }
 
 func (o Options) withDefaults() Options {
@@ -139,6 +143,10 @@ func (o Options) withDefaults() Options {
 		var b [8]byte
 		_, _ = rand.Read(b[:])
 		o.InstanceID = hex.EncodeToString(b[:])
+	}
+	if len(o.NonceKey) == 0 {
+		o.NonceKey = make([]byte, 32)
+		_, _ = rand.Read(o.NonceKey)
 	}
 	return o
 }
@@ -202,11 +210,9 @@ type Agent struct {
 	trigger chan struct{}
 	ready   atomic.Bool
 
-	// now is the clock of the eviction guard.
-	now func() time.Time
-	// The fields below belong to the eviction loop.
-	digestSince time.Time
-	bypassed    map[string]bool
+	// bypassed is the state of the eviction guard that was last logged. It belongs
+	// to the eviction loop.
+	bypassed map[string]bool
 
 	// The fields below belong to the reconcile.
 	setup      *setupKey
@@ -236,7 +242,6 @@ func newAgent(cfg *config.ResolvedGateway, deps Deps, opts Options) (*Agent, err
 		handler:   &handler{instance: opts.InstanceID, version: cfg.Version},
 		dir:       &directory{},
 		trigger:   make(chan struct{}, 1),
-		now:       time.Now,
 		bypassed:  map[string]bool{},
 		reported:  map[problemKey]string{},
 		prevAvail: map[addr.Family]string{},
@@ -536,12 +541,16 @@ func (a *Agent) gatewayAddrs(fams []addr.Family) api.Addrs {
 }
 
 // reconcile runs one pass and sets the readiness from it: the gateway is ready
-// while the last pass succeeded and, in vpn mode, the exit serves a family. A
-// failed pass or a closed exit takes it out of the Service endpoints, since its
-// clients are locked or would lose their traffic.
+// while the last pass had no global failure and, in vpn mode, the exit serves a
+// family. A global failure (the firewall, the routes, the tunnel setup, the pod
+// list, the sockets) or a closed exit takes it out of the Service endpoints, since
+// its clients are locked or would lose their traffic. An error that concerns one
+// pod (its tunnel, the conntrack entries of an address) is logged and retried, but
+// keeps the gateway ready: otherwise one pod that fails could take the tunnels of
+// all others out of the Service. The returned error covers both kinds.
 func (a *Agent) reconcile() error {
 	a.exitServes = true
-	err := a.apply()
+	soft, err := a.apply()
 	switch {
 	case err != nil:
 		a.setReady(false, "the last reconcile failed: "+err.Error())
@@ -550,36 +559,37 @@ func (a *Agent) reconcile() error {
 	default:
 		a.setReady(true, "")
 	}
-	return err
+	return errors.Join(err, errors.Join(soft...))
 }
 
 // apply makes the system equal to the pods and the exit. The order keeps
 // traffic whole: a peer is added before the firewall admits it and the snapshot
-// answers its hello, and removed after both stopped mentioning it.
-func (a *Agent) apply() error {
+// answers its hello, and removed after both stopped mentioning it. err holds the
+// global failures, soft the ones of single pods.
+func (a *Agent) apply() (soft []error, err error) {
 	cfg := a.cfg
 	link, err := a.deps.Pod.Info()
 	if err != nil {
-		return fmt.Errorf("read %s: %w", nft.DefaultPodInterface, err)
+		return nil, fmt.Errorf("read %s: %w", nft.DefaultPodInterface, err)
 	}
 	own, ok := ownAddr(link.Addrs, cfg.OuterFamily)
 	if !ok {
-		return fmt.Errorf("%s has no %s address", nft.DefaultPodInterface, cfg.OuterFamily)
+		return nil, fmt.Errorf("%s has no %s address", nft.DefaultPodInterface, cfg.OuterFamily)
 	}
 	st := a.deps.Exit.State()
 	mtu, err := a.tunnelMTU(link.MTU, st)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	carried, avail := a.families(mtu, st)
 	if len(carried) == 0 {
-		return errors.New("no tunnel family is left")
+		return nil, errors.New("no tunnel family is left")
 	}
 	a.exitServes = cfg.Exit != config.ExitVPN || len(avail) > 0
 
 	pods, err := a.watch.list()
 	if err != nil {
-		return fmt.Errorf("list pods: %w", err)
+		return nil, fmt.Errorf("list pods: %w", err)
 	}
 	table, problems := BuildTable(cfg.Addr, cfg.OuterFamily, pods)
 	stale := stalePods(pods, a.digest)
@@ -608,7 +618,7 @@ func (a *Agent) apply() error {
 			gc.TunnelIPv6 = cfg.Addr.TunnelIPv6
 		}
 		if err := a.deps.Tunnel.SetupGateway(gc); err != nil {
-			return errors.Join(append(errs, fmt.Errorf("set up the %s tunnel: %w", cfg.Flags.TunnelDriver, err))...)
+			return nil, errors.Join(append(errs, fmt.Errorf("set up the %s tunnel: %w", cfg.Flags.TunnelDriver, err))...)
 		}
 		a.setup = &key
 		klog.InfoS("tunnel set up", "driver", cfg.Flags.TunnelDriver, "mtu", mtu, "families", fmt.Sprintf("%v", carried), "podIP", own)
@@ -619,10 +629,10 @@ func (a *Agent) apply() error {
 	if err != nil {
 		// Without the kernel state no peer is added or removed. The peers that exist
 		// keep working and the firewall stays as it is.
-		return errors.Join(append(errs, fmt.Errorf("list tunnel peers: %w", err))...)
+		return nil, errors.Join(append(errs, fmt.Errorf("list tunnel peers: %w", err))...)
 	}
 	ready, changes, perr := a.syncPeers(wanted, have, force)
-	errs = append(errs, perr...)
+	soft = append(soft, perr...)
 
 	if err := a.listen(own, carried); err != nil {
 		errs = append(errs, err)
@@ -634,14 +644,14 @@ func (a *Agent) apply() error {
 	problems = append(problems, tp...)
 	spec, err := a.spec(carried, avail, table, ready, forwards, traffic)
 	if err != nil {
-		return errors.Join(append(errs, err)...)
+		return soft, errors.Join(append(errs, err)...)
 	}
 	if err := a.deps.Firewall.Apply(spec); err != nil {
-		return errors.Join(append(errs, fmt.Errorf("nft: %w", err))...)
+		return soft, errors.Join(append(errs, fmt.Errorf("nft: %w", err))...)
 	}
 
 	base := snapshot{
-		instance: a.opts.InstanceID, version: cfg.Version,
+		instance: a.opts.InstanceID, version: cfg.Version, nonceKey: a.opts.NonceKey,
 		driver: cfg.Flags.TunnelDriver, outer: cfg.OuterFamily,
 		mtu: mtu, gateway: gw, avail: avail,
 		dns: dnsAddrs(gw),
@@ -655,10 +665,10 @@ func (a *Agent) apply() error {
 	a.handler.snap.Store(newSnapshot(base, ready, table.Rejected))
 	a.dir.set(ready)
 
-	errs = append(errs, a.removePeers(changes)...)
+	soft = append(soft, a.removePeers(changes)...)
 
 	a.report(problems)
-	return errors.Join(errs...)
+	return soft, errors.Join(errs...)
 }
 
 func dnsAddrs(gw api.Addrs) []netip.Addr {
@@ -746,7 +756,7 @@ func (a *Agent) removePeers(ch peerChanges) []error {
 		}
 		n, err := a.deps.Router.FlushConntrack(ip)
 		if err != nil {
-			errs = append(errs, err)
+			errs = append(errs, fmt.Errorf("flush the conntrack entries of %s: %w", ip, err))
 			continue
 		}
 		klog.V(2).InfoS("conntrack flushed", "address", ip, "entries", n)

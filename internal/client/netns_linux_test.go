@@ -45,6 +45,9 @@ var (
 
 const echoPort = 7777
 
+// standInNonce is the nonce of the stand-in gateway.
+const standInNonce = "00112233445566778899aabbccddeeff"
+
 type rig struct {
 	t   *testing.T
 	lab *nstest.Lab
@@ -221,6 +224,7 @@ func (r *rig) HandleHello(_ netip.Addr, _ *api.Hello) *api.HelloReply {
 		GatewayVersion: "stand-in",
 		InstanceID:     inst,
 		ParamsDigest:   inst,
+		Nonce:          standInNonce,
 	}
 	if r.c.Driver == tunnel.VXLAN {
 		rep.VXLANID = cfg.VXLANID
@@ -247,7 +251,7 @@ func (r *rig) HandleEcho(_ netip.Addr, _ *api.Echo) *api.EchoReply {
 	if r.down {
 		return nil
 	}
-	return &api.EchoReply{InstanceID: r.instance, ParamsDigest: r.instance, Families: r.families}
+	return &api.EchoReply{InstanceID: r.instance, ParamsDigest: r.instance, Nonce: standInNonce, Families: r.families}
 }
 
 func contains(fs []addr.Family, f addr.Family) bool {
@@ -302,9 +306,9 @@ func (r *rig) start() {
 	d.helloOpts = []control.Option{control.WithTimeout(300 * time.Millisecond), control.WithRetries(0)}
 	gwPod := lab.Pod(lab.G, r.outerV4())
 	d.resolve = func(context.Context, string, []netip.Addr) ([]netip.Addr, error) { return []netip.Addr{gwPod}, nil }
-	d.echo = func(ctx context.Context, gw, self netip.Addr, seq uint64) (*api.EchoReply, error) {
+	d.echo = func(ctx context.Context, gw, self netip.Addr, seq uint64, nonce, instanceID string) (*api.EchoReply, error) {
 		return control.Echo(ctx, netip.AddrPortFrom(gw, api.ControlPort), seq,
-			control.WithLocalAddr(self), control.WithTimeout(300*time.Millisecond), control.WithRetries(0))
+			control.WithLocalAddr(self), control.WithNonce(nonce, instanceID), control.WithTimeout(300*time.Millisecond), control.WithRetries(0))
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	r.cancel = cancel

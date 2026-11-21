@@ -3,6 +3,7 @@
 package gateway
 
 import (
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -21,10 +22,12 @@ import (
 // reconcile builds a new one and swaps the pointer, so the read loop never locks.
 type snapshot struct {
 	instance, version string
-	driver            string
-	outer             addr.Family
-	ports             []api.Port
-	mtu               int
+	// nonceKey keys the nonce of every peer.
+	nonceKey []byte
+	driver   string
+	outer    addr.Family
+	ports    []api.Port
+	mtu      int
 	// vxlanID is the VNI of the vxlan driver, zero for the other drivers.
 	vxlanID uint32
 	// gateway are the gateway tunnel addresses of the carried families.
@@ -42,6 +45,8 @@ type snapshot struct {
 type peerView struct {
 	peer   *Peer
 	digest string
+	// nonce is what the hello reply hands to the pod and every echo reply repeats.
+	nonce string
 }
 
 // newSnapshot indexes the peers that have a tunnel.
@@ -51,7 +56,7 @@ func newSnapshot(base snapshot, peers []*Peer, rejected map[netip.Addr]Rejected)
 	s.byTunnel = make(map[netip.Addr]*peerView, 2*len(peers))
 	s.rejected = rejected
 	for _, p := range peers {
-		v := &peerView{peer: p, digest: paramsDigest(&s, p)}
+		v := &peerView{peer: p, digest: paramsDigest(&s, p), nonce: peerNonce(s.nonceKey, p)}
 		s.byPodIP[p.PodIP] = v
 		for _, f := range p.Families() {
 			s.byTunnel[p.Addr(f)] = v
@@ -75,6 +80,19 @@ func paramsDigest(s *snapshot, p *Peer) string {
 		fmt.Fprintf(h, "dns=%s\n", d)
 	}
 	return hex.EncodeToString(h.Sum(nil))[:16]
+}
+
+// peerNonce derives the nonce of a peer from the key of this gateway process, the
+// pod IP and the tunnel addresses. It is the same on every call, so hello and echo
+// need no table of nonces, and differs per peer and per gateway start. Only the pod
+// learns it, from the hello reply over eth0.
+func peerNonce(key []byte, p *Peer) string {
+	m := hmac.New(sha256.New, key)
+	for _, a := range []netip.Addr{p.PodIP, p.IPv4, p.IPv6} {
+		b := a.As16()
+		m.Write(b[:])
+	}
+	return hex.EncodeToString(m.Sum(nil)[:api.NonceBytes])
 }
 
 // families returns the families of p that the gateway offers now.
@@ -128,6 +146,7 @@ func (h *handler) HandleHello(src netip.Addr, req *api.Hello) *api.HelloReply {
 			GatewayVersion: s.version,
 			InstanceID:     s.instance,
 			ParamsDigest:   v.digest,
+			Nonce:          v.nonce,
 		}
 	}
 	if r, ok := s.rejected[src]; ok {
@@ -147,5 +166,5 @@ func (h *handler) HandleEcho(src netip.Addr, _ *api.Echo) *api.EchoReply {
 	if !ok {
 		return nil
 	}
-	return &api.EchoReply{InstanceID: s.instance, ParamsDigest: v.digest, Families: s.families(v.peer)}
+	return &api.EchoReply{InstanceID: s.instance, ParamsDigest: v.digest, Nonce: v.nonce, Families: s.families(v.peer)}
 }

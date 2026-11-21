@@ -72,7 +72,7 @@ type deps struct {
 	resolve func(ctx context.Context, name string, servers []netip.Addr) ([]netip.Addr, error)
 	// echo sends one echo to the gateway tunnel address gw from the tunnel
 	// address self.
-	echo func(ctx context.Context, gw, self netip.Addr, seq uint64) (*api.EchoReply, error)
+	echo func(ctx context.Context, gw, self netip.Addr, seq uint64, nonce, instanceID string) (*api.EchoReply, error)
 
 	readyFile   string
 	controlPort uint16
@@ -96,9 +96,9 @@ func newDeps(h host) deps {
 	return d
 }
 
-func (d deps) echoOverTunnel(ctx context.Context, gw, self netip.Addr, seq uint64) (*api.EchoReply, error) {
+func (d deps) echoOverTunnel(ctx context.Context, gw, self netip.Addr, seq uint64, nonce, instanceID string) (*api.EchoReply, error) {
 	return control.Echo(ctx, netip.AddrPortFrom(gw, d.controlPort), seq,
-		control.WithLocalAddr(self), control.WithTimeout(echoTimeout), control.WithRetries(echoRetries))
+		control.WithLocalAddr(self), control.WithNonce(nonce, instanceID), control.WithTimeout(echoTimeout), control.WithRetries(echoRetries))
 }
 
 // session is the tunnel one successful hello built.
@@ -366,11 +366,8 @@ func (c *client) configure(reply *api.HelloReply, gws []netip.Addr) (*session, e
 			s.selfTunnel[f], s.gwTunnel[f] = reply.Pod.IPv4, reply.Gateway.IPv4
 		}
 	}
-	devs, err := c.d.host.SetupTunnel(reply.Driver, tunnel.ClientConfig{Config: tcfg, Self: selfPeer, MTU: mtu}, gwPeer)
-	if err != nil {
-		return nil, fatalError{fmt.Errorf("tunnel driver %s: %w", reply.Driver, err)}
-	}
-
+	// The lock opens the ports of the reply before the driver binds them, so the
+	// first packet on a new tunnel port already meets the filter.
 	c.ports = portNumbers(reply.Ports)
 	c.protos = nil
 	if reply.Driver == tunnel.IPIP {
@@ -378,7 +375,15 @@ func (c *client) configure(reply *api.HelloReply, gws []netip.Addr) (*session, e
 			c.protos = append(c.protos, ipProtocol(f))
 		}
 	}
+	if err := c.applyLock(); err != nil {
+		return nil, fatalError{fmt.Errorf("leak lock: %w", err)}
+	}
+	devs, err := c.d.host.SetupTunnel(reply.Driver, tunnel.ClientConfig{Config: tcfg, Self: selfPeer, MTU: mtu}, gwPeer)
+	if err != nil {
+		return nil, fatalError{fmt.Errorf("tunnel driver %s: %w", reply.Driver, err)}
+	}
 	c.devices = nil
+
 	var defs []route.TunnelDefault
 	for _, f := range s.families {
 		dev := devs[f]
@@ -396,6 +401,7 @@ func (c *client) configure(reply *api.HelloReply, gws []netip.Addr) (*session, e
 		}
 		defs = append(defs, def)
 	}
+	// The devices are known only now. The lock lets traffic from them pass.
 	if err := c.applyLock(); err != nil {
 		return nil, fatalError{fmt.Errorf("leak lock: %w", err)}
 	}
@@ -450,7 +456,7 @@ func (c *client) echoRound(ctx context.Context, s *session) ([]*api.EchoReply, e
 	var out []*api.EchoReply
 	for _, f := range s.families {
 		c.seq++
-		r, err := c.d.echo(ctx, s.gwTunnel[f], s.selfTunnel[f], c.seq)
+		r, err := c.d.echo(ctx, s.gwTunnel[f], s.selfTunnel[f], c.seq, s.reply.Nonce, s.reply.InstanceID)
 		if err != nil {
 			return nil, fmt.Errorf("echo over the tunnel, %s: %w", f, err)
 		}

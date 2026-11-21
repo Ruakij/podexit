@@ -40,8 +40,11 @@ func okReply() *api.HelloReply {
 		MTU:          1400,
 		InstanceID:   "inst-1",
 		ParamsDigest: "digest-1",
+		Nonce:        testNonce,
 	}
 }
+
+const testNonce = "00112233445566778899aabbccddeeff"
 
 func (h *fakeHandler) HandleHello(src netip.Addr, _ *api.Hello) *api.HelloReply {
 	h.mu.Lock()
@@ -58,7 +61,7 @@ func (h *fakeHandler) HandleEcho(src netip.Addr, _ *api.Echo) *api.EchoReply {
 	defer h.mu.Unlock()
 	h.echoes = append(h.echoes, src)
 	// The wrong Seq on purpose: the server must overwrite it.
-	return &api.EchoReply{Seq: 999, InstanceID: "inst-1", ParamsDigest: "digest-1", Families: []addr.Family{addr.IPv4}}
+	return &api.EchoReply{Seq: 999, InstanceID: "inst-1", ParamsDigest: "digest-1", Nonce: testNonce, Families: []addr.Family{addr.IPv4}}
 }
 
 var loopback = netip.MustParseAddr("127.0.0.1")

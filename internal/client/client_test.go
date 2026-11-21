@@ -58,6 +58,8 @@ type setupCall struct {
 	driver string
 	cfg    tunnel.ClientConfig
 	gw     tunnel.Peer
+	// lock is the last lock spec applied when the driver was called, nil if none.
+	lock *nft.ClientSpec
 }
 
 type fakeHost struct {
@@ -112,7 +114,11 @@ func (h *fakeHost) SetupTunnel(driver string, cfg tunnel.ClientConfig, gw tunnel
 	if h.setupErr != nil {
 		return nil, h.setupErr
 	}
-	h.setups = append(h.setups, setupCall{driver, cfg, gw})
+	call := setupCall{driver: driver, cfg: cfg, gw: gw}
+	if len(h.locks) > 0 {
+		call.lock = &h.locks[len(h.locks)-1]
+	}
+	h.setups = append(h.setups, call)
 	out := map[addr.Family]string{}
 	for _, f := range cfg.Families {
 		out[f] = h.devices[f]
@@ -176,6 +182,9 @@ type fakeGateway struct {
 	reply    api.HelloReply
 	families []addr.Family
 	down     bool
+	// echoNonce, if set, replaces the nonce of the echo replies, like a pod that
+	// answers in the place of the gateway.
+	echoNonce string
 }
 
 func baseReply() api.HelloReply {
@@ -194,8 +203,14 @@ func baseReply() api.HelloReply {
 		GatewayVersion: "gw-test",
 		InstanceID:     "inst-1",
 		ParamsDigest:   "digest-1",
+		Nonce:          goodNonce,
 	}
 }
+
+const (
+	goodNonce  = "00112233445566778899aabbccddeeff"
+	otherNonce = "ffeeddccbbaa99887766554433221100"
+)
 
 func newFakeGateway(t *testing.T, rec *recorder) *fakeGateway {
 	t.Helper()
@@ -237,7 +252,11 @@ func (g *fakeGateway) HandleEcho(_ netip.Addr, _ *api.Echo) *api.EchoReply {
 	if g.down {
 		return nil
 	}
-	return &api.EchoReply{InstanceID: g.reply.InstanceID, ParamsDigest: g.reply.ParamsDigest, Families: g.families}
+	nonce := g.reply.Nonce
+	if g.echoNonce != "" {
+		nonce = g.echoNonce
+	}
+	return &api.EchoReply{InstanceID: g.reply.InstanceID, ParamsDigest: g.reply.ParamsDigest, Nonce: nonce, Families: g.families}
 }
 
 func (g *fakeGateway) update(f func(g *fakeGateway)) {
@@ -275,9 +294,13 @@ func newHarness(t *testing.T) *harness {
 		defer h.mu.Unlock()
 		return slices.Clone(h.gateway), nil
 	}
-	h.d.echo = func(ctx context.Context, _, _ netip.Addr, seq uint64) (*api.EchoReply, error) {
-		return control.Echo(ctx, netip.AddrPortFrom(loopback, h.gw.port), seq,
+	h.d.echo = func(ctx context.Context, _, _ netip.Addr, seq uint64, nonce, instanceID string) (*api.EchoReply, error) {
+		r, err := control.Echo(ctx, netip.AddrPortFrom(loopback, h.gw.port), seq, control.WithNonce(nonce, instanceID),
 			control.WithTimeout(100*time.Millisecond), control.WithRetries(0))
+		if err != nil && ctx.Err() == nil {
+			rec.add("echo-lost")
+		}
+		return r, err
 	}
 	return h
 }
@@ -493,6 +516,29 @@ func TestIPIPOpensTheProtocols(t *testing.T) {
 	}
 }
 
+// The lock carries the tunnel ports of the reply before the driver binds them, on
+// the first build and on a reconfigure alike.
+func TestLockOpensThePortsBeforeTheDriverBinds(t *testing.T) {
+	h := newHarness(t)
+	h.start()
+	waitFor(t, "ready", h.ready)
+	n := h.host.setupCount()
+	h.gw.update(func(g *fakeGateway) {
+		g.reply.InstanceID, g.reply.ParamsDigest = "inst-2", "digest-2"
+		g.reply.Ports = []api.Port{{Family: addr.IPv4, Proto: "udp", Number: 6001}, {Family: addr.IPv6, Proto: "udp", Number: 6002}}
+	})
+	waitFor(t, "a second setup", func() bool { return h.host.setupCount() > n })
+
+	h.host.mu.Lock()
+	defer h.host.mu.Unlock()
+	if first := h.host.setups[0]; first.lock == nil || !slices.Equal(first.lock.TunnelPorts, []uint16{5555, 5556}) {
+		t.Errorf("lock at the first setup: %+v", first.lock)
+	}
+	if again := h.host.setups[n]; again.lock == nil || !slices.Equal(again.lock.TunnelPorts, []uint16{6001, 6002}) {
+		t.Errorf("lock at the setup after the change: %+v", again.lock)
+	}
+}
+
 func TestChangedReplyReconfigures(t *testing.T) {
 	h := newHarness(t)
 	h.start()
@@ -525,6 +571,58 @@ func TestChangedReplyReconfigures(t *testing.T) {
 	waitFor(t, "more echos", func() bool { return h.rec.count("echo") > e+3 })
 	if h.host.setupCount() != m {
 		t.Error("the client keeps rebuilding the tunnel")
+	}
+}
+
+// echoesBeforeHello waits for the first hello after the events from index
+// start and returns the echoes the client counted as lost until then.
+func lostEchoesBeforeHello(t *testing.T, rec *recorder, start int) int {
+	t.Helper()
+	var echoes int
+	waitFor(t, "a new hello", func() bool {
+		echoes = 0
+		for _, e := range rec.snapshot()[start:] {
+			switch e {
+			case "hello":
+				return true
+			case "echo-lost":
+				echoes++
+			}
+		}
+		return false
+	})
+	return echoes
+}
+
+// An echo reply of the same instance with another nonce is no answer: the pod
+// that sends it took over the gateway address and never saw the hello reply. It
+// counts as a lost echo, so the client says hello again only after the
+// keepalive misses.
+func TestEchoWithAnotherNonceCountsAsLost(t *testing.T) {
+	h := newHarness(t)
+	h.start()
+	waitFor(t, "ready", h.ready)
+	start := len(h.rec.snapshot())
+	h.gw.update(func(g *fakeGateway) { g.echoNonce = otherNonce })
+	if n := lostEchoesBeforeHello(t, h.rec, start); n != 2 {
+		t.Errorf("%d lost echoes before the new hello, want the 2 misses", n)
+	}
+}
+
+// A restarted gateway has a new key, so its echo reply carries another nonce and
+// another instance ID. The instance change makes the client say hello at once,
+// without waiting for the misses.
+func TestRestartedGatewayTriggersHelloAtOnce(t *testing.T) {
+	h := newHarness(t)
+	h.start()
+	waitFor(t, "ready", h.ready)
+	start := len(h.rec.snapshot())
+	h.gw.update(func(g *fakeGateway) {
+		g.reply.InstanceID = "inst-2"
+		g.reply.Nonce = otherNonce
+	})
+	if n := lostEchoesBeforeHello(t, h.rec, start); n != 0 {
+		t.Errorf("%d lost echoes before the new hello, want none", n)
 	}
 }
 

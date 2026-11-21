@@ -74,8 +74,9 @@ func mkPod(name, ip string, age int, opts ...podOpt) *corev1.Pod {
 			CreationTimestamp: metav1.NewTime(epoch.Add(time.Duration(age) * time.Minute)),
 			Annotations:       map[string]string{},
 		},
-		Spec:   corev1.PodSpec{InitContainers: []corev1.Container{{Name: inject.ContainerName}}},
-		Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: ip, PodIPs: []corev1.PodIP{{IP: ip}}},
+		Spec: corev1.PodSpec{InitContainers: []corev1.Container{{Name: inject.ContainerName}}},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: ip, PodIPs: []corev1.PodIP{{IP: ip}},
+			InitContainerStatuses: []corev1.ContainerStatus{{Name: inject.ContainerName, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}}},
 	}
 	for _, o := range opts {
 		o(p)
@@ -94,7 +95,12 @@ func withController(kind, name string) podOpt {
 	}
 }
 
-func noSidecar(p *corev1.Pod) { p.Spec.InitContainers = nil }
+func noSidecar(p *corev1.Pod) { p.Spec.InitContainers, p.Status.InitContainerStatuses = nil, nil }
+
+// sidecarStopped marks the podexit client of the pod as terminated.
+func sidecarStopped(p *corev1.Pod) {
+	p.Status.InitContainerStatuses = []corev1.ContainerStatus{{Name: inject.ContainerName, State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{}}}}
+}
 
 // callLog orders the calls of all fakes.
 type callLog struct {
@@ -124,6 +130,8 @@ type fakeTunnel struct {
 	ports    []tunnel.Port
 	failAdd  map[netip.Addr]bool
 	peersErr error
+	// failRemove makes RemovePeer fail for these pod IPs.
+	failRemove map[netip.Addr]bool
 }
 
 func (f *fakeTunnel) SetupGateway(c tunnel.GatewayConfig) error {
@@ -149,6 +157,9 @@ func (f *fakeTunnel) RemovePeer(p tunnel.Peer) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.log.add("remove %s", p.PodIP)
+	if f.failRemove[p.PodIP] {
+		return fmt.Errorf("remove %s failed", p.PodIP)
+	}
 	delete(f.peers, p.PodIP)
 	return nil
 }
@@ -179,6 +190,7 @@ type fakeFirewall struct {
 	log   *callLog
 	mu    sync.Mutex
 	specs []nft.GatewaySpec
+	err   error
 }
 
 func (f *fakeFirewall) Apply(s nft.GatewaySpec) error {
@@ -186,7 +198,7 @@ func (f *fakeFirewall) Apply(s nft.GatewaySpec) error {
 	defer f.mu.Unlock()
 	f.specs = append(f.specs, s)
 	f.log.add("nft peers=%d", len(s.Peers))
-	return nil
+	return f.err
 }
 
 func (f *fakeFirewall) last(t testing.TB) nft.GatewaySpec {
@@ -204,13 +216,15 @@ type fakeRouter struct {
 	mu      sync.Mutex
 	flushed []netip.Addr
 	cfgs    []route.GatewayConfig
+	// reconcileErr and flushErr are returned by the matching call.
+	reconcileErr, flushErr error
 }
 
 func (r *fakeRouter) ReconcileGateway(c route.GatewayConfig) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.cfgs = append(r.cfgs, c)
-	return nil
+	return r.reconcileErr
 }
 func (r *fakeRouter) CheckRoutesVia(string, netip.Addr) error { return nil }
 func (r *fakeRouter) FlushConntrack(a netip.Addr) (uint, error) {
@@ -218,7 +232,7 @@ func (r *fakeRouter) FlushConntrack(a netip.Addr) (uint, error) {
 	defer r.mu.Unlock()
 	r.flushed = append(r.flushed, a)
 	r.log.add("flush %s", a)
-	return 0, nil
+	return 0, r.flushErr
 }
 
 type fakeExit struct {
@@ -300,7 +314,7 @@ func newRig(t *testing.T, cfg *config.ResolvedGateway, pods ...*corev1.Pod) *rig
 	log := &callLog{}
 	r := &rig{
 		cfg: cfg, log: log,
-		tun:    &fakeTunnel{log: log, peers: map[netip.Addr]tunnel.Peer{}, failAdd: map[netip.Addr]bool{}, ports: []tunnel.Port{{Proto: "udp", Number: 5555, Family: addr.IPv4}, {Proto: "udp", Number: 5556, Family: addr.IPv6}}},
+		tun:    &fakeTunnel{log: log, peers: map[netip.Addr]tunnel.Peer{}, failAdd: map[netip.Addr]bool{}, failRemove: map[netip.Addr]bool{}, ports: []tunnel.Port{{Proto: "udp", Number: 5555, Family: addr.IPv4}, {Proto: "udp", Number: 5556, Family: addr.IPv6}}},
 		fw:     &fakeFirewall{log: log},
 		rt:     &fakeRouter{log: log},
 		ex:     &fakeExit{st: exitState(true, true, 1320), ch: make(chan exit.Event, 8)},

@@ -134,6 +134,9 @@ func TestAdmissionGolden(t *testing.T) {
 		{"netadmininit", false, false, http.StatusForbidden},
 		{"sysadmin", false, false, http.StatusForbidden},
 		{"capall", false, false, http.StatusForbidden},
+		{"capprefix", false, false, http.StatusForbidden},
+		{"ptraceshared", false, false, http.StatusForbidden},
+		{"ptracealone", true, true, 0},
 		{"ownsidecarname", true, true, 0},
 		{"badannotation", false, false, http.StatusUnprocessableEntity},
 		{"staticoutside", false, false, http.StatusUnprocessableEntity},
@@ -472,6 +475,9 @@ func TestDigestEndpoint(t *testing.T) {
 	if want := inject.Digest(s.inject); got.Digest != want || want == "" {
 		t.Errorf("digest = %q, want %q", got.Digest, want)
 	}
+	if got.Since.IsZero() || !got.Since.Equal(s.since) || got.Since != got.Since.Truncate(time.Second) {
+		t.Errorf("since = %v, want the start of the server %v at second resolution", got.Since, s.since)
+	}
 	// The stamp on an injected pod is the digest the endpoint serves.
 	var review admissionv1.AdmissionReview
 	if err := json.Unmarshal(post(t, s.handler(), request(t, "allowed")).Body.Bytes(), &review); err != nil {
@@ -490,6 +496,29 @@ func TestNewServerRejectsUnrenderableConfig(t *testing.T) {
 	}
 }
 
+// With -deny-privileged=false the webhook admits the pods it otherwise rejects for
+// a container that can lift the leak lock, and still rejects hostNetwork.
+func TestDenyPrivilegedOff(t *testing.T) {
+	s := testServer(t)
+	s.denyPrivileged = false
+	for _, name := range []string{"privileged", "netadmininit", "sysadmin", "capall", "capprefix", "ptraceshared"} {
+		t.Run(name, func(t *testing.T) {
+			rec := post(t, s.handler(), request(t, name))
+			var review admissionv1.AdmissionReview
+			if err := json.Unmarshal(rec.Body.Bytes(), &review); err != nil {
+				t.Fatal(err)
+			}
+			if r := review.Response; r == nil || !r.Allowed || r.Patch == nil {
+				t.Errorf("response %s, want an admitted and patched pod", rec.Body)
+			}
+		})
+	}
+	rec := post(t, s.handler(), request(t, "hostnetwork"))
+	if !bytes.Contains(rec.Body.Bytes(), []byte(`"allowed":false`)) {
+		t.Errorf("hostNetwork admitted: %s", rec.Body)
+	}
+}
+
 func TestPrivilegedContainerCoversEveryContainerList(t *testing.T) {
 	yes := true
 	priv := &corev1.SecurityContext{Privileged: &yes}
@@ -505,6 +534,11 @@ func TestPrivilegedContainerCoversEveryContainerList(t *testing.T) {
 		{"own sidecar", corev1.PodSpec{InitContainers: []corev1.Container{{Name: inject.ContainerName, SecurityContext: priv}}}, ""},
 		{"init", corev1.PodSpec{InitContainers: []corev1.Container{{Name: "i", SecurityContext: priv}}}, `init container "i" is privileged`},
 		{"app", corev1.PodSpec{Containers: []corev1.Container{{Name: "a", SecurityContext: capAdd("net_admin")}}}, `container "a" adds the capability net_admin`},
+		{"prefix", corev1.PodSpec{Containers: []corev1.Container{{Name: "a", SecurityContext: capAdd("CAP_NET_ADMIN")}}}, `container "a" adds the capability CAP_NET_ADMIN`},
+		{"prefix lower", corev1.PodSpec{Containers: []corev1.Container{{Name: "a", SecurityContext: capAdd("cap_sys_admin")}}}, `container "a" adds the capability cap_sys_admin`},
+		{"ptrace alone", corev1.PodSpec{Containers: []corev1.Container{{Name: "a", SecurityContext: capAdd("SYS_PTRACE")}}}, ""},
+		{"ptrace shared", corev1.PodSpec{ShareProcessNamespace: &yes, Containers: []corev1.Container{{Name: "a", SecurityContext: capAdd("sys_ptrace")}}}, `container "a" adds the capability sys_ptrace in a pod with shareProcessNamespace`},
+		{"ptrace shared own sidecar", corev1.PodSpec{ShareProcessNamespace: &yes, InitContainers: []corev1.Container{{Name: inject.ContainerName, SecurityContext: capAdd("SYS_PTRACE")}}}, ""},
 		{"ephemeral", corev1.PodSpec{EphemeralContainers: []corev1.EphemeralContainer{{EphemeralContainerCommon: corev1.EphemeralContainerCommon{Name: "e", SecurityContext: capAdd("SYS_ADMIN")}}}}, `ephemeral container "e" adds the capability SYS_ADMIN`},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

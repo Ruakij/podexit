@@ -11,6 +11,7 @@ package api
 
 import (
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,6 +26,8 @@ const (
 	// MinProtocolVersion is the oldest version this build still reads. A client
 	// below the gateway minimum gets StatusStale and stays locked.
 	MinProtocolVersion = 1
+	// NonceBytes is the size of the nonce before hex encoding.
+	NonceBytes = 16
 
 	// ControlPort is the UDP port of the control server on the gateway pod IP.
 	ControlPort = 4790
@@ -159,6 +162,11 @@ type HelloReply struct {
 	// ParamsDigest is an opaque digest over everything above that configures the
 	// tunnel. A change tells the client to hello again.
 	ParamsDigest string `json:"paramsDigest,omitempty"`
+	// Nonce is a random value per peer, 16 bytes in hex. The echo replies repeat
+	// it, so only the gateway that answered the hello, not a pod that took over
+	// its address, can answer an echo. It travels over eth0 to the pod only.
+	// Required with status ok.
+	Nonce string `json:"nonce,omitempty"`
 }
 
 // Echo is the keepalive probe, sent per inner family to the gateway tunnel address.
@@ -174,6 +182,8 @@ type EchoReply struct {
 	Seq          uint64 `json:"seq"`
 	InstanceID   string `json:"instanceId"`
 	ParamsDigest string `json:"paramsDigest"`
+	// Nonce is the nonce of the hello reply, required.
+	Nonce string `json:"nonce,omitempty"`
 	// Families are the inner families that are available on the gateway right now.
 	// A family that disappears (exit without IPv6) shows here before any hello.
 	Families []addr.Family `json:"families"`
@@ -241,6 +251,9 @@ func (m *HelloReply) Validate() error {
 	if m.ParamsDigest == "" {
 		errs = append(errs, errors.New("paramsDigest is missing"))
 	}
+	if err := checkNonce(m.Nonce, m.Status == StatusOK); err != nil {
+		errs = append(errs, err)
+	}
 	return errors.Join(errs...)
 }
 
@@ -263,6 +276,21 @@ func (m *Echo) Validate() error { return nil }
 func (m *EchoReply) Validate() error {
 	if m.InstanceID == "" {
 		return errors.New("instanceId is missing")
+	}
+	return checkNonce(m.Nonce, true)
+}
+
+// checkNonce requires n of NonceBytes in lowercase hex, or accepts its absence
+// when it is not required.
+func checkNonce(n string, required bool) error {
+	if n == "" {
+		if required {
+			return errors.New("nonce is missing")
+		}
+		return nil
+	}
+	if b, err := hex.DecodeString(n); err != nil || len(b) != NonceBytes || n != hex.EncodeToString(b) {
+		return fmt.Errorf("nonce must be %d bytes in lowercase hex", NonceBytes)
 	}
 	return nil
 }

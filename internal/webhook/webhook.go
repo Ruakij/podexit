@@ -40,12 +40,19 @@ const (
 // DigestResponse is the body of GET DigestPath.
 type DigestResponse struct {
 	Digest string `json:"digest"`
+	// Since is the time this webhook process started serving Digest, at second
+	// resolution. A pod created after it that still carries another digest did not
+	// pass through the webhook. It is zero on a response that lacks it.
+	Since time.Time `json:"since"`
 }
 
 type server struct {
-	inject     inject.Config
-	namespaces map[string]bool
-	certs      *certReloader
+	inject         inject.Config
+	namespaces     map[string]bool
+	certs          *certReloader
+	denyPrivileged bool
+	// since is taken once at start, so it moves with every restart of the webhook.
+	since time.Time
 }
 
 func newServer(cfg *config.ResolvedWebhook) (*server, error) {
@@ -62,8 +69,10 @@ func newServer(cfg *config.ResolvedWebhook) (*server, error) {
 		return nil, errors.New("webhook: image is empty")
 	}
 	s := &server{
-		inject:     ic,
-		namespaces: map[string]bool{},
+		since:          time.Now().UTC().Truncate(time.Second),
+		denyPrivileged: cfg.Flags.DenyPrivileged,
+		inject:         ic,
+		namespaces:     map[string]bool{},
 		certs: &certReloader{
 			certFile: filepath.Join(cfg.Flags.TLSDir, certFile),
 			keyFile:  filepath.Join(cfg.Flags.TLSDir, keyFile),
@@ -171,7 +180,7 @@ func (s *server) healthHandler() http.Handler {
 
 func (s *server) digest(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
-	if err := json.NewEncoder(w).Encode(DigestResponse{Digest: inject.Digest(s.inject)}); err != nil {
+	if err := json.NewEncoder(w).Encode(DigestResponse{Digest: inject.Digest(s.inject), Since: s.since}); err != nil {
 		klog.ErrorS(err, "write digest")
 	}
 }

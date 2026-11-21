@@ -24,10 +24,16 @@ import (
 	"github.com/Ruakij/podexit/internal/webhook"
 )
 
-// DigestFunc returns the digest the webhook renders now.
-type DigestFunc func(ctx context.Context) (string, error)
+// DigestFunc returns the digest the webhook renders now and the time its process
+// started serving it. The time is zero if the webhook did not report one.
+type DigestFunc func(ctx context.Context) (digest string, since time.Time, err error)
 
 const (
+	// sinceMargin absorbs the clock difference between the webhook and the API
+	// server, which stamps the creation of a pod. A pod created within the margin
+	// before the webhook started counts as created after it.
+	sinceMargin = 5 * time.Second
+
 	digestTimeout  = 5 * time.Second
 	maxDigestBytes = 4096
 )
@@ -53,24 +59,24 @@ func NewDigestFunc(baseURL string, caPEM []byte) (DigestFunc, error) {
 		},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
-	return func(ctx context.Context) (string, error) {
+	return func(ctx context.Context) (string, time.Time, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 		if err != nil {
-			return "", err
+			return "", time.Time{}, err
 		}
 		resp, err := client.Do(req)
 		if err != nil {
-			return "", err
+			return "", time.Time{}, err
 		}
 		defer func() { _ = resp.Body.Close() }()
 		if resp.StatusCode != http.StatusOK {
-			return "", fmt.Errorf("webhook answered %s", resp.Status)
+			return "", time.Time{}, fmt.Errorf("webhook answered %s", resp.Status)
 		}
 		var body webhook.DigestResponse
 		if err := json.NewDecoder(io.LimitReader(resp.Body, maxDigestBytes)).Decode(&body); err != nil {
-			return "", fmt.Errorf("webhook digest: %w", err)
+			return "", time.Time{}, fmt.Errorf("webhook digest: %w", err)
 		}
-		return body.Digest, nil
+		return body.Digest, body.Since, nil
 	}, nil
 }
 
@@ -131,36 +137,36 @@ func (a *Agent) evictLoop(ctx context.Context) {
 // evictOne evicts the oldest stale pod with a controller, if there is one and the
 // webhook agrees on the digest.
 //
-// A pod that is stale although it was created after the webhook rendered the
-// current digest did not pass through the webhook: its namespace or the pod is
-// outside the webhook configuration. Evicting it only recreates it as stale, so
-// the namespace is skipped until its stale pods are older than the digest.
+// A pod that is stale although it was created after the webhook process started
+// serving the current digest did not pass through the webhook: its namespace or
+// the pod is outside the webhook configuration. Evicting it only recreates it as
+// stale, so the namespace is skipped. The time comes from the webhook, so the
+// guard needs no state of the gateway. After a webhook restart, a bypassed
+// namespace loses at most one pod before the guard holds again.
 func (a *Agent) evictOne(ctx context.Context) {
 	pods, err := a.watch.list()
 	if err != nil {
 		klog.ErrorS(err, "list pods for the stale check")
 		return
 	}
-	got, err := a.deps.Digest(ctx)
+	got, since, err := a.deps.Digest(ctx)
 	switch {
 	case err != nil:
 		klog.InfoS("webhook digest unavailable, no eviction", "err", err)
 		return
 	case got == "":
 		klog.InfoS("webhook returned no digest, no eviction")
-		a.digestSince = time.Time{}
 		return
 	case got != a.digest:
 		klog.InfoS("webhook digest differs from the gateway digest, no eviction", "webhook", got, "gateway", a.digest)
-		a.digestSince = time.Time{}
 		return
-	}
-	if a.digestSince.IsZero() {
-		a.digestSince = a.now()
+	case since.IsZero():
+		klog.InfoS("webhook reported no start time for its digest, no eviction")
+		return
 	}
 
 	stale := stalePods(pods, a.digest)
-	skip := a.noteBypassed(stale)
+	skip := a.noteBypassed(stale, since)
 	var victim *corev1.Pod
 	for _, p := range stale {
 		if hasController(p) && !skip[p.Namespace] {
@@ -183,15 +189,14 @@ func (a *Agent) evictOne(ctx context.Context) {
 }
 
 // noteBypassed returns the namespaces that hold a stale pod created after the
-// webhook first rendered the current digest, and logs each change of that state
-// once per namespace. The creation time has second resolution, so the comparison
-// rounds the digest time down.
-func (a *Agent) noteBypassed(stale []*corev1.Pod) map[string]bool {
-	since := a.digestSince.Truncate(time.Second)
+// webhook started serving the current digest (less the margin), and logs each
+// change of that state once per namespace.
+func (a *Agent) noteBypassed(stale []*corev1.Pod, since time.Time) map[string]bool {
+	limit := since.Add(-sinceMargin)
 	now := map[string]bool{}
 	example := map[string]*corev1.Pod{}
 	for _, p := range stale {
-		if !p.CreationTimestamp.Time.Before(since) {
+		if !p.CreationTimestamp.Time.Before(limit) {
 			now[p.Namespace] = true
 			if example[p.Namespace] == nil {
 				example[p.Namespace] = p
@@ -201,7 +206,7 @@ func (a *Agent) noteBypassed(stale []*corev1.Pod) map[string]bool {
 	for ns, p := range example {
 		if !a.bypassed[ns] {
 			klog.ErrorS(nil, "a pod created after the webhook got the current digest has a stale sidecar, so admission does not reach the webhook in this namespace: no eviction there until the webhook configuration covers the namespace",
-				"namespace", ns, "pod", klog.KObj(p), "digestSince", a.digestSince)
+				"namespace", ns, "pod", klog.KObj(p), "webhookSince", since)
 		}
 	}
 	for ns := range a.bypassed {

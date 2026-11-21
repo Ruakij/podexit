@@ -4,6 +4,7 @@ package control
 
 import (
 	"context"
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"net"
@@ -24,9 +25,13 @@ const (
 var ErrNoReply = errors.New("no valid reply")
 
 type callOptions struct {
-	timeout time.Duration
-	retries int
-	local   netip.Addr
+	timeout    time.Duration
+	retries    int
+	local      netip.Addr
+	nonce      string
+	instanceID string
+	// checkNonce is set by WithNonce.
+	checkNonce bool
 }
 
 // Option changes a client call.
@@ -42,6 +47,16 @@ func WithRetries(n int) Option { return func(o *callOptions) { o.retries = n } }
 // WithLocalAddr binds the socket to a local address. Without it the kernel picks
 // the source address by route.
 func WithLocalAddr(a netip.Addr) Option { return func(o *callOptions) { o.local = a } }
+
+// WithNonce makes Echo ignore a reply of the gateway instance instanceID that
+// carries another nonce than nonce, like a stray datagram. A pod that took over
+// the gateway address cannot know the nonce, so it is heard as silence. A reply
+// of another instance passes whatever its nonce is, because a restarted gateway
+// has a new key and the caller answers it with a new hello. The comparison takes
+// the same time for every wrong value.
+func WithNonce(nonce, instanceID string) Option {
+	return func(o *callOptions) { o.nonce, o.instanceID, o.checkNonce = nonce, instanceID, true }
+}
 
 // Hello asks the gateway at the pod IP and control port gateway for the tunnel
 // parameters. It returns the reply whatever its status is, so the caller handles
@@ -63,9 +78,13 @@ func Hello(ctx context.Context, gateway netip.AddrPort, clientVersion string, op
 // returns the reply that carries the same sequence number.
 func Echo(ctx context.Context, gateway netip.AddrPort, seq uint64, opts ...Option) (*api.EchoReply, error) {
 	req := &api.Echo{Seq: seq}
+	var o callOptions
+	for _, f := range opts {
+		f(&o)
+	}
 	m, err := exchange(ctx, gateway, req, opts, func(m api.Message) bool {
 		r, ok := m.(*api.EchoReply)
-		return ok && r.Seq == seq
+		return ok && r.Seq == seq && (!o.checkNonce || r.InstanceID != o.instanceID || subtle.ConstantTimeCompare([]byte(r.Nonce), []byte(o.nonce)) == 1)
 	})
 	if err != nil {
 		return nil, fmt.Errorf("echo to %s: %w", gateway, err)
