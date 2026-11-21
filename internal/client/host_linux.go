@@ -26,7 +26,6 @@ import (
 // linuxHost works in one network namespace through netlink.
 type linuxHost struct {
 	ns      netns.NsHandle
-	ownNS   bool
 	h       *netlink.Handle
 	router  *route.Router
 	newDrv  func(name string) (tunnel.Driver, error)
@@ -35,19 +34,11 @@ type linuxHost struct {
 }
 
 // newHost returns the host of the network namespace of the calling thread, which
-// is the pod netns for the client process.
+// is the pod netns for the client process. netns.None() stands for it: a handle to
+// the own namespace would make every netlink socket call setns, which needs
+// CAP_SYS_ADMIN, and the sidecar holds only NET_ADMIN.
 func newHost() (host, error) {
-	ns, err := netns.Get()
-	if err != nil {
-		return nil, fmt.Errorf("open the network namespace: %w", err)
-	}
-	h, err := newHostAt(ns, tunnel.New)
-	if err != nil {
-		_ = ns.Close()
-		return nil, err
-	}
-	h.ownNS = true
-	return h, nil
+	return newHostAt(netns.None(), tunnel.New)
 }
 
 // newHostAt returns the host of the namespace ns. newDrv makes the tunnel
@@ -137,7 +128,4 @@ func (l *linuxHost) Close() {
 	l.closeDriver()
 	l.router.Close()
 	l.h.Close()
-	if l.ownNS {
-		_ = l.ns.Close()
-	}
 }
