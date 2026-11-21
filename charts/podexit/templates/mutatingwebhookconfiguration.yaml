@@ -1,0 +1,42 @@
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingWebhookConfiguration
+metadata:
+  name: {{ include "podexit.webhookName" . }}-{{ .Release.Namespace }}
+  labels:
+    {{- include "podexit.labels" . | nindent 4 }}
+    app.kubernetes.io/component: webhook
+  annotations:
+    cert-manager.io/inject-ca-from: {{ .Release.Namespace }}/{{ include "podexit.webhookName" . }}
+webhooks:
+  - name: pods.podexit.ruakij.github.io
+    admissionReviewVersions: [v1]
+    sideEffects: None
+    # A routed namespace never gets an unrouted pod.
+    failurePolicy: Fail
+    # The sidecar has to stay first after other webhooks added init containers.
+    reinvocationPolicy: IfNeeded
+    timeoutSeconds: {{ .Values.webhook.timeoutSeconds }}
+    matchPolicy: Equivalent
+    clientConfig:
+      service:
+        name: {{ include "podexit.webhookName" . }}
+        namespace: {{ .Release.Namespace }}
+        path: /mutate
+        port: 443
+    rules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE]
+        resources: [pods]
+        scope: Namespaced
+    # The same list the gateway gets. No per-pod opt-out: an annotation any pod author
+    # can set would be a leak.
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: In
+          values:
+            {{- toYaml .Values.routedNamespaces | nindent 12 }}
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values: [{{ .Release.Namespace }}]

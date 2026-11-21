@@ -1,0 +1,25 @@
+apiVersion: v2
+name: podexit
+description: Routes all traffic of the pods in chosen namespaces through one gateway pod, with a VPN or direct exit
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+kubeVersion: ">=1.33.0-0"
+home: https://github.com/Ruakij/podexit
+sources:
+  - https://github.com/Ruakij/podexit
+maintainers:
+  - name: Ruakij
+    url: https://github.com/Ruakij
+keywords:
+  - vpn
+  - gateway
+  - egress
+  - networking
+  - nftables
+  - admission-webhook
+annotations:
+  artifacthub.io/category: networking
+  artifacthub.io/license: GPL-3.0-only
+  artifacthub.io/operator: "false"
+  artifacthub.io/prerelease: "true"

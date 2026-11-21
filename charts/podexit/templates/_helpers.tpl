@@ -1,0 +1,220 @@
+{{- define "podexit.name" -}}
+{{- default .Chart.Name .Values.nameOverride | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
+{{- define "podexit.fullname" -}}
+{{- if .Values.fullnameOverride -}}
+{{- .Values.fullnameOverride | trunc 63 | trimSuffix "-" -}}
+{{- else -}}
+{{- $name := include "podexit.name" . -}}
+{{- if contains $name .Release.Name -}}
+{{- .Release.Name | trunc 63 | trimSuffix "-" -}}
+{{- else -}}
+{{- printf "%s-%s" .Release.Name $name | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "podexit.labels" -}}
+helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" }}
+app.kubernetes.io/name: {{ include "podexit.name" . }}
+app.kubernetes.io/instance: {{ .Release.Name }}
+app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+app.kubernetes.io/managed-by: {{ .Release.Service }}
+{{- end -}}
+
+{{- /* Selector labels of one component: gateway or webhook. Call with (list $ "gateway"). */ -}}
+{{- define "podexit.selectorLabels" -}}
+app.kubernetes.io/name: {{ include "podexit.name" (index . 0) }}
+app.kubernetes.io/instance: {{ (index . 0).Release.Name }}
+app.kubernetes.io/component: {{ index . 1 }}
+{{- end -}}
+
+{{- define "podexit.image" -}}
+{{- $tag := default .Chart.AppVersion .Values.image.tag -}}
+{{- if .Values.image.digest -}}
+{{- printf "%s:%s@%s" .Values.image.repository $tag .Values.image.digest -}}
+{{- else -}}
+{{- printf "%s:%s" .Values.image.repository $tag -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "podexit.gatewayName" -}}
+{{- printf "%s-gateway" (include "podexit.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
+{{- define "podexit.webhookName" -}}
+{{- printf "%s-webhook" (include "podexit.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
+{{- /* The DNS name the clients resolve to find the gateway, absolute so no search path applies. */ -}}
+{{- define "podexit.gatewayFQDN" -}}
+{{- printf "%s.%s.svc.%s" (include "podexit.gatewayName" .) .Release.Namespace .Values.cluster.domain -}}
+{{- end -}}
+
+{{- define "podexit.webhookURL" -}}
+{{- printf "https://%s.%s.svc.%s" (include "podexit.webhookName" .) .Release.Namespace .Values.cluster.domain -}}
+{{- end -}}
+
+{{- /* The webhook serving certificate secret, which also holds the CA the gateway verifies it with. */ -}}
+{{- define "podexit.tlsSecret" -}}
+{{- printf "%s-tls" (include "podexit.webhookName" .) -}}
+{{- end -}}
+
+{{- /* Checks that apply to the whole release. */ -}}
+{{- define "podexit.validate" -}}
+{{- if not .Values.routedNamespaces -}}
+{{- fail "routedNamespaces is required: the namespaces whose pods are routed through the gateway" -}}
+{{- end -}}
+{{- if has .Release.Namespace .Values.routedNamespaces -}}
+{{- fail (printf "the release namespace %s must not be in routedNamespaces: the webhook runs there, and failurePolicy Fail would block its own pods" .Release.Namespace) -}}
+{{- end -}}
+{{- if not (has .Values.exit.mode (list "vpn" "direct")) -}}
+{{- fail (printf "exit.mode must be vpn or direct, got %q" .Values.exit.mode) -}}
+{{- end -}}
+{{- if not (has .Values.tunnel.driver (list "fou" "gue" "ipip" "vxlan")) -}}
+{{- fail (printf "tunnel.driver must be fou, gue, ipip or vxlan, got %q" .Values.tunnel.driver) -}}
+{{- end -}}
+{{- if not .Values.cluster.localCIDRs -}}
+{{- fail "cluster.localCIDRs is required: the cluster networks that stay outside the exit, including the pod, service and node networks" -}}
+{{- end -}}
+{{- if not .Values.cluster.dnsServers -}}
+{{- fail "cluster.dnsServers is required: the kube-dns addresses of both families" -}}
+{{- end -}}
+{{- if and .Values.tunnel.ipv4 (not .Values.cluster.podCIDRIPv4) -}}
+{{- fail "cluster.podCIDRIPv4 is required while tunnel.ipv4 is set" -}}
+{{- end -}}
+{{- if and (eq .Values.exit.mode "direct") (not .Values.dns.upstream) -}}
+{{- fail "dns.upstream is required with exit.mode direct, there is no VPN resolver" -}}
+{{- end -}}
+{{- end -}}
+
+{{- /*
+The flags the webhook and the gateway share. The webhook renders them into the
+sidecar and the gateway compares the digest of the same render, so both get them
+from here.
+*/ -}}
+{{- define "podexit.sharedArgs" -}}
+- -gateway={{ include "podexit.gatewayFQDN" . }}
+- -dns-kubernetes={{ join "," .Values.cluster.dnsServers }}
+- -local-cidrs={{ join "," .Values.cluster.localCIDRs }}
+- -keepalive-misses={{ .Values.keepaliveMisses }}
+- -pod-cidr-ipv4={{ .Values.cluster.podCIDRIPv4 }}
+- -tunnel-ipv4={{ .Values.tunnel.ipv4 }}
+- -tunnel-ipv6={{ .Values.tunnel.ipv6 }}
+- -routed-namespaces={{ join "," .Values.routedNamespaces }}
+- -v={{ .Values.logLevel }}
+{{- end -}}
+
+{{- /*
+The UDP ports a client reaches on the gateway for the configured driver, as a JSON
+list of protocol and port, without the control port. ipip has none.
+*/ -}}
+{{- define "podexit.tunnelPorts" -}}
+{{- $ports := list -}}
+{{- $t := .Values.tunnel -}}
+{{- if eq $t.driver "fou" -}}
+{{- if $t.ipv4 -}}{{- $ports = append $ports (dict "protocol" "UDP" "port" $t.fou.portIPv4) -}}{{- end -}}
+{{- if $t.ipv6 -}}{{- $ports = append $ports (dict "protocol" "UDP" "port" $t.fou.portIPv6) -}}{{- end -}}
+{{- else if eq $t.driver "gue" -}}
+{{- $ports = append $ports (dict "protocol" "UDP" "port" $t.gue.port) -}}
+{{- else if eq $t.driver "vxlan" -}}
+{{- $ports = append $ports (dict "protocol" "UDP" "port" $t.vxlan.port) -}}
+{{- end -}}
+{{- toJson $ports -}}
+{{- end -}}
+
+{{- /*
+The Nth tunnel port of the driver for the default networkPolicy.clients: the port,
+"" past the last one, and "any" for ipip, which has no ports and needs a rule that
+names none. Call with (list $ N).
+*/ -}}
+{{- define "podexit.clientPort" -}}
+{{- $root := index . 0 -}}
+{{- $ports := include "podexit.tunnelPorts" $root | fromJsonArray -}}
+{{- if eq $root.Values.tunnel.driver "ipip" -}}
+any
+{{- else if lt (index . 1) (len $ports) -}}
+{{- (index $ports (index . 1)).port -}}
+{{- end -}}
+{{- end -}}
+
+{{- /*
+The Nth UDP port range that skips the tunnel ports of the driver, for the ingress
+rule of the default networkPolicy.clients. The ranges are 1-65535 minus the tunnel
+ports, so up to three for two ports and one for ipip. Prints the "port" or "endPort"
+of the range, "" past the last range. Call with (list $ N "port"|"endPort").
+*/ -}}
+{{- define "podexit.clientRange" -}}
+{{- $root := index . 0 -}}
+{{- $nums := list -}}
+{{- range $p := include "podexit.tunnelPorts" $root | fromJsonArray -}}
+{{- $nums = append $nums (int $p.port) -}}
+{{- end -}}
+{{- if and (eq (len $nums) 2) (gt (index $nums 0) (index $nums 1)) -}}
+{{- $nums = list (index $nums 1) (index $nums 0) -}}
+{{- end -}}
+{{- $ranges := list -}}
+{{- $start := 1 -}}
+{{- range $p := $nums -}}
+{{- if gt $p $start -}}{{- $ranges = append $ranges (list $start (sub $p 1)) -}}{{- end -}}
+{{- $start = add $p 1 -}}
+{{- end -}}
+{{- if le $start 65535 -}}{{- $ranges = append $ranges (list $start 65535) -}}{{- end -}}
+{{- if lt (index . 1) (len $ranges) -}}
+{{- $r := index $ranges (index . 1) -}}
+{{- if eq (index . 2) "port" -}}{{- index $r 0 -}}{{- else -}}{{- index $r 1 -}}{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- /*
+Renders a NetworkPolicy spec from the values. The spec goes through tpl, so it can
+use the release and the values. A template in YAML has to be quoted, so it yields a
+string: every all-digit port and endPort becomes an integer again, a port that
+renders empty is dropped, and a port that renders "any" removes the ports of its
+rule. Call with (list $ spec).
+*/ -}}
+{{- define "podexit.policySpec" -}}
+{{- $root := index . 0 -}}
+{{- $spec := tpl (toYaml (index . 1)) $root | fromYaml -}}
+{{- if hasKey $spec "Error" -}}
+{{- fail (printf "networkPolicy spec does not render to YAML: %s" $spec.Error) -}}
+{{- end -}}
+{{- range $dir := list "ingress" "egress" -}}
+{{- if hasKey $spec $dir -}}
+{{- $rules := list -}}
+{{- range $rule := get $spec $dir -}}
+{{- $keep := true -}}
+{{- if hasKey $rule "ports" -}}
+{{- $ports := list -}}
+{{- $any := false -}}
+{{- range $p := $rule.ports -}}
+{{- $s := toString (get $p "port") -}}
+{{- if eq $s "any" -}}
+{{- $any = true -}}
+{{- else if and (hasKey $p "port") (or (eq $s "") (eq $s "<nil>")) -}}
+{{- /* dropped */ -}}
+{{- else -}}
+{{- range $k := list "port" "endPort" -}}
+{{- if and (hasKey $p $k) (regexMatch "^[0-9]+$" (toString (get $p $k))) -}}
+{{- $_ := set $p $k (int (toString (get $p $k))) -}}
+{{- end -}}
+{{- end -}}
+{{- $ports = append $ports $p -}}
+{{- end -}}
+{{- end -}}
+{{- if $any -}}
+{{- $_ := unset $rule "ports" -}}
+{{- else if $ports -}}
+{{- $_ := set $rule "ports" $ports -}}
+{{- else -}}
+{{- $keep = false -}}
+{{- end -}}
+{{- end -}}
+{{- if $keep -}}{{- $rules = append $rules $rule -}}{{- end -}}
+{{- end -}}
+{{- $_ := set $spec $dir $rules -}}
+{{- end -}}
+{{- end -}}
+{{- toYaml $spec -}}
+{{- end -}}
