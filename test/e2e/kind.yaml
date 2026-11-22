@@ -1,0 +1,14 @@
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+networking:
+  # Cilium is the CNI, kube-proxy stays.
+  disableDefaultCNI: true
+  ipFamily: ipv4
+  podSubnet: 10.244.0.0/16
+  serviceSubnet: 10.96.0.0/16
+# The gateway and the routed pods run on different workers, so the source address
+# seen by the echo server tells the gateway node from the pod node.
+nodes:
+  - role: control-plane
+  - role: worker
+  - role: worker
