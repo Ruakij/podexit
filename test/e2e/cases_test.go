@@ -219,7 +219,7 @@ exec nsenter -t "$pid" -n sh -s`, ns, pod)
 }
 
 // Without a gateway and with the client rules removed, the default NetworkPolicy still
-// keeps the pod from reaching anything but the gateway and kube-dns.
+// keeps the pod from reaching anything but the gateway.
 func TestLeakLock(t *testing.T) {
 	startPod(t, routedNS, "leak")
 	if _, err := seenBy(routedNS, "leak"); err != nil {
@@ -259,6 +259,26 @@ func TestLeakLock(t *testing.T) {
 	if out, err := exe(routedNS, "leak", echoCmd()); err == nil {
 		t.Fatalf("the pod leaked to the echo server: %q", out)
 	}
+}
+
+// The default client policy has no kube-dns rule, so a routed pod cannot ask kube-dns
+// directly, and cluster names still resolve through the gateway.
+func TestKubeDNSOnlyThroughGateway(t *testing.T) {
+	startPod(t, routedNS, "dns-c")
+
+	if out, err := exe(routedNS, "dns-c", "dig +short +time=3 +tries=1 @"+kubeDNS+" A kubernetes.default.svc.cluster.local"); err == nil {
+		t.Fatalf("kube-dns answered a routed pod directly: %q", out)
+	}
+	pollUntil(t, time.Minute, "the cluster name through the gateway", func() error {
+		out, err := exe(routedNS, "dns-c", "dig +short +time=3 +tries=1 A kubernetes.default.svc.cluster.local")
+		if err != nil {
+			return err
+		}
+		if out == "" {
+			return fmt.Errorf("kubernetes.default.svc.cluster.local resolved to nothing")
+		}
+		return nil
+	})
 }
 
 // A pod name resolves to its tunnel address through the gateway, and the address

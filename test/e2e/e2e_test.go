@@ -40,6 +40,8 @@ var (
 	echoName string
 	echoIP   string
 	imageTag string
+	// kubeDNS is the ClusterIP of kube-dns.
+	kubeDNS string
 	// baseSets are the chart values that depend on the cluster.
 	baseSets []string
 )
@@ -175,6 +177,7 @@ func installPodexit() error {
 	if err != nil {
 		return err
 	}
+	kubeDNS = dns
 	baseSets = []string{
 		"--set", "routedNamespaces={" + routedNS + "}",
 		"--set", "cluster.podCIDRIPv4=" + podCIDR,
