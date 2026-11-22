@@ -18,7 +18,7 @@ updates:
         patterns: ["*"]
 
   - package-ecosystem: docker
-    directory: /
+    directories: [/, /test/e2e/tools]
     schedule:
       interval: weekly
     groups:
