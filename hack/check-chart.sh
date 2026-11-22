@@ -35,12 +35,24 @@ for f in "$chart"/ci/*-values.yaml; do
 		echo "$f: renders a ClusterRole, the gateway RBAC is namespaced" >&2
 		fail=1
 	fi
-	if ! awk -v RS='---' '/kind: ServiceAccount/ && /podexit-webhook/ && /automountServiceAccountToken: false/ { ok = 1 } END { exit !ok }' "$out"; then
-		echo "$f: the webhook ServiceAccount mounts a token" >&2
+	if ! awk -v RS='---' '/kind: ServiceAccount/ && /podexit-webhook/ && /automountServiceAccountToken: true/ { ok = 1 } END { exit !ok }' "$out"; then
+		echo "$f: the webhook ServiceAccount does not mount its token" >&2
 		fail=1
 	fi
 	if ! grep -q 'failurePolicy: Fail' "$out" || ! grep -q 'reinvocationPolicy: IfNeeded' "$out"; then
 		echo "$f: the webhook is not failurePolicy Fail with reinvocation" >&2
+		fail=1
+	fi
+	if ! awk -v RS='---' '/kind: Role\n/ && /resources: \[services\]/ && /resourceNames: \[ci-podexit-gateway\]/ && /verbs: \[get, list, watch\]/ { ok = 1 } END { exit !ok }' "$out"; then
+		echo "$f: the Role on the control Service is missing or not limited by name" >&2
+		fail=1
+	fi
+	if ! awk -v RS='---' '/kind: Service\n/ && /type: ClusterIP/ && /protocol: TCP/ && !/clusterIP: None/ { ok = 1 } END { exit !ok }' "$out"; then
+		echo "$f: the control Service is not a ClusterIP Service on TCP" >&2
+		fail=1
+	fi
+	if grep -q -- ' - -gateway=' "$out"; then
+		echo "$f: the DNS based gateway lookup flag is rendered" >&2
 		fail=1
 	fi
 	if ! grep -q 'kind: ValidatingAdmissionPolicyBinding' "$out"; then

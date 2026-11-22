@@ -103,7 +103,7 @@ spec:
             {{- end }}
           ports:
             - name: control
-              protocol: UDP
+              protocol: TCP
               containerPort: 4790
             - name: health
               containerPort: {{ .Values.gateway.healthPort }}

@@ -22,7 +22,7 @@ imagePullSecrets: []
 routedNamespaces: []
 
 cluster:
-  # -- Cluster DNS domain, for the Service names the pods and the gateway resolve
+  # -- Cluster DNS domain, for the Service names the gateway resolves
   domain: cluster.local
   # -- Pod CIDR of IPv4. The IPv4 tunnel mirrors it, required while tunnel.ipv4 is set.
   podCIDRIPv4: ""
@@ -166,7 +166,7 @@ webhook:
   # -- Deny pods in the routed namespaces that run a privileged container or add NET_ADMIN or
   # SYS_ADMIN (webhook flag -deny-privileged), and, with guardPolicy.enabled, ephemeral
   # containers that do. With false, such a container can remove the leak lock of its pod. The
-  # default NetworkPolicy then still limits the pod to the gateway and kube-dns.
+  # default NetworkPolicy then still limits the pod to the gateway.
   denyPrivileged: true
   # -- Lowest number of ready replicas a voluntary disruption leaves
   minAvailable: 1
@@ -236,8 +236,10 @@ networkPolicy:
   # -- Render the policies below
   enabled: true
   # -- NetworkPolicy spec for the routed pods, rendered into every routed namespace.
-  # Egress goes only to the gateway (control and tunnel ports) and to kube-dns, which the
-  # client needs to resolve the gateway. Everything else must go through the tunnel.
+  # Egress goes only to the gateway pods (control and tunnel ports). The control Service
+  # ClusterIP is translated to a gateway pod before the policy applies, so the pod selector
+  # covers it. Names resolve through the gateway, so the default has no kube-dns rule.
+  # Everything else must go through the tunnel.
   # Ingress on the tunnel ports comes only from the gateway, so no other pod can inject
   # packets into the tunnel. All other ingress stays open: rule A allows TCP, SCTP and the
   # UDP ranges around the tunnel ports from everywhere, rule B allows the tunnel ports
@@ -245,6 +247,17 @@ networkPolicy:
   # The tunnel ports follow tunnel.driver: a port that renders empty is dropped, and "any"
   # (ipip) removes the ports of the rule, since NetworkPolicy matches only TCP, UDP and SCTP.
   # All-digit port and endPort strings become integers after tpl.
+  # An extra egress rule for direct access to kube-dns, to add to a replacing spec:
+  #   - to:
+  #       - namespaceSelector:
+  #           matchLabels:
+  #             kubernetes.io/metadata.name: kube-system
+  #         podSelector:
+  #           matchLabels:
+  #             k8s-app: kube-dns
+  #     ports:
+  #       - {protocol: UDP, port: 53}
+  #       - {protocol: TCP, port: 53}
   clients:
     podSelector: {}
     policyTypes: [Ingress, Egress]
@@ -278,19 +291,9 @@ networkPolicy:
                 app.kubernetes.io/instance: "{{ .Release.Name }}"
                 app.kubernetes.io/component: gateway
         ports:
-          - {protocol: UDP, port: 4790}
+          - {protocol: TCP, port: 4790}
           - {protocol: UDP, port: '{{ include "podexit.clientPort" (list . 0) }}'}
           - {protocol: UDP, port: '{{ include "podexit.clientPort" (list . 1) }}'}
-      - to:
-          - namespaceSelector:
-              matchLabels:
-                kubernetes.io/metadata.name: kube-system
-            podSelector:
-              matchLabels:
-                k8s-app: kube-dns
-        ports:
-          - {protocol: UDP, port: 53}
-          - {protocol: TCP, port: 53}
   # -- NetworkPolicy spec for the gateway pod: ingress from the routed namespaces on the
   # control and tunnel ports and the health port, egress to the API server
   # (cluster.apiServerCIDRs), kube-dns, the routed namespaces on the tunnel ports, the

@@ -47,11 +47,6 @@ app.kubernetes.io/component: {{ index . 1 }}
 {{- printf "%s-webhook" (include "podexit.fullname" .) | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
 
-{{- /* The DNS name the clients resolve to find the gateway, absolute so no search path applies. */ -}}
-{{- define "podexit.gatewayFQDN" -}}
-{{- printf "%s.%s.svc.%s" (include "podexit.gatewayName" .) .Release.Namespace .Values.cluster.domain -}}
-{{- end -}}
-
 {{- define "podexit.webhookURL" -}}
 {{- printf "https://%s.%s.svc.%s" (include "podexit.webhookName" .) .Release.Namespace .Values.cluster.domain -}}
 {{- end -}}
@@ -95,7 +90,7 @@ sidecar and the gateway compares the digest of the same render, so both get them
 from here.
 */ -}}
 {{- define "podexit.sharedArgs" -}}
-- -gateway={{ include "podexit.gatewayFQDN" . }}
+- -gateway-service={{ include "podexit.gatewayName" . }}
 - -dns-kubernetes={{ join "," .Values.cluster.dnsServers }}
 - -local-cidrs={{ join "," .Values.cluster.localCIDRs }}
 - -keepalive-misses={{ .Values.keepaliveMisses }}

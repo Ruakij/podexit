@@ -43,7 +43,7 @@ spec:
         - {{- toYaml $routed | nindent 10 }}
       {{- if ne .Values.tunnel.driver "ipip" }}
       ports:
-        - {protocol: UDP, port: 4790}
+        - {protocol: TCP, port: 4790}
         {{- range $tunnel }}
         - {protocol: {{ .protocol }}, port: {{ int .port }}}
         {{- end }}

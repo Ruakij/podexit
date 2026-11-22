@@ -51,9 +51,10 @@ gateway computes its peers from the pod watch alone.
   gateway.
 - Stale sidecars follow upgrades: the webhook stamps each pod with a digest of the
   sidecar it injected, the gateway evicts pods with an older digest one at a time.
-- One static binary in a `scratch` image. The webhook has no capabilities and no
-  Kubernetes API access. The gateway has only `NET_ADMIN`, and the RBAC is one
-  namespaced Role per routed namespace.
+- One static binary in a `scratch` image. The webhook has no capabilities. The
+  gateway has only `NET_ADMIN`. The RBAC is one namespaced Role per routed namespace
+  and one Role in the release namespace that reads the control Service by name.
+  There is no ClusterRole.
 
 ## Requirements
 
@@ -158,9 +159,10 @@ admission.
 2. The sidecar installs the leak lock, an nftables table that drops everything
    except the cluster CIDRs, the gateway control port and the tunnel devices. It
    stays for the pod lifetime.
-3. The sidecar asks the gateway on the control port (UDP 4790) for the tunnel
-   parameters, builds its end of the tunnel and sets the default routes through it.
-   The startup probe holds the app containers back until that is done.
+3. The sidecar asks the gateway on the control port (TCP 4790 of the gateway
+   Service) for the tunnel parameters, builds its end of the tunnel and sets the
+   default routes through it. The startup probe holds the app containers back until
+   that is done.
 4. The gateway watches the pods of the routed namespaces, derives each tunnel address
    from the pod IP and keeps the peer devices and the nftables forward rules in line.
 5. Traffic leaves through the VPN interface of the VPN client, or through eth0 in

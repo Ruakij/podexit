@@ -1,7 +1,8 @@
 {{- /*
-Headless: the clients resolve the gateway pod IP, which they send the hello to and
-build the tunnel against. Only a ready gateway is listed, so a client waits
-for a gateway that has no exit yet.
+The control Service: the clients and the gateway pods read the ClusterIPs of it, the
+clients send the hello to them. Only a ready gateway is behind it, so a client waits for
+a gateway that has no exit yet. The tunnel itself goes to the gateway pod IP that the
+hello reply names, so the tunnel ports are not listed.
 */ -}}
 apiVersion: v1
 kind: Service
@@ -12,15 +13,12 @@ metadata:
     {{- include "podexit.labels" . | nindent 4 }}
     app.kubernetes.io/component: gateway
 spec:
-  clusterIP: None
+  type: ClusterIP
+  ipFamilyPolicy: {{ ternary "PreferDualStack" "SingleStack" (not (empty .Values.tunnel.ipv6)) }}
   selector:
     {{- include "podexit.selectorLabels" (list . "gateway") | nindent 4 }}
   ports:
     - name: control
-      protocol: UDP
+      protocol: TCP
       port: 4790
-    {{- range $i, $p := include "podexit.tunnelPorts" . | fromJsonArray }}
-    - name: tunnel-{{ $i }}
-      protocol: {{ $p.protocol }}
-      port: {{ int $p.port }}
-    {{- end }}
+      targetPort: control
