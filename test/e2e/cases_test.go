@@ -1,0 +1,388 @@
+//go:build e2e
+
+// SPDX-License-Identifier: GPL-3.0-only
+
+package e2e
+
+import (
+	"fmt"
+	"os/exec"
+	"strings"
+	"testing"
+	"time"
+)
+
+const annInjected = `podexit\.ruakij\.github\.io/injected`
+
+func kubectl(args ...string) (string, error) {
+	return run("kubectl", append([]string{"--context", kubeCtx}, args...)...)
+}
+
+func mustKubectl(t *testing.T, args ...string) string {
+	t.Helper()
+	out, err := kubectl(args...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// create applies a manifest with kubectl create, which adds no last-applied annotation.
+func create(manifest string) (string, error) {
+	var stderr strings.Builder
+	cmd := exec.Command("kubectl", "--context", kubeCtx, "create", "-f", "-")
+	cmd.Stdin = strings.NewReader(manifest)
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("kubectl create: %w: %s", err, stderr.String())
+	}
+	return string(out), nil
+}
+
+// podYAML renders a pod that runs the tools image.
+func podYAML(ns, name string, hostNetwork bool) string {
+	return fmt.Sprintf(`apiVersion: v1
+kind: Pod
+metadata:
+  name: %s
+  namespace: %s
+  labels: {e2e: client}
+spec:
+  nodeName: %s
+  hostNetwork: %t
+  terminationGracePeriodSeconds: 0
+  containers:
+    - name: app
+      image: %s:e2e
+      imagePullPolicy: Never
+      command: [sleep, infinity]
+`, name, ns, appNode, hostNetwork, toolsImg)
+}
+
+// startPod creates a pod and removes it at the end of the test.
+func startPod(t *testing.T, ns, name string) {
+	t.Helper()
+	// A run that was killed can leave its pod behind.
+	_, _ = kubectl("-n", ns, "delete", "pod", name, "--now", "--ignore-not-found")
+	// The webhook pods can still be settling after a chart upgrade.
+	pollUntil(t, time.Minute, "the pod to be admitted", func() error {
+		_, err := create(podYAML(ns, name, false))
+		if err != nil && !strings.Contains(err.Error(), "failed calling webhook") {
+			t.Fatal(err)
+		}
+		return err
+	})
+	t.Cleanup(func() {
+		_, _ = kubectl("-n", ns, "delete", "pod", name, "--now", "--wait=false")
+	})
+	mustKubectl(t, "-n", ns, "wait", "--for=condition=Ready", "pod/"+name, "--timeout=180s")
+}
+
+func exe(ns, name, cmd string) (string, error) {
+	return kubectl("-n", ns, "exec", name, "-c", "app", "--", "sh", "-c", cmd)
+}
+
+func echoCmd() string {
+	return fmt.Sprintf("curl -s -m 5 http://%s:8080/cgi-bin/ip", echoIP)
+}
+
+// seenBy returns the source address the echo server sees for a request of the pod.
+// The server listens dual stack and prints an IPv4 peer as [::ffff:a.b.c.d].
+func seenBy(ns, name string) (string, error) {
+	out, err := exe(ns, name, echoCmd())
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSuffix(strings.TrimPrefix(out, "[::ffff:"), "]"), nil
+}
+
+func nodeIP(t *testing.T, node string) string {
+	t.Helper()
+	return mustKubectl(t, "get", "node", node, "-o", `jsonpath={.status.addresses[?(@.type=="InternalIP")].address}`)
+}
+
+func gatewayPod(t *testing.T, field string) string {
+	t.Helper()
+	return mustKubectl(t, "-n", releaseNS, "get", "pod", "-l",
+		"app.kubernetes.io/component=gateway,app.kubernetes.io/instance=podexit",
+		"-o", "jsonpath={.items[0].status."+field+"}")
+}
+
+// A routed pod gets the sidecar and reaches the echo server with the gateway as source.
+// The pod runs on another node than the gateway, and Cilium masquerades the gateway
+// egress to its node address.
+func TestRoutedPodExitsThroughGateway(t *testing.T) {
+	startPod(t, routedNS, "exit")
+
+	init := mustKubectl(t, "-n", routedNS, "get", "pod", "exit", "-o", "jsonpath={.spec.initContainers[*].name}")
+	if !strings.Contains(init, "podexit-client") {
+		t.Fatalf("init containers %q have no podexit-client", init)
+	}
+	if got := mustKubectl(t, "-n", routedNS, "get", "pod", "exit", "-o", "jsonpath={.metadata.annotations."+annInjected+"}"); got == "" {
+		t.Fatal("pod has no injected annotation")
+	}
+
+	gwHost, gwPod, appHost := gatewayPod(t, "hostIP"), gatewayPod(t, "podIP"), nodeIP(t, appNode)
+	if gwHost == appHost {
+		t.Fatalf("gateway and routed pod share the node %s", gwHost)
+	}
+	var got string
+	pollUntil(t, time.Minute, "the echo server to see the gateway", func() error {
+		out, err := seenBy(routedNS, "exit")
+		if err != nil {
+			return err
+		}
+		got = out
+		if got != gwHost && got != gwPod {
+			return fmt.Errorf("echo saw %q, want the gateway %s or its node %s", got, gwPod, gwHost)
+		}
+		return nil
+	})
+	t.Logf("echo saw %s, gateway pod %s on node %s, routed pod node %s", got, gwPod, gwHost, appHost)
+}
+
+// An unrouted namespace is untouched and exits through its own node.
+func TestUnroutedPodUntouched(t *testing.T) {
+	startPod(t, worldNS, "plain")
+
+	init := mustKubectl(t, "-n", worldNS, "get", "pod", "plain", "-o", "jsonpath={.spec.initContainers[*].name}")
+	if init != "" {
+		t.Fatalf("unrouted pod has init containers %q", init)
+	}
+	if got := mustKubectl(t, "-n", worldNS, "get", "pod", "plain", "-o", "jsonpath={.metadata.annotations}"); strings.Contains(got, "podexit") {
+		t.Fatalf("unrouted pod has annotations %s", got)
+	}
+	got, err := seenBy(worldNS, "plain")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := nodeIP(t, appNode); got != want {
+		t.Fatalf("echo saw %q, want its own node %s", got, want)
+	}
+}
+
+func TestHostNetworkPodDenied(t *testing.T) {
+	_, err := create(podYAML(routedNS, "host", true))
+	if err == nil {
+		_, _ = kubectl("-n", routedNS, "delete", "pod", "host", "--now", "--wait=false")
+		t.Fatal("a hostNetwork pod was admitted to a routed namespace")
+	}
+	t.Logf("denied: %v", err)
+}
+
+// The admission policy keeps the podexit annotations of a running pod fixed.
+func TestAnnotationsImmutable(t *testing.T) {
+	startPod(t, routedNS, "ann")
+
+	if _, err := kubectl("-n", routedNS, "annotate", "pod", "ann", "--overwrite", "podexit.ruakij.github.io/peers=all"); err == nil {
+		t.Fatal("a podexit annotation was added to a running pod")
+	}
+	if _, err := kubectl("-n", routedNS, "annotate", "pod", "ann", "--overwrite", "podexit.ruakij.github.io/injected=forged"); err == nil {
+		t.Fatal("the injected annotation was changed on a running pod")
+	}
+	mustKubectl(t, "-n", routedNS, "annotate", "pod", "ann", "--overwrite", "example.com/other=ok")
+}
+
+// An ephemeral container with NET_ADMIN could remove the leak lock, the guard policy
+// denies it. A restricted one stays possible.
+func TestEphemeralContainerGuard(t *testing.T) {
+	startPod(t, routedNS, "debug")
+
+	out, err := kubectl("-n", routedNS, "debug", "pod/debug", "--image="+toolsImg+":e2e", "-c", "netadmin",
+		"--profile=netadmin", "--", "sleep", "60")
+	if err == nil {
+		t.Fatalf("an ephemeral container with NET_ADMIN was admitted: %s", out)
+	}
+	if !strings.Contains(err.Error(), "ephemeral containers") {
+		t.Fatalf("the ephemeral container was refused for another reason: %v", err)
+	}
+	mustKubectl(t, "-n", routedNS, "debug", "pod/debug", "--image="+toolsImg+":e2e", "-c", "plain",
+		"--profile=restricted", "--", "sleep", "60")
+}
+
+// inPodNetns runs cmd in the network namespace of a pod from its node. The pod itself
+// holds no capability, so this stands for anything that removes the rules from outside.
+func inPodNetns(t *testing.T, ns, pod, cmd string) (string, error) {
+	t.Helper()
+	script := fmt.Sprintf(`id=$(crictl pods --namespace %s --name '^%s$' --state ready -q | head -n1)
+pid=$(crictl inspectp -o go-template --template '{{.info.pid}}' "$id")
+exec nsenter -t "$pid" -n sh -s`, ns, pod)
+	var stderr strings.Builder
+	c := exec.Command("docker", "exec", "-i", appNode, "sh", "-c", script)
+	c.Stdin, c.Stderr = strings.NewReader(cmd+"\n"), &stderr
+	out, err := c.Output()
+	if err != nil {
+		return "", fmt.Errorf("in the netns of %s/%s: %w: %s", ns, pod, err, stderr.String())
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+// Without a gateway and with the client rules removed, the default NetworkPolicy still
+// keeps the pod from reaching anything but the gateway.
+func TestLeakLock(t *testing.T) {
+	startPod(t, routedNS, "leak")
+	if _, err := seenBy(routedNS, "leak"); err != nil {
+		t.Fatalf("the echo server is not reachable through the gateway: %v", err)
+	}
+
+	dep := mustKubectl(t, "-n", releaseNS, "get", "deploy", "-l", "app.kubernetes.io/component=gateway", "-o", "name")
+	t.Cleanup(func() {
+		_, _ = kubectl("-n", releaseNS, "scale", dep, "--replicas=1")
+		_, _ = kubectl("-n", releaseNS, "rollout", "status", dep, "--timeout=3m")
+	})
+	mustKubectl(t, "-n", releaseNS, "scale", dep, "--replicas=0")
+	mustKubectl(t, "-n", releaseNS, "wait", "--for=delete", "pod", "-l", "app.kubernetes.io/component=gateway", "--timeout=2m")
+
+	if out, err := exe(routedNS, "leak", echoCmd()); err == nil {
+		t.Fatalf("the pod reached the echo server without a gateway: %q", out)
+	}
+	rules, err := inPodNetns(t, routedNS, "leak", "nft list table inet podexit-client")
+	if err != nil {
+		t.Fatalf("the client table is missing: %v", err)
+	}
+	t.Logf("client table before removal:\n%s", rules)
+
+	routes, _ := inPodNetns(t, routedNS, "leak", "ip route")
+	t.Logf("routes before:\n%s", routes)
+	// Drop the client rules and send everything out of eth0 like an unrouted pod would.
+	if out, err := inPodNetns(t, routedNS, "leak", `nft delete table inet podexit-client &&
+		gw=$(ip -4 route show dev eth0 | awk '/ via /{print $3; exit}')
+		ip route replace default ${gw:+via $gw} dev eth0`); err != nil {
+		t.Fatalf("tearing down the client rules: %v: %s", err, out)
+	}
+	routes, _ = inPodNetns(t, routedNS, "leak", "ip route get "+echoIP)
+	t.Logf("route to the echo server after: %s", routes)
+	if !strings.Contains(routes, "dev eth0") {
+		t.Fatalf("the route to the echo server does not use eth0: %s", routes)
+	}
+	if out, err := exe(routedNS, "leak", echoCmd()); err == nil {
+		t.Fatalf("the pod leaked to the echo server: %q", out)
+	}
+}
+
+// The default client policy has no kube-dns rule, so a routed pod cannot ask kube-dns
+// directly, and cluster names still resolve through the gateway.
+func TestKubeDNSOnlyThroughGateway(t *testing.T) {
+	startPod(t, routedNS, "dns-c")
+
+	if out, err := exe(routedNS, "dns-c", "dig +short +time=3 +tries=1 @"+kubeDNS+" A kubernetes.default.svc.cluster.local"); err == nil {
+		t.Fatalf("kube-dns answered a routed pod directly: %q", out)
+	}
+	pollUntil(t, time.Minute, "the cluster name through the gateway", func() error {
+		out, err := exe(routedNS, "dns-c", "dig +short +time=3 +tries=1 A kubernetes.default.svc.cluster.local")
+		if err != nil {
+			return err
+		}
+		if out == "" {
+			return fmt.Errorf("kubernetes.default.svc.cluster.local resolved to nothing")
+		}
+		return nil
+	})
+}
+
+// A pod name resolves to its tunnel address through the gateway, and the address
+// resolves back.
+func TestDNS(t *testing.T) {
+	startPod(t, routedNS, "dns-a")
+	startPod(t, routedNS, "dns-b")
+
+	podIP := mustKubectl(t, "-n", routedNS, "get", "pod", "dns-a", "-o", "jsonpath={.status.podIP}")
+	parts := strings.Split(podIP, ".")
+	if len(parts) != 4 {
+		t.Fatalf("pod IP %q is not IPv4", podIP)
+	}
+	// The pod CIDR is a /16, so the IPv4 tunnel address keeps the last two octets in 198.18.0.0/16.
+	tunnelIP := "198.18." + parts[2] + "." + parts[3]
+	name := "dns-a." + routedNS + ".podexit.internal"
+
+	pollUntil(t, time.Minute, "the forward lookup", func() error {
+		out, err := exe(routedNS, "dns-b", "dig +short +time=3 +tries=1 A "+name)
+		if err != nil {
+			return err
+		}
+		if out != tunnelIP {
+			return fmt.Errorf("%s resolved to %q, want %s", name, out, tunnelIP)
+		}
+		return nil
+	})
+	pollUntil(t, time.Minute, "the reverse lookup", func() error {
+		out, err := exe(routedNS, "dns-b", "dig +short +time=3 +tries=1 -x "+tunnelIP)
+		if err != nil {
+			return err
+		}
+		if strings.TrimSuffix(out, ".") != name {
+			return fmt.Errorf("%s resolved back to %q, want %s", tunnelIP, out, name)
+		}
+		return nil
+	})
+}
+
+const staleDeployment = `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: stale
+  namespace: ` + routedNS + `
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: stale}}
+  template:
+    metadata:
+      labels: {app: stale, e2e: client}
+    spec:
+      nodeName: %s
+      terminationGracePeriodSeconds: 0
+      containers:
+        - name: app
+          image: ` + toolsImg + `:e2e
+          imagePullPolicy: Never
+          command: [sleep, infinity]
+`
+
+// stalePod returns the name and digest of the one pod of the Deployment that is not
+// terminating, "" for both while there is none or more than one.
+func stalePod(t *testing.T) (name, digest string) {
+	t.Helper()
+	out := mustKubectl(t, "-n", routedNS, "get", "pod", "-l", "app=stale", "-o",
+		`jsonpath={range .items[*]}{.metadata.name}{"|"}{.metadata.deletionTimestamp}{"|"}{.metadata.annotations.`+annInjected+`}{"\n"}{end}`)
+	var live [][]string
+	for line := range strings.SplitSeq(strings.TrimSpace(out), "\n") {
+		if f := strings.Split(line, "|"); len(f) == 3 && f[1] == "" {
+			live = append(live, f)
+		}
+	}
+	if len(live) != 1 {
+		return "", ""
+	}
+	return live[0][0], live[0][2]
+}
+
+// A sidecar rendered by an older configuration is evicted by the gateway, and its
+// Deployment creates a pod with the new render. It runs last, as it changes the chart values.
+func TestStaleSidecarEvicted(t *testing.T) {
+	_, _ = kubectl("-n", routedNS, "delete", "deploy", "stale", "--now", "--ignore-not-found")
+	if _, err := create(fmt.Sprintf(staleDeployment, appNode)); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = kubectl("-n", routedNS, "delete", "deploy", "stale", "--now", "--wait=false") })
+	mustKubectl(t, "-n", routedNS, "rollout", "status", "deploy/stale", "--timeout=3m")
+	oldName, oldDigest := stalePod(t)
+	if oldDigest == "" {
+		t.Fatalf("pod %s has no injected digest", oldName)
+	}
+
+	// keepaliveMisses is a client argument, so it changes the digest.
+	if err := helmPodexit("--set", "keepaliveMisses=3"); err != nil {
+		t.Fatal(err)
+	}
+	pollUntil(t, 3*time.Minute, "the stale pod to be replaced", func() error {
+		name, digest := stalePod(t)
+		if name == "" || name == oldName || digest == "" {
+			return fmt.Errorf("pod %s still runs, digest %s", oldName, oldDigest)
+		}
+		if digest == oldDigest {
+			return fmt.Errorf("new pod %s has the old digest %s", name, digest)
+		}
+		return nil
+	})
+}

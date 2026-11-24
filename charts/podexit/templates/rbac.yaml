@@ -1,0 +1,78 @@
+{{- /*
+The gateway watches one namespace per informer, so each routed namespace gets a Role
+and nothing is cluster-wide. Eviction needs create on pods/eviction only. Events
+come from the stale sidecar and collision warnings.
+*/ -}}
+{{- range $ns := .Values.routedNamespaces }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "podexit.gatewayName" $ }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "podexit.labels" $ | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, watch]
+  - apiGroups: [""]
+    resources: [pods/eviction]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [events]
+    verbs: [create, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "podexit.gatewayName" $ }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "podexit.labels" $ | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "podexit.gatewayName" $ }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "podexit.gatewayName" $ }}
+    namespace: {{ $.Release.Namespace }}
+{{- end }}
+{{- /*
+The webhook and the gateway read the control Service, the webhook for its address and the
+gateway for the digest of the stale check. One name only, so neither can read another
+Service.
+*/}}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "podexit.fullname" . }}-control-service
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "podexit.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: [services]
+    resourceNames: [{{ include "podexit.gatewayName" . }}]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "podexit.fullname" . }}-control-service
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "podexit.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "podexit.fullname" . }}-control-service
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "podexit.webhookName" . }}
+    namespace: {{ .Release.Namespace }}
+  - kind: ServiceAccount
+    name: {{ include "podexit.gatewayName" . }}
+    namespace: {{ .Release.Namespace }}

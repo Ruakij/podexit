@@ -1,0 +1,173 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "podexit.gatewayName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "podexit.labels" . | nindent 4 }}
+    app.kubernetes.io/component: gateway
+spec:
+  # One gateway per release, the clients follow it when it is replaced. Recreate
+  # keeps two gateways from owning the pod addresses at once.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "podexit.selectorLabels" (list . "gateway") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "podexit.selectorLabels" (list . "gateway") | nindent 8 }}
+        {{- with .Values.gateway.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.gateway.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ include "podexit.gatewayName" . }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.gateway.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        # /proc/sys is read-only in an unprivileged container, and neither forwarding
+        # sysctl is in the Kubernetes safe set. This container sets both and exits, so
+        # it is the only privileged one. privileged grants every capability and the API
+        # server rejects allowPrivilegeEscalation: false together with it.
+        - name: sysctl
+          image: {{ include "podexit.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: [gateway-sysctl, -v={{ .Values.logLevel }}]
+          securityContext:
+            privileged: true
+            runAsUser: 0
+            readOnlyRootFilesystem: true
+        {{- with .Values.gateway.extraInitContainers }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      containers:
+        - name: gateway
+          image: {{ include "podexit.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - gateway
+            {{- include "podexit.sharedArgs" . | nindent 12 }}
+            - -exit={{ .Values.exit.mode }}
+            {{- if eq .Values.exit.mode "vpn" }}
+            - -vpn-interface={{ .Values.exit.vpn.interface }}
+            {{- if .Values.exit.vpn.mtu }}
+            - -vpn-mtu={{ .Values.exit.vpn.mtu }}
+            {{- end }}
+            {{- if .Values.exit.vpn.endpoints }}
+            - -vpn-endpoints={{ join "," .Values.exit.vpn.endpoints }}
+            - -vpn-ports={{ join "," .Values.exit.vpn.ports }}
+            {{- end }}
+            {{- end }}
+            - -tunnel-driver={{ .Values.tunnel.driver }}
+            - -tunnel-outer-family={{ .Values.tunnel.outerFamily }}
+            - -fou-port-ipv4={{ .Values.tunnel.fou.portIPv4 }}
+            - -fou-port-ipv6={{ .Values.tunnel.fou.portIPv6 }}
+            - -gue-port={{ .Values.tunnel.gue.port }}
+            - -vxlan-port={{ .Values.tunnel.vxlan.port }}
+            - -vxlan-id={{ .Values.tunnel.vxlan.id }}
+            - -dns-local-domains={{ join "," (concat (list .Values.cluster.domain) .Values.dns.extraLocalDomains) }}
+            {{- with .Values.dns.upstream }}
+            - -dns-upstream={{ . }}
+            {{- end }}
+            - -dns-zone={{ .Values.dns.zone }}
+            - -pod-cidr-ipv6={{ .Values.cluster.podCIDRIPv6 }}
+            - -service-cidr={{ join "," .Values.cluster.serviceCIDRs }}
+            - -peer-traffic={{ .Values.peerTraffic }}
+            - -nat={{ .Values.nat }}
+            {{- range .Values.forwardAllow }}
+            - -forward-allow={{ . }}
+            {{- end }}
+            - -evict-stale={{ .Values.evict.enabled }}
+            - -evict-interval={{ .Values.evict.interval }}
+            {{- if .Values.evict.enabled }}
+            - -webhook-url={{ include "podexit.webhookURL" . }}
+            - -webhook-ca=/etc/podexit/webhook-ca/ca.crt
+            {{- end }}
+            - -health-listen=:{{ .Values.gateway.healthPort }}
+            {{- range .Values.gateway.extraArgs }}
+            - {{ . }}
+            {{- end }}
+          ports:
+            - name: control
+              protocol: TCP
+              containerPort: 4790
+            - name: health
+              containerPort: {{ .Values.gateway.healthPort }}
+          startupProbe:
+            httpGet: {path: /healthz, port: health}
+            periodSeconds: 2
+            failureThreshold: 30
+          livenessProbe:
+            httpGet: {path: /healthz, port: health}
+            periodSeconds: 10
+          # Not ready while the exit is missing, which keeps the clients off a gateway
+          # that cannot forward yet.
+          readinessProbe:
+            httpGet: {path: /readyz, port: health}
+            periodSeconds: 5
+          # Root with NET_ADMIN only: containerd keeps added capabilities for root alone,
+          # and Kubernetes has no ambient capabilities. NET_ADMIN covers what the gateway
+          # does in the pod network namespace: the nftables table, the tunnel devices
+          # (netlink and generic netlink for fou), routes and policy rules, and the
+          # conntrack flush. Ports are above 1024 (control 4790, DNS 5353), UDP echo
+          # needs no raw sockets, so NET_BIND_SERVICE and NET_RAW stay dropped.
+          securityContext:
+            runAsUser: 0
+            runAsNonRoot: false
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+              add: [NET_ADMIN]
+          resources:
+            {{- toYaml .Values.gateway.resources | nindent 12 }}
+          {{- if .Values.evict.enabled }}
+          volumeMounts:
+            - name: webhook-ca
+              mountPath: /etc/podexit/webhook-ca
+              readOnly: true
+          {{- end }}
+        {{- with .Values.gateway.extraContainers }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- if or .Values.evict.enabled .Values.gateway.extraVolumes }}
+      volumes:
+        {{- if .Values.evict.enabled }}
+        # Only the CA, not the private key of the webhook certificate in the same Secret.
+        - name: webhook-ca
+          secret:
+            secretName: {{ include "podexit.tlsSecret" . }}
+            items:
+              - key: ca.crt
+                path: ca.crt
+        {{- end }}
+        {{- with .Values.gateway.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- end }}
+      {{- with .Values.gateway.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.gateway.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.gateway.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

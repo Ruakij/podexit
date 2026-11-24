@@ -20,27 +20,15 @@ import (
 )
 
 // systemDeps returns the kernel parts for the network namespace of the process.
+// netns.None() stands for it: a handle to the own namespace would make every netlink
+// socket call setns, which needs CAP_SYS_ADMIN, and the gateway holds only NET_ADMIN.
 func systemDeps(cfg *config.ResolvedGateway) (Deps, error) {
-	ns, err := netns.Get()
-	if err != nil {
-		return Deps{}, fmt.Errorf("open the network namespace: %w", err)
-	}
-	d, err := SystemDepsAt(cfg, ns)
-	if err != nil {
-		_ = ns.Close()
-		return Deps{}, err
-	}
-	closeParts := d.Close
-	d.Close = func() {
-		closeParts()
-		_ = ns.Close()
-	}
-	return d, nil
+	return SystemDepsAt(cfg, netns.None())
 }
 
 // SystemDepsAt returns the kernel parts of Deps for the network namespace ns: the
 // tunnel driver, the firewall, the router, the exit watcher and the pod device.
-// The caller keeps ns open until Close ran.
+// The caller keeps ns open until Close ran. netns.None() is the namespace of the process.
 func SystemDepsAt(cfg *config.ResolvedGateway, ns netns.NsHandle) (Deps, error) {
 	var d Deps
 	var closers []func()

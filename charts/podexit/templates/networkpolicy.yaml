@@ -1,0 +1,107 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- /*
+The routed pods: one policy per routed namespace from networkPolicy.clients.
+*/ -}}
+{{- if .Values.networkPolicy.clients }}
+{{- range $ns := .Values.routedNamespaces }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "podexit.fullname" $ }}-clients
+  namespace: {{ $ns }}
+  labels:
+    {{- include "podexit.labels" $ | nindent 4 }}
+spec:
+  {{- include "podexit.policySpec" (list $ $.Values.networkPolicy.clients) | nindent 2 }}
+{{- end }}
+{{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "podexit.gatewayName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "podexit.labels" . | nindent 4 }}
+    app.kubernetes.io/component: gateway
+spec:
+  {{- if .Values.networkPolicy.gateway }}
+  {{- include "podexit.policySpec" (list . .Values.networkPolicy.gateway) | nindent 2 }}
+  {{- else }}
+  {{- /* Built in: what the gateway does, derived from the values. */}}
+  {{- $tunnel := include "podexit.tunnelPorts" . | fromJsonArray }}
+  {{- $routed := dict "namespaceSelector" (dict "matchExpressions" (list (dict "key" "kubernetes.io/metadata.name" "operator" "In" "values" .Values.routedNamespaces))) }}
+  podSelector:
+    matchLabels:
+      {{- include "podexit.selectorLabels" (list . "gateway") | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    # Control and tunnel from the routed namespaces. ipip has no ports, so the rule
+    # names none.
+    - from:
+        - {{- toYaml $routed | nindent 10 }}
+      {{- if ne .Values.tunnel.driver "ipip" }}
+      ports:
+        - {protocol: TCP, port: 4790}
+        {{- range $tunnel }}
+        - {protocol: {{ .protocol }}, port: {{ int .port }}}
+        {{- end }}
+      {{- end }}
+    # The kubelet probes.
+    - ports:
+        - {protocol: TCP, port: {{ .Values.gateway.healthPort }}}
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+    {{- if .Values.cluster.apiServerCIDRs }}
+    - to:
+        {{- range .Values.cluster.apiServerCIDRs }}
+        - ipBlock: {cidr: {{ . | quote }}}
+        {{- end }}
+      ports:
+        - {protocol: TCP, port: 443}
+        - {protocol: TCP, port: 6443}
+    {{- end }}
+    # The tunnel packets back to the routed pods.
+    - to:
+        - {{- toYaml $routed | nindent 10 }}
+      {{- if ne .Values.tunnel.driver "ipip" }}
+      ports:
+        {{- range $tunnel }}
+        - {protocol: {{ .protocol }}, port: {{ int .port }}}
+        {{- end }}
+      {{- end }}
+    {{- if .Values.evict.enabled }}
+    # The webhook digest.
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "podexit.selectorLabels" (list . "webhook") | nindent 14 }}
+      ports:
+        - {protocol: TCP, port: {{ .Values.webhook.port }}}
+    {{- end }}
+    {{- if eq .Values.exit.mode "direct" }}
+    # eth0 is the exit.
+    - {}
+    {{- else if .Values.exit.vpn.endpoints }}
+    - to:
+        {{- range .Values.exit.vpn.endpoints }}
+        - ipBlock: {cidr: {{ printf "%s/%d" . (ternary 128 32 (contains ":" .)) | quote }}}
+        {{- end }}
+      ports:
+        {{- range .Values.exit.vpn.ports }}
+        - {protocol: UDP, port: {{ int . }}}
+        - {protocol: TCP, port: {{ int . }}}
+        {{- end }}
+    {{- end }}
+  {{- end }}
+{{- end }}

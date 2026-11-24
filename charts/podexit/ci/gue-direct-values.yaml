@@ -1,0 +1,12 @@
+routedNamespaces: [direct-a, direct-b]
+cluster:
+  podCIDRIPv4: 10.42.0.0/16
+  localCIDRs: [10.0.0.0/8]
+  dnsServers: [10.43.0.10]
+tunnel:
+  driver: gue
+  ipv6: ""
+exit:
+  mode: direct
+dns:
+  upstream: 1.1.1.1

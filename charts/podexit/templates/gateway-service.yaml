@@ -1,0 +1,24 @@
+{{- /*
+The control Service: the clients and the gateway pods read the ClusterIPs of it, the
+clients send the hello to them. Only a ready gateway is behind it, so a client waits for
+a gateway that has no exit yet. The tunnel itself goes to the gateway pod IP that the
+hello reply names, so the tunnel ports are not listed.
+*/ -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "podexit.gatewayName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "podexit.labels" . | nindent 4 }}
+    app.kubernetes.io/component: gateway
+spec:
+  type: ClusterIP
+  ipFamilyPolicy: {{ ternary "PreferDualStack" "SingleStack" (not (empty .Values.tunnel.ipv6)) }}
+  selector:
+    {{- include "podexit.selectorLabels" (list . "gateway") | nindent 4 }}
+  ports:
+    - name: control
+      protocol: TCP
+      port: 4790
+      targetPort: control

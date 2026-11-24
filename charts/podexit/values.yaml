@@ -1,0 +1,302 @@
+# -- Overrides the chart name in resource names and labels
+nameOverride: ""
+# -- Overrides the full resource name prefix
+fullnameOverride: ""
+
+image:
+  # -- Image of the webhook, the gateway and the injected client sidecar
+  repository: ghcr.io/ruakij/podexit
+  # -- Image tag, the chart appVersion if empty
+  tag: ""
+  # -- Image digest to pin the tag with, e.g. sha256:...
+  digest: ""
+  pullPolicy: IfNotPresent
+
+# -- Secrets to pull the image with, for the webhook and the gateway pods. The injected
+# client sidecar uses the pull secrets of the routed pod itself.
+imagePullSecrets: []
+
+# -- Namespaces whose pods are routed through the gateway, required. They must exist at
+# install time (the chart renders a Role and a NetworkPolicy into each) and must not
+# include the release namespace.
+routedNamespaces: []
+
+cluster:
+  # -- Cluster DNS domain, for the Service names the gateway resolves
+  domain: cluster.local
+  # -- Pod CIDR of IPv4. The IPv4 tunnel mirrors it, required while tunnel.ipv4 is set.
+  podCIDRIPv4: ""
+  # -- Pod CIDR of IPv6. Only the reverse DNS names of the pod IPs depend on it, optional.
+  podCIDRIPv6: ""
+  # -- Service CIDRs, optional. Their reverse DNS names go to the Kubernetes DNS servers.
+  serviceCIDRs: []
+  # -- Networks that stay on the pod network and never enter the exit, required. They must
+  # cover the pod, service and node networks of both families, and the API server address
+  # the gateway reaches (with Cilium socket load balancing the node address of the API
+  # server, which is 100.64.0.0/10 with NetBird).
+  localCIDRs: []
+  # -- Addresses of kube-dns of both families, required
+  dnsServers: []
+  # -- Networks of the API server for the built-in gateway NetworkPolicy, as the gateway
+  # connects to it (after service load balancing). Empty renders no egress rule for it.
+  apiServerCIDRs: []
+
+exit:
+  # -- Where the gateway sends the traffic: vpn (a VPN client container in the gateway pod
+  # owns the exit interface, see gateway.extraContainers) or direct (the gateway eth0 is
+  # the exit, the node masquerades as for any pod)
+  mode: vpn
+  vpn:
+    # -- Interface of the VPN client container
+    interface: tun0
+    # -- Cap of the tunnel MTU before the driver overhead, the MTU of the interface if 0
+    mtu: 0
+    # -- VPN server addresses that may be reached outside the VPN. Empty blocks all egress
+    # outside the VPN. Set together with ports.
+    endpoints: []
+    # -- Ports on the endpoints
+    ports: []
+
+tunnel:
+  # -- Encapsulation between the routed pods and the gateway: fou, gue, ipip or vxlan.
+  # Overhead is per packet for outer IPv4 / outer IPv6 and lowers the tunnel MTU by as much.
+  #
+  # fou (default): IP in UDP, 28 / 48 bytes, one UDP port per inner family.
+  #   + lean, plain UDP that every CNI passes and Cilium policies can match
+  #   + one flow per pod and family for NIC queues and ECMP
+  #   - needs the fou module on every node (fou6 for outer IPv6), it is not autoloaded
+  #   - outer IPv6 carries only one inner family per pod (kernel limit), use gue for both
+  # gue: IP in UDP with a 4 byte GUE header, 32 / 52 bytes, one UDP port for both families.
+  #   + both inner families over outer IPv6
+  #   - same modules as fou, 4 bytes more than fou
+  # ipip: IP in IP, 20 / 40 bytes, IP protocols 4 and 41, no UDP.
+  #   + leanest
+  #   - Cilium policies cannot match protocols 4 and 41, it needs an L3 rule without ports
+  #   - one flow per pod for NIC queues and ECMP
+  # vxlan: Ethernet in UDP, 50 / 70 bytes, one UDP port.
+  #   + vxlan module is autoloaded on every kernel
+  #   - largest overhead, layer 2 with a neighbour entry per pod
+  driver: fou
+  # -- Family of the outer packets, the pod IP family: ipv4 or ipv6
+  outerFamily: ipv4
+  # -- IPv4 tunnel prefix, exactly one bit shorter than cluster.podCIDRIPv4. Empty switches
+  # IPv4 off.
+  ipv4: 198.18.0.0/15
+  # -- IPv6 tunnel prefix, a /64. Empty switches IPv6 off.
+  ipv6: fdc5:1a3e:9b07::/64
+  fou:
+    # -- UDP port for inner IPv4
+    portIPv4: 5555
+    # -- UDP port for inner IPv6
+    portIPv6: 5556
+  gue:
+    # -- UDP port for both inner families
+    port: 5557
+  vxlan:
+    # -- 4789 is the IANA VXLAN port. The Linux default 8472 is the Cilium tunnel port, and
+    # Cilium drops pod traffic to it, which no policy can allow:
+    # https://github.com/cilium/cilium/issues/15991
+    port: 4789
+    # -- VNI of the vxlan tunnel, both ends agree through the hello reply. Change only if the
+    # network in between needs a specific VNI.
+    id: 42
+
+dns:
+  # -- Resolver for all names outside the cluster domains, ip or ip:port. In vpn mode empty
+  # takes the resolver of the VPN client container (127.0.0.1:53), in direct mode it is
+  # required.
+  upstream: ""
+  # -- Zone of the names the gateway answers for routed pods: <pod>.<namespace>.<zone>
+  zone: podexit.internal
+  # -- Domains besides the cluster domain that the Kubernetes DNS servers answer
+  extraLocalDomains: []
+
+# -- Source NAT out of the exit: masquerade, none or snat:<ipv4>,<ipv6>
+nat: masquerade
+
+# -- Widest scope of pod to pod traffic through the tunnel: none, workload, namespace or
+# cluster. A pod narrows it with its peers annotation.
+peerTraffic: none
+
+# -- Grants a ServiceAccount inbound forwards from the VPN interface, one entry per
+# ServiceAccount: <namespace>/<serviceaccount>=<proto>/<port>[@4|@6][+...]
+# Without an entry the ports annotation of a pod opens nothing.
+forwardAllow: []
+
+evict:
+  # -- Evict pods whose sidecar differs from the one the webhook renders, one at a time,
+  # so they come back with the current sidecar. Off only warns with an event.
+  enabled: true
+  # -- Minimum time between two evictions
+  interval: 30s
+
+# -- Echos in a row a client may miss before it rebuilds the tunnel
+keepaliveMisses: 2
+
+# -- klog verbosity of all components, 4 logs DNS queries
+logLevel: 2
+
+# Admission guard for the pods of the routed namespaces.
+guardPolicy:
+  # -- Render a ValidatingAdmissionPolicy that denies two kinds of UPDATE on pods in a routed
+  # namespace. First, any change to an annotation under podexit.ruakij.github.io/, since a
+  # user who may update pods could otherwise set the digest, peers and ports after admission.
+  # Second, an ephemeral container that is privileged or adds ALL, NET_ADMIN, SYS_ADMIN or
+  # SYS_PTRACE (with or without the CAP_ prefix, any case), as it shares the pod network
+  # namespace and could remove the leak lock. Needs the ValidatingAdmissionPolicy API (GA
+  # since Kubernetes 1.30).
+  enabled: true
+
+tls:
+  certManager:
+    # -- Issuer of the webhook certificate, for example {name: ca, kind: ClusterIssuer}.
+    # Empty creates a self-signed CA chain of its own. The issuer has to put the CA into
+    # ca.crt of the Secret, which the API server and the gateway verify the webhook with.
+    issuerRef: {}
+
+webhook:
+  # -- Replicas. Two keep pod creation in the routed namespaces working while one restarts.
+  replicas: 2
+  # -- Port of the HTTPS server
+  port: 8443
+  # -- Port of the plain HTTP probes
+  healthPort: 8081
+  # -- Timeout of one admission call in seconds
+  timeoutSeconds: 10
+  # -- Deny pods in the routed namespaces that run a privileged container or add NET_ADMIN or
+  # SYS_ADMIN (webhook flag -deny-privileged), and, with guardPolicy.enabled, ephemeral
+  # containers that do. With false, such a container can remove the leak lock of its pod. The
+  # default NetworkPolicy then still limits the pod to the gateway.
+  denyPrivileged: true
+  # -- Lowest number of ready replicas a voluntary disruption leaves
+  minAvailable: 1
+  # -- Requests and limits of the webhook container
+  resources:
+    requests:
+      cpu: 10m
+      memory: 32Mi
+    limits:
+      memory: 128Mi
+  # -- Annotations of the webhook pods
+  podAnnotations: {}
+  # -- Extra labels of the webhook pods
+  podLabels: {}
+  # -- Node selector of the webhook pods
+  nodeSelector: {}
+  # -- Tolerations of the webhook pods
+  tolerations: []
+  # -- Affinity of the webhook pods. Empty prefers different nodes for the replicas.
+  affinity: {}
+  # -- Priority class of the webhook pods
+  priorityClassName: ""
+  # -- Extra flags of the webhook
+  extraArgs: []
+
+gateway:
+  # -- Port of the plain HTTP probes. The gateway pod shares its network namespace with the
+  # VPN client container, so the port must not collide with it.
+  healthPort: 8081
+  # -- Requests and limits of the gateway container
+  resources:
+    requests:
+      cpu: 20m
+      memory: 64Mi
+    limits:
+      memory: 256Mi
+  # -- Containers next to the gateway in its pod, in the pod network namespace: the VPN
+  # client of exit.mode vpn, which owns exit.vpn.interface, and firewall or debug
+  # containers. Rendered as given, for example gluetun:
+  #   - name: gluetun
+  #     image: ghcr.io/qdm12/gluetun
+  #     securityContext:
+  #       capabilities: {add: [NET_ADMIN]}
+  #     envFrom:
+  #       - secretRef: {name: gluetun}
+  extraContainers: []
+  # -- Init containers that run after the sysctl init container
+  extraInitContainers: []
+  # -- Volumes for extraContainers and extraInitContainers
+  extraVolumes: []
+  # -- Annotations of the gateway pod
+  podAnnotations: {}
+  # -- Extra labels of the gateway pod
+  podLabels: {}
+  # -- Node selector of the gateway pod
+  nodeSelector: {}
+  # -- Tolerations of the gateway pod
+  tolerations: []
+  # -- Affinity of the gateway pod
+  affinity: {}
+  # -- Priority class of the gateway pod
+  priorityClassName: ""
+  # -- Extra flags of the gateway
+  extraArgs: []
+
+networkPolicy:
+  # -- Render the policies below
+  enabled: true
+  # -- NetworkPolicy spec for the routed pods, rendered into every routed namespace.
+  # Egress goes only to the gateway pods (control and tunnel ports). The control Service
+  # ClusterIP is translated to a gateway pod before the policy applies, so the pod selector
+  # covers it. Names resolve through the gateway, so the default has no kube-dns rule.
+  # Everything else must go through the tunnel.
+  # Ingress on the tunnel ports comes only from the gateway, so no other pod can inject
+  # packets into the tunnel. All other ingress stays open: rule A allows TCP, SCTP and the
+  # UDP ranges around the tunnel ports from everywhere, rule B allows the tunnel ports
+  # from the gateway.
+  # The tunnel ports follow tunnel.driver: a port that renders empty is dropped, and "any"
+  # (ipip) removes the ports of the rule, since NetworkPolicy matches only TCP, UDP and SCTP.
+  # All-digit port and endPort strings become integers after tpl.
+  # An extra egress rule for direct access to kube-dns, to add to a replacing spec:
+  #   - to:
+  #       - namespaceSelector:
+  #           matchLabels:
+  #             kubernetes.io/metadata.name: kube-system
+  #         podSelector:
+  #           matchLabels:
+  #             k8s-app: kube-dns
+  #     ports:
+  #       - {protocol: UDP, port: 53}
+  #       - {protocol: TCP, port: 53}
+  clients:
+    podSelector: {}
+    policyTypes: [Ingress, Egress]
+    ingress:
+      - ports:
+          - {protocol: TCP, port: 1, endPort: 65535}
+          - {protocol: SCTP, port: 1, endPort: 65535}
+          - {protocol: UDP, port: '{{ include "podexit.clientRange" (list . 0 "port") }}', endPort: '{{ include "podexit.clientRange" (list . 0 "endPort") }}'}
+          - {protocol: UDP, port: '{{ include "podexit.clientRange" (list . 1 "port") }}', endPort: '{{ include "podexit.clientRange" (list . 1 "endPort") }}'}
+          - {protocol: UDP, port: '{{ include "podexit.clientRange" (list . 2 "port") }}', endPort: '{{ include "podexit.clientRange" (list . 2 "endPort") }}'}
+      - from:
+          - namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: "{{ .Release.Namespace }}"
+            podSelector:
+              matchLabels:
+                app.kubernetes.io/name: '{{ include "podexit.name" . }}'
+                app.kubernetes.io/instance: "{{ .Release.Name }}"
+                app.kubernetes.io/component: gateway
+        ports:
+          - {protocol: UDP, port: '{{ include "podexit.clientPort" (list . 0) }}'}
+          - {protocol: UDP, port: '{{ include "podexit.clientPort" (list . 1) }}'}
+    egress:
+      - to:
+          - namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: "{{ .Release.Namespace }}"
+            podSelector:
+              matchLabels:
+                app.kubernetes.io/name: '{{ include "podexit.name" . }}'
+                app.kubernetes.io/instance: "{{ .Release.Name }}"
+                app.kubernetes.io/component: gateway
+        ports:
+          - {protocol: TCP, port: 4790}
+          - {protocol: UDP, port: '{{ include "podexit.clientPort" (list . 0) }}'}
+          - {protocol: UDP, port: '{{ include "podexit.clientPort" (list . 1) }}'}
+  # -- NetworkPolicy spec for the gateway pod: ingress from the routed namespaces on the
+  # control and tunnel ports and the health port, egress to the API server
+  # (cluster.apiServerCIDRs), kube-dns, the routed namespaces on the tunnel ports, the
+  # webhook for its digest and the VPN endpoints (anywhere in direct mode).
+  # Empty renders the built-in spec, a non-empty spec replaces it.
+  gateway: {}

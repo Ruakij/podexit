@@ -22,3 +22,16 @@ NETNSTEST = docker run --rm --privileged -v $(CURDIR):/src -w /src -e GOFLAGS=-b
 .PHONY: test-netns
 test-netns:
 	$(NETNSTEST)
+
+.PHONY: helm-check
+helm-check:
+	hack/check-chart.sh
+
+# E2E_DRIVER is fou, gue, vxlan or ipip. The kind nodes share the kernel of the
+# Docker host, so it needs the fou and fou6 modules for fou and gue:
+#   modprobe -a fou fou6
+E2E_DRIVER ?= fou
+
+.PHONY: e2e
+e2e:
+	E2E_DRIVER=$(E2E_DRIVER) go test -tags e2e -count=1 -timeout 40m -v ./test/e2e

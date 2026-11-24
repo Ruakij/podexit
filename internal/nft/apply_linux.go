@@ -15,7 +15,8 @@ import (
 var applyMu sync.Mutex
 
 // ApplyGateway renders spec and replaces table "inet podexit" in the network
-// namespace netnsFd in one netlink transaction. No other table is touched.
+// namespace netnsFd in one netlink transaction, a negative fd is the namespace of the
+// process. No other table is touched.
 func ApplyGateway(netnsFd int, spec GatewaySpec) error {
 	rs, err := RenderGateway(spec)
 	if err != nil {
@@ -41,7 +42,11 @@ func Apply(netnsFd int, rs Ruleset) error {
 	applyMu.Lock()
 	defer applyMu.Unlock()
 
-	conn, err := nftables.New(nftables.WithNetNSFd(netnsFd))
+	var opts []nftables.ConnOption
+	if netnsFd >= 0 {
+		opts = append(opts, nftables.WithNetNSFd(netnsFd))
+	}
+	conn, err := nftables.New(opts...)
 	if err != nil {
 		return fmt.Errorf("nft: open netlink: %w", err)
 	}

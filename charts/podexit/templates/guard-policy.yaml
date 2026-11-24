@@ -1,0 +1,59 @@
+{{- if .Values.guardPolicy.enabled }}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ include "podexit.fullname" . }}-guard-{{ .Release.Namespace }}
+  labels:
+    {{- include "podexit.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [UPDATE]
+        resources: [pods, pods/ephemeralcontainers]
+        scope: Namespaced
+  variables:
+    - name: before
+      expression: oldObject.metadata.?annotations.orValue({})
+    - name: after
+      expression: object.metadata.?annotations.orValue({})
+  validations:
+    - expression: >-
+        variables.before.all(k, !k.startsWith('podexit.ruakij.github.io/') ||
+          (k in variables.after && variables.after[k] == variables.before[k])) &&
+        variables.after.all(k, !k.startsWith('podexit.ruakij.github.io/') || k in variables.before)
+      message: annotations under podexit.ruakij.github.io/ cannot change after the pod is created
+      reason: Forbidden
+{{- if .Values.webhook.denyPrivileged }}
+    # An ephemeral container joins the pod network namespace, so one with NET_ADMIN
+    # could remove the leak lock, and one with SYS_PTRACE could attach to the sidecar.
+    - expression: >-
+        request.subResource != 'ephemeralcontainers' ||
+        object.spec.?ephemeralContainers.orValue([]).all(c,
+          !c.?securityContext.privileged.orValue(false) &&
+          !c.?securityContext.capabilities.add.orValue([]).exists(cap,
+            (cap.upperAscii().startsWith('CAP_') ? cap.upperAscii().substring(4) : cap.upperAscii())
+              in ['ALL', 'NET_ADMIN', 'SYS_ADMIN', 'SYS_PTRACE']))
+      message: ephemeral containers in a routed namespace cannot be privileged or add ALL, NET_ADMIN, SYS_ADMIN or SYS_PTRACE
+      reason: Forbidden
+{{- end }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ include "podexit.fullname" . }}-guard-{{ .Release.Namespace }}
+  labels:
+    {{- include "podexit.labels" . | nindent 4 }}
+spec:
+  policyName: {{ include "podexit.fullname" . }}-guard-{{ .Release.Namespace }}
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: In
+          values:
+            {{- toYaml .Values.routedNamespaces | nindent 12 }}
+{{- end }}
