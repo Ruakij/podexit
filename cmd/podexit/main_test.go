@@ -76,7 +76,7 @@ func TestRun(t *testing.T) {
 		{name: "invalid env", args: []string{"client"}, vars: map[string]string{"KEEPALIVE_MISSES": "x"}, wantCode: exitUsage, wantErr: "invalid $KEEPALIVE_MISSES"},
 		{name: "probe needs nothing else", args: []string{"client", "-probe"}, wantCode: exitError, wantErr: "has not built its tunnel yet"},
 		{name: "gateway config errors", args: []string{"gateway", "-exit=x"}, wantCode: exitUsage, wantErr: `-exit "x"`},
-		{name: "webhook config errors", args: []string{"webhook"}, wantCode: exitUsage, wantErr: "-image is required"},
+		{name: "controller config errors", args: []string{"controller"}, wantCode: exitUsage, wantErr: "-image is required"},
 		{name: "verbosity", args: []string{"client", "-probe", "-v=4"}, wantCode: exitError, wantErr: "has not built its tunnel yet"},
 	}
 	for _, tt := range tests {
@@ -95,7 +95,7 @@ func TestRun(t *testing.T) {
 	}
 }
 
-func TestWebhookStopsWithContext(t *testing.T) {
+func TestControllerStopsWithContext(t *testing.T) {
 	free := func() string {
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
@@ -109,7 +109,7 @@ func TestWebhookStopsWithContext(t *testing.T) {
 	done := make(chan int, 1)
 	go func() {
 		done <- run(ctx, []string{
-			"webhook", "-gateway=gw", "-dns-kubernetes=10.43.0.10", "-local-cidrs=10.0.0.0/8",
+			"controller", "-gateway=gw", "-dns-kubernetes=10.43.0.10", "-local-cidrs=10.0.0.0/8",
 			"-routed-namespaces=vpn", "-pod-cidr-ipv4=10.42.0.0/16", "-image=example.com/podexit:1",
 			"-tls-dir=" + t.TempDir(), "-listen=" + free(), "-health-listen=" + free(),
 		}, e)
@@ -122,7 +122,7 @@ func TestWebhookStopsWithContext(t *testing.T) {
 			t.Errorf("exit code = %d: %s", code, errOut)
 		}
 	case <-time.After(15 * time.Second):
-		t.Fatal("the webhook ignores the cancelled context")
+		t.Fatal("the controller ignores the cancelled context")
 	}
 }
 

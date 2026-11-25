@@ -18,8 +18,8 @@ import (
 // DefaultKeepaliveMisses is the number of missed echos that rebuild the tunnel.
 const DefaultKeepaliveMisses = 2
 
-// ClientArgs are the flags the client takes. The webhook renders them into the
-// sidecar arguments, and the gateway and the webhook take the same flags to render
+// ClientArgs are the flags the client takes. The controller renders them into the
+// sidecar arguments, and the gateway and the controller take the same flags to render
 // the same arguments and so the same digest.
 type ClientArgs struct {
 	// GatewayName is the DNS name of the gateway, the headless Service, resolved at
@@ -42,7 +42,7 @@ func (c *ClientArgs) Register(fs *flag.FlagSet) {
 	fs.IntVar(&c.KeepaliveMisses, "keepalive-misses", DefaultKeepaliveMisses, "echos in a row that may be lost before the tunnel is rebuilt")
 }
 
-// Args renders the flags as the arguments the webhook puts on the client
+// Args renders the flags as the arguments the controller puts on the client
 // container, in a fixed order. The same input renders the same arguments.
 func (c ClientArgs) Args() []string {
 	return []string{

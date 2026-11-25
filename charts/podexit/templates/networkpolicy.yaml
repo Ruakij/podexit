@@ -85,9 +85,9 @@ spec:
     - to:
         - podSelector:
             matchLabels:
-              {{- include "podexit.selectorLabels" (list . "webhook") | nindent 14 }}
+              {{- include "podexit.selectorLabels" (list . "controller") | nindent 14 }}
       ports:
-        - {protocol: TCP, port: {{ .Values.webhook.port }}}
+        - {protocol: TCP, port: {{ .Values.controller.port }}}
     {{- end }}
     {{- if eq .Values.exit.mode "direct" }}
     # eth0 is the exit.

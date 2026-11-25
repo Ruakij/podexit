@@ -94,7 +94,7 @@ spec:
             - -evict-stale={{ .Values.evict.enabled }}
             - -evict-interval={{ .Values.evict.interval }}
             {{- if .Values.evict.enabled }}
-            - -webhook-url={{ include "podexit.webhookURL" . }}
+            - -webhook-url={{ include "podexit.controllerURL" . }}
             - -webhook-ca=/etc/podexit/webhook-ca/ca.crt
             {{- end }}
             - -health-listen=:{{ .Values.gateway.healthPort }}

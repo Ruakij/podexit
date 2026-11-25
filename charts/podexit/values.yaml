@@ -4,7 +4,7 @@ nameOverride: ""
 fullnameOverride: ""
 
 image:
-  # -- Image of the webhook, the gateway and the injected client sidecar
+  # -- Image of the controller, the gateway and the injected client sidecar
   repository: ghcr.io/ruakij/podexit
   # -- Image tag, the chart appVersion if empty
   tag: ""
@@ -12,7 +12,7 @@ image:
   digest: ""
   pullPolicy: IfNotPresent
 
-# -- Secrets to pull the image with, for the webhook and the gateway pods. The injected
+# -- Secrets to pull the image with, for the controller and the gateway pods. The injected
 # client sidecar uses the pull secrets of the routed pod itself.
 imagePullSecrets: []
 
@@ -154,7 +154,7 @@ tls:
     # ca.crt of the Secret, which the API server and the gateway verify the webhook with.
     issuerRef: {}
 
-webhook:
+controller:
   # -- Replicas. Two keep pod creation in the routed namespaces working while one restarts.
   replicas: 2
   # -- Port of the HTTPS server
@@ -164,32 +164,32 @@ webhook:
   # -- Timeout of one admission call in seconds
   timeoutSeconds: 10
   # -- Deny pods in the routed namespaces that run a privileged container or add NET_ADMIN or
-  # SYS_ADMIN (webhook flag -deny-privileged), and, with guardPolicy.enabled, ephemeral
+  # SYS_ADMIN (controller flag -deny-privileged), and, with guardPolicy.enabled, ephemeral
   # containers that do. With false, such a container can remove the leak lock of its pod. The
   # default NetworkPolicy then still limits the pod to the gateway.
   denyPrivileged: true
   # -- Lowest number of ready replicas a voluntary disruption leaves
   minAvailable: 1
-  # -- Requests and limits of the webhook container
+  # -- Requests and limits of the controller container
   resources:
     requests:
       cpu: 10m
       memory: 32Mi
     limits:
       memory: 128Mi
-  # -- Annotations of the webhook pods
+  # -- Annotations of the controller pods
   podAnnotations: {}
-  # -- Extra labels of the webhook pods
+  # -- Extra labels of the controller pods
   podLabels: {}
-  # -- Node selector of the webhook pods
+  # -- Node selector of the controller pods
   nodeSelector: {}
-  # -- Tolerations of the webhook pods
+  # -- Tolerations of the controller pods
   tolerations: []
-  # -- Affinity of the webhook pods. Empty prefers different nodes for the replicas.
+  # -- Affinity of the controller pods. Empty prefers different nodes for the replicas.
   affinity: {}
-  # -- Priority class of the webhook pods
+  # -- Priority class of the controller pods
   priorityClassName: ""
-  # -- Extra flags of the webhook
+  # -- Extra flags of the controller
   extraArgs: []
 
 gateway:

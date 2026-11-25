@@ -47,7 +47,7 @@ spec:
 apiVersion: cert-manager.io/v1
 kind: Certificate
 metadata:
-  name: {{ include "podexit.webhookName" . }}
+  name: {{ include "podexit.controllerName" . }}
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "podexit.labels" . | nindent 4 }}
@@ -56,7 +56,7 @@ spec:
   duration: 2160h
   renewBefore: 720h
   dnsNames:
-    {{- $svc := include "podexit.webhookName" . }}
+    {{- $svc := include "podexit.controllerName" . }}
     - {{ $svc }}
     - {{ $svc }}.{{ .Release.Namespace }}
     - {{ $svc }}.{{ .Release.Namespace }}.svc

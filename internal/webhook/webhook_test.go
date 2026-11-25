@@ -36,7 +36,7 @@ var update = flag.Bool("update", false, "rewrite the golden files")
 
 func testServer(t *testing.T) *server {
 	t.Helper()
-	var w config.Webhook
+	var w config.Controller
 	fs := flag.NewFlagSet("webhook", flag.ContinueOnError)
 	w.Register(fs)
 	err := fs.Parse([]string{
@@ -489,8 +489,8 @@ func TestDigestEndpoint(t *testing.T) {
 }
 
 func TestNewServerRejectsUnrenderableConfig(t *testing.T) {
-	var w config.Webhook
-	r := &config.ResolvedWebhook{Flags: w}
+	var w config.Controller
+	r := &config.ResolvedController{Flags: w}
 	if _, err := newServer(r); err == nil {
 		t.Error("an empty config was accepted")
 	}

@@ -23,7 +23,7 @@ app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end -}}
 
-{{- /* Selector labels of one component: gateway or webhook. Call with (list $ "gateway"). */ -}}
+{{- /* Selector labels of one component: gateway or controller. Call with (list $ "gateway"). */ -}}
 {{- define "podexit.selectorLabels" -}}
 app.kubernetes.io/name: {{ include "podexit.name" (index . 0) }}
 app.kubernetes.io/instance: {{ (index . 0).Release.Name }}
@@ -43,17 +43,17 @@ app.kubernetes.io/component: {{ index . 1 }}
 {{- printf "%s-gateway" (include "podexit.fullname" .) | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
 
-{{- define "podexit.webhookName" -}}
-{{- printf "%s-webhook" (include "podexit.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- define "podexit.controllerName" -}}
+{{- printf "%s-controller" (include "podexit.fullname" .) | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
 
-{{- define "podexit.webhookURL" -}}
-{{- printf "https://%s.%s.svc.%s" (include "podexit.webhookName" .) .Release.Namespace .Values.cluster.domain -}}
+{{- define "podexit.controllerURL" -}}
+{{- printf "https://%s.%s.svc.%s" (include "podexit.controllerName" .) .Release.Namespace .Values.cluster.domain -}}
 {{- end -}}
 
 {{- /* The webhook serving certificate secret, which also holds the CA the gateway verifies it with. */ -}}
 {{- define "podexit.tlsSecret" -}}
-{{- printf "%s-tls" (include "podexit.webhookName" .) -}}
+{{- printf "%s-tls" (include "podexit.controllerName" .) -}}
 {{- end -}}
 
 {{- /* Checks that apply to the whole release. */ -}}

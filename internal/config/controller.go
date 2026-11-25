@@ -22,8 +22,8 @@ const (
 	DefaultTLSDir = "/etc/podexit/tls"
 )
 
-// Webhook is the flag set of `podexit webhook`.
-type Webhook struct {
+// Controller is the flag set of `podexit controller`.
+type Controller struct {
 	ClientArgs
 	Addressing
 
@@ -40,7 +40,7 @@ type Webhook struct {
 }
 
 // Register adds the flags to fs, with the defaults as values.
-func (w *Webhook) Register(fs *flag.FlagSet) {
+func (w *Controller) Register(fs *flag.FlagSet) {
 	w.ClientArgs.Register(fs)
 	w.Addressing.Register(fs)
 	fs.Var(&w.RoutedNamespaces, "routed-namespaces", "comma separated namespaces whose pods are routed, the same list as the gateway, required")
@@ -51,10 +51,10 @@ func (w *Webhook) Register(fs *flag.FlagSet) {
 	fs.StringVar(&w.HealthListen, "health-listen", DefaultHealthListen, "address to serve the plain HTTP /healthz and /readyz probes on")
 }
 
-// ResolvedWebhook holds the checked values of Webhook.
-type ResolvedWebhook struct {
+// ResolvedController holds the checked values of Controller.
+type ResolvedController struct {
 	// Flags is the raw flag struct.
-	Flags Webhook
+	Flags Controller
 	// Version is the version of the running binary, set by main. It is the client
 	// version the digest covers.
 	Version string
@@ -64,15 +64,15 @@ type ResolvedWebhook struct {
 }
 
 // Validate checks the flags without touching the kernel.
-func (w Webhook) Validate() error {
+func (w Controller) Validate() error {
 	_, err := w.Resolve()
 	return err
 }
 
 // Resolve checks the flags and returns the typed values.
-func (w Webhook) Resolve() (*ResolvedWebhook, error) {
+func (w Controller) Resolve() (*ResolvedController, error) {
 	var errs errList
-	r := &ResolvedWebhook{Flags: w}
+	r := &ResolvedController{Flags: w}
 	r.ResolvedClientArgs = w.ClientArgs.resolve(&errs)
 	r.Addr = w.Addressing.resolve(r.LocalCIDRs, &errs)
 

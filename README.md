@@ -135,7 +135,7 @@ format. The main ones:
 | `forwardAllow` | `[]` | port forwards pods may request by annotation |
 | `evict.enabled` | `true` | evict pods with a stale sidecar |
 | `networkPolicy.enabled` | `true` | render the policies of the routed pods and the gateway |
-| `webhook.denyPrivileged` | `true` | deny routed pods with a privileged container or one that adds `NET_ADMIN` or `SYS_ADMIN`, since such a container can remove the leak lock |
+| `controller.denyPrivileged` | `true` | deny routed pods with a privileged container or one that adds `NET_ADMIN` or `SYS_ADMIN`, since such a container can remove the leak lock |
 | `guardPolicy.enabled` | `true` | deny changes of the podexit annotations and privileged ephemeral containers on pods of routed namespaces |
 
 ### Annotations
@@ -153,7 +153,7 @@ admission.
 
 ## How it works
 
-1. The webhook (`podexit webhook`, failurePolicy Fail) adds the `podexit-client`
+1. The webhook (`podexit controller`, failurePolicy Fail) adds the `podexit-client`
    native sidecar as the first init container and sets the pod DNS servers to the
    gateway tunnel addresses. A hostNetwork pod in a routed namespace is denied.
 2. The sidecar installs the leak lock, an nftables table that drops everything

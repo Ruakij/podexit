@@ -55,7 +55,7 @@ type server struct {
 	since time.Time
 }
 
-func newServer(cfg *config.ResolvedWebhook) (*server, error) {
+func newServer(cfg *config.ResolvedController) (*server, error) {
 	ic := inject.Config{
 		Image:   cfg.Flags.Image,
 		Version: cfg.Version,
@@ -86,7 +86,7 @@ func newServer(cfg *config.ResolvedWebhook) (*server, error) {
 }
 
 // Run serves the admission webhook until ctx ends.
-func Run(ctx context.Context, cfg *config.ResolvedWebhook) error {
+func Run(ctx context.Context, cfg *config.ResolvedController) error {
 	s, err := newServer(cfg)
 	if err != nil {
 		return err

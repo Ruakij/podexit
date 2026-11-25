@@ -35,8 +35,8 @@ for f in "$chart"/ci/*-values.yaml; do
 		echo "$f: renders a ClusterRole, the gateway RBAC is namespaced" >&2
 		fail=1
 	fi
-	if ! awk -v RS='---' '/kind: ServiceAccount/ && /podexit-webhook/ && /automountServiceAccountToken: true/ { ok = 1 } END { exit !ok }' "$out"; then
-		echo "$f: the webhook ServiceAccount does not mount its token" >&2
+	if ! awk -v RS='---' '/kind: ServiceAccount/ && /podexit-controller/ && /automountServiceAccountToken: true/ { ok = 1 } END { exit !ok }' "$out"; then
+		echo "$f: the controller ServiceAccount does not mount its token" >&2
 		fail=1
 	fi
 	if ! grep -q 'failurePolicy: Fail' "$out" || ! grep -q 'reinvocationPolicy: IfNeeded' "$out"; then
@@ -62,10 +62,10 @@ for f in "$chart"/ci/*-values.yaml; do
 	rm -rf "$dir"
 done
 
-# denyPrivileged=false drops the ephemeral container rule and sets the webhook flag.
-off=$(helm template ci "$chart" -n "$release_ns" -f "$chart/ci/fou-vpn-values.yaml" --set webhook.denyPrivileged=false)
+# denyPrivileged=false drops the ephemeral container rule and sets the controller flag.
+off=$(helm template ci "$chart" -n "$release_ns" -f "$chart/ci/fou-vpn-values.yaml" --set controller.denyPrivileged=false)
 if grep -q 'ephemeralContainers' <<<"$off" || ! grep -q -- '-deny-privileged=false' <<<"$off"; then
-	echo "webhook.denyPrivileged=false does not switch the privileged checks off" >&2
+	echo "controller.denyPrivileged=false does not switch the privileged checks off" >&2
 	fail=1
 fi
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 // Command podexit routes the pods of chosen namespaces through a gateway pod. The
-// first argument selects the role: webhook and gateway run as Deployments, client
+// first argument selects the role: controller and gateway run as Deployments, client
 // runs as the native sidecar of every routed pod.
 package main
 
@@ -60,7 +60,7 @@ type subcommand struct {
 
 func subcommands() []subcommand {
 	return []subcommand{
-		{"webhook", "admission webhook that injects the client sidecar", runWebhook},
+		{"controller", "controller: admission webhook that injects the client sidecar", runController},
 		{"gateway", "gateway agent: tunnel, forwarding, firewall, DNS", runGateway},
 		{"gateway-sysctl", "init container: enable packet forwarding in the gateway pod", runGatewaySysctl},
 		{"client", "native sidecar of a routed pod: leak lock and tunnel", runClient},
@@ -161,9 +161,9 @@ func parse(fs *flag.FlagSet, e env, args []string) error {
 	return nil
 }
 
-func runWebhook(ctx context.Context, e env, args []string) error {
-	var w config.Webhook
-	fs := newFlagSet("webhook", e)
+func runController(ctx context.Context, e env, args []string) error {
+	var w config.Controller
+	fs := newFlagSet("controller", e)
 	w.Register(fs)
 	if err := parse(fs, e, args); err != nil {
 		return err

@@ -1,35 +1,35 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ include "podexit.webhookName" . }}
+  name: {{ include "podexit.controllerName" . }}
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "podexit.labels" . | nindent 4 }}
-    app.kubernetes.io/component: webhook
+    app.kubernetes.io/component: controller
 spec:
-  replicas: {{ .Values.webhook.replicas }}
+  replicas: {{ .Values.controller.replicas }}
   selector:
     matchLabels:
-      {{- include "podexit.selectorLabels" (list . "webhook") | nindent 6 }}
+      {{- include "podexit.selectorLabels" (list . "controller") | nindent 6 }}
   template:
     metadata:
       labels:
-        {{- include "podexit.selectorLabels" (list . "webhook") | nindent 8 }}
-        {{- with .Values.webhook.podLabels }}
+        {{- include "podexit.selectorLabels" (list . "controller") | nindent 8 }}
+        {{- with .Values.controller.podLabels }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
-      {{- with .Values.webhook.podAnnotations }}
+      {{- with .Values.controller.podAnnotations }}
       annotations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
     spec:
-      serviceAccountName: {{ include "podexit.webhookName" . }}
+      serviceAccountName: {{ include "podexit.controllerName" . }}
       automountServiceAccountToken: true
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with .Values.webhook.priorityClassName }}
+      {{- with .Values.controller.priorityClassName }}
       priorityClassName: {{ . }}
       {{- end }}
       securityContext:
@@ -39,26 +39,26 @@ spec:
         seccompProfile:
           type: RuntimeDefault
       containers:
-        - name: webhook
+        - name: controller
           image: {{ include "podexit.image" . | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
-            - webhook
+            - controller
             {{- include "podexit.sharedArgs" . | nindent 12 }}
             - -image={{ include "podexit.image" . }}
-            - -listen=:{{ .Values.webhook.port }}
-            - -health-listen=:{{ .Values.webhook.healthPort }}
-            {{- if not .Values.webhook.denyPrivileged }}
+            - -listen=:{{ .Values.controller.port }}
+            - -health-listen=:{{ .Values.controller.healthPort }}
+            {{- if not .Values.controller.denyPrivileged }}
             - -deny-privileged=false
             {{- end }}
-            {{- range .Values.webhook.extraArgs }}
+            {{- range .Values.controller.extraArgs }}
             - {{ . }}
             {{- end }}
           ports:
             - name: https
-              containerPort: {{ .Values.webhook.port }}
+              containerPort: {{ .Values.controller.port }}
             - name: health
-              containerPort: {{ .Values.webhook.healthPort }}
+              containerPort: {{ .Values.controller.healthPort }}
           startupProbe:
             httpGet: {path: /healthz, port: health}
             periodSeconds: 2
@@ -75,7 +75,7 @@ spec:
             capabilities:
               drop: [ALL]
           resources:
-            {{- toYaml .Values.webhook.resources | nindent 12 }}
+            {{- toYaml .Values.controller.resources | nindent 12 }}
           volumeMounts:
             - name: tls
               mountPath: /etc/podexit/tls
@@ -84,17 +84,17 @@ spec:
         - name: tls
           secret:
             secretName: {{ include "podexit.tlsSecret" . }}
-      {{- with .Values.webhook.nodeSelector }}
+      {{- with .Values.controller.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with .Values.webhook.tolerations }}
+      {{- with .Values.controller.tolerations }}
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- if .Values.webhook.affinity }}
+      {{- if .Values.controller.affinity }}
       affinity:
-        {{- toYaml .Values.webhook.affinity | nindent 8 }}
+        {{- toYaml .Values.controller.affinity | nindent 8 }}
       {{- else }}
       affinity:
         podAntiAffinity:
@@ -104,5 +104,5 @@ spec:
                 topologyKey: kubernetes.io/hostname
                 labelSelector:
                   matchLabels:
-                    {{- include "podexit.selectorLabels" (list . "webhook") | nindent 20 }}
+                    {{- include "podexit.selectorLabels" (list . "controller") | nindent 20 }}
       {{- end }}

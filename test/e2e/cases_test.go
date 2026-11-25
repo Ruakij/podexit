@@ -65,7 +65,7 @@ func startPod(t *testing.T, ns, name string) {
 	t.Helper()
 	// A run that was killed can leave its pod behind.
 	_, _ = kubectl("-n", ns, "delete", "pod", name, "--now", "--ignore-not-found")
-	// The webhook pods can still be settling after a chart upgrade.
+	// The controller pods can still be settling after a chart upgrade.
 	pollUntil(t, time.Minute, "the pod to be admitted", func() error {
 		_, err := create(podYAML(ns, name, false))
 		if err != nil && !strings.Contains(err.Error(), "failed calling webhook") {

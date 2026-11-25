@@ -71,7 +71,7 @@ roleRef:
   name: {{ include "podexit.fullname" . }}-control-service
 subjects:
   - kind: ServiceAccount
-    name: {{ include "podexit.webhookName" . }}
+    name: {{ include "podexit.controllerName" . }}
     namespace: {{ .Release.Namespace }}
   - kind: ServiceAccount
     name: {{ include "podexit.gatewayName" . }}

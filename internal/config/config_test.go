@@ -389,10 +389,10 @@ func TestClientArgsRender(t *testing.T) {
 	}
 }
 
-func parseWebhook(t *testing.T, args ...string) Webhook {
+func parseController(t *testing.T, args ...string) Controller {
 	t.Helper()
-	var w Webhook
-	fs := flag.NewFlagSet("webhook", flag.ContinueOnError)
+	var w Controller
+	fs := flag.NewFlagSet("controller", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	w.Register(fs)
 	if err := fs.Parse(args); err != nil {
@@ -401,12 +401,12 @@ func parseWebhook(t *testing.T, args ...string) Webhook {
 	return w
 }
 
-func TestWebhook(t *testing.T) {
+func TestController(t *testing.T) {
 	valid := []string{
 		"-gateway=gw.vpn.svc.cluster.local", "-dns-kubernetes=10.43.0.10,fd43::a", "-local-cidrs=10.0.0.0/8,fd42::/55",
 		"-routed-namespaces=vpn", "-pod-cidr-ipv4=10.42.0.0/16", "-image=ghcr.io/ruakij/podexit:1.0.0",
 	}
-	r, err := parseWebhook(t, valid...).Resolve()
+	r, err := parseController(t, valid...).Resolve()
 	if err != nil || !r.Addr.Has(addr.IPv4) || r.Flags.Listen != ":8443" || r.Flags.HealthListen != ":8081" || r.Flags.TLSDir != "/etc/podexit/tls" {
 		t.Fatalf("got %+v, %v", r, err)
 	}
@@ -414,7 +414,7 @@ func TestWebhook(t *testing.T) {
 		t.Error("-deny-privileged is not on by default")
 	}
 	extra := func(a ...string) []string { return append(append([]string(nil), valid...), a...) }
-	if r, err := parseWebhook(t, extra("-deny-privileged=false")...).Resolve(); err != nil || r.Flags.DenyPrivileged {
+	if r, err := parseController(t, extra("-deny-privileged=false")...).Resolve(); err != nil || r.Flags.DenyPrivileged {
 		t.Errorf("-deny-privileged=false: %+v, %v", r, err)
 	}
 	for name, tt := range map[string]struct {
@@ -435,19 +435,19 @@ func TestWebhook(t *testing.T) {
 		"both off":          {extra("-tunnel-ipv4=", "-tunnel-ipv6="), "both tunnel families are off"},
 		"no gateway":        {extra("-gateway="), "-gateway is required"},
 	} {
-		if err := parseWebhook(t, tt.args...).Validate(); err == nil || !strings.Contains(err.Error(), tt.want) {
+		if err := parseController(t, tt.args...).Validate(); err == nil || !strings.Contains(err.Error(), tt.want) {
 			t.Errorf("%s: error = %v, want it to contain %q", name, err, tt.want)
 		}
 	}
-	if err := parseWebhook(t, extra("-listen=127.0.0.1:8443")...).Validate(); err != nil {
+	if err := parseController(t, extra("-listen=127.0.0.1:8443")...).Validate(); err != nil {
 		t.Errorf("host:port listen rejected: %v", err)
 	}
 }
 
-func TestWebhookAndGatewayAgreeOnClientArgs(t *testing.T) {
+func TestControllerAndGatewayAgreeOnClientArgs(t *testing.T) {
 	shared := []string{"-gateway=gw.vpn.svc.cluster.local", "-dns-kubernetes=10.43.0.10,fd43::a", "-local-cidrs=10.0.0.0/8,fd42::/55"}
 	g := parseGateway(t, shared...)
-	w := parseWebhook(t, shared...)
+	w := parseController(t, shared...)
 	if !reflect.DeepEqual(g.Args(), w.Args()) {
 		t.Errorf("gateway %v != webhook %v", g.Args(), w.Args())
 	}
