@@ -264,6 +264,7 @@ func TestRenderClientErrors(t *testing.T) {
 	cases := map[string]func(*ClientSpec){
 		"no control port": func(s *ClientSpec) { s.ControlPort = 0 },
 		"bad device":      func(s *ClientSpec) { s.TunnelDevices = []string{"a/b"} },
+		"empty device":    func(s *ClientSpec) { s.TunnelDevices = []string{"podexit4", ""} },
 		"bad gateway":     func(s *ClientSpec) { s.GatewayIPs = []netip.Addr{{}} },
 	}
 	for name, mod := range cases {
