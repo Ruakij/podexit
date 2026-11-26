@@ -890,3 +890,69 @@ func TestClientInputAcceptsTunnelPacketsOfTheGatewayOnly(t *testing.T) {
 		}
 	})
 }
+
+// sendTo sends one packet to dst on network ("udp" or "ip6:ipv6-icmp"), with
+// SO_BROADCAST set so that a broadcast destination reaches the output hook.
+func sendTo(from *netns, network, dst string, payload []byte) error {
+	var err error
+	from.do(func() {
+		d := net.Dialer{Control: func(_, _ string, c syscall.RawConn) error {
+			var serr error
+			if err := c.Control(func(fd uintptr) { serr = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_BROADCAST, 1) }); err != nil {
+				return err
+			}
+			return serr
+		}}
+		var conn net.Conn
+		if conn, err = d.Dial(network, dst); err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_, err = conn.Write(payload)
+	})
+	return err
+}
+
+// The lock drops the multicast and broadcast chatter of the pod interface (mDNS,
+// DHCPv6, LLMNR, echo to all nodes, global scope multicast, IPv4 mDNS and limited
+// broadcast), which would otherwise leave the pod outside the tunnel.
+func TestClientLockDropsMulticast(t *testing.T) {
+	cl, nb := newNetns(t, "clmc"), newNetns(t, "nbmc")
+	pair(t, cl, nb, "10.42.0.1/24", "10.42.0.7/24")
+	cl.ip("route", "add", "default", "dev", "eth0")
+	cl.linkLocal("eth0")
+
+	echo := []byte{128, 0, 0, 0, 0, 1, 0, 1}
+	cases := []struct {
+		name, network, dst string
+		payload            []byte
+	}{
+		{"mDNS v6", "udp", "[ff02::fb%eth0]:5353", []byte("x")},
+		{"DHCPv6", "udp", "[ff02::1:2%eth0]:547", []byte("x")},
+		{"LLMNR v6", "udp", "[ff02::1:3%eth0]:5355", []byte("x")},
+		{"echo to all nodes", "ip6:ipv6-icmp", "ff02::1%eth0", echo},
+		{"global scope multicast", "udp", "[ff0e::1]:9", []byte("x")},
+		{"mDNS v4", "udp", "224.0.0.251:5353", []byte("x")},
+		{"limited broadcast", "udp", "255.255.255.255:9", []byte("x")},
+	}
+	for _, c := range cases {
+		if err := sendTo(cl, c.network, c.dst, c.payload); err != nil {
+			t.Fatalf("%s: without the lock the send must work: %v", c.name, err)
+		}
+	}
+
+	s := ClientSpec{
+		GatewayIPs:    []netip.Addr{a("10.42.0.7")},
+		TunnelPorts:   []uint16{5555},
+		ClusterCIDRs:  []netip.Prefix{pf("10.43.0.0/16")},
+		TunnelDevices: []string{"podexit4"},
+	}
+	if err := ApplyClient(cl.fd, s); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range cases {
+		if err := sendTo(cl, c.network, c.dst, c.payload); !errors.Is(err, syscall.EPERM) {
+			t.Errorf("%s to %s: err = %v, want EPERM from the output drop", c.name, c.dst, err)
+		}
+	}
+}
