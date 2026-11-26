@@ -19,9 +19,9 @@ import (
 
 	"github.com/Ruakij/podexit/internal/client"
 	"github.com/Ruakij/podexit/internal/config"
+	"github.com/Ruakij/podexit/internal/controller"
 	"github.com/Ruakij/podexit/internal/gateway"
 	"github.com/Ruakij/podexit/internal/sysctl"
-	"github.com/Ruakij/podexit/internal/webhook"
 )
 
 var (
@@ -173,7 +173,7 @@ func runController(ctx context.Context, e env, args []string) error {
 		return usageError{err}
 	}
 	r.Version = version
-	return webhook.Run(ctx, r)
+	return controller.Run(ctx, r)
 }
 
 func runGateway(ctx context.Context, e env, args []string) error {

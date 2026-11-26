@@ -135,7 +135,8 @@ type GatewayConfig struct {
 	MTU int
 }
 
-// ClientConfig is the configuration of the client side, from the hello reply.
+// ClientConfig is the configuration of the client side, derived from the sidecar
+// arguments and the pod interface.
 type ClientConfig struct {
 	Config
 	// Self is the pod IP of the client and its tunnel addresses.

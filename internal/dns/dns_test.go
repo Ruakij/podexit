@@ -563,3 +563,19 @@ func TestListenerSet(t *testing.T) {
 		t.Error("SetListeners after stop returned no error")
 	}
 }
+
+// The client proves its tunnel with the PTR of the gateway tunnel address, so the
+// gateway answers it without asking any upstream or kube-dns.
+func TestGatewayPTRNeedsNoUpstream(t *testing.T) {
+	s := start(t, Config{Kubernetes: []netip.AddrPort{deadAddr(t)}, Upstream: deadAddr(t)})
+	for _, gw := range []string{"198.19.0.1", "fdc5:1a3e:9b07::1"} {
+		name, err := dns.ReverseAddr(gw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := ask(t, s, name, dns.TypePTR)
+		if m.Rcode != dns.RcodeSuccess || len(m.Answer) != 1 {
+			t.Errorf("%s: %s with %d answers", gw, dns.RcodeToString[m.Rcode], len(m.Answer))
+		}
+	}
+}

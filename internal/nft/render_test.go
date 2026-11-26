@@ -67,7 +67,6 @@ func gatewaySpec() GatewaySpec {
 		ControlPort:    4790,
 		HealthPort:     8080,
 		DNSPort:        5353,
-		PodIPs:         []netip.Addr{a("10.42.0.5"), a("10.42.1.9"), a("10.42.2.3")},
 		Peers: []Peer{
 			{PodIP: a("10.42.0.5"), IPv4: a("198.18.0.5"), IPv6: a("fd00:172:16::1234:5"), Device4: "pxa4", Device6: "pxa6"},
 			{PodIP: a("10.42.1.9"), IPv4: a("198.18.1.9"), Device4: "pxb4"},
@@ -102,11 +101,10 @@ func TestRenderGateway(t *testing.T) {
 		mod  func(*GatewaySpec)
 	}{
 		{"vpn-fou", func(*GatewaySpec) {}},
-		{"vpn-fou-no-peers", func(s *GatewaySpec) { s.Peers, s.PodIPs = nil, nil }},
+		{"vpn-fou-no-peers", func(s *GatewaySpec) { s.Peers = nil }},
 		{"vpn-gue-outer-ipv6", func(s *GatewaySpec) {
 			s.Driver, s.OuterFamily = tunnel.GUE, addr.IPv6
 			s.TunnelPorts = []tunnel.Port{{Proto: "udp", Number: 5557}}
-			s.PodIPs = []netip.Addr{a("fd00:42::5"), a("fd00:42::9")}
 			s.Peers = []Peer{
 				{PodIP: a("fd00:42::5"), IPv4: a("198.18.0.5"), IPv6: a("fd00:172:16::1234:5"), Device4: "pxa", Device6: "pxa"},
 				{PodIP: a("fd00:42::9"), IPv6: a("fd00:172:16::1234:9"), Device6: "pxb"},
@@ -170,7 +168,6 @@ func TestRenderGatewayIsStable(t *testing.T) {
 	}
 	// Reordering the lists must not change the output.
 	s.Peers[0], s.Peers[1] = s.Peers[1], s.Peers[0]
-	s.PodIPs[0], s.PodIPs[2] = s.PodIPs[2], s.PodIPs[0]
 	s.LocalCIDRs[0], s.LocalCIDRs[4] = s.LocalCIDRs[4], s.LocalCIDRs[0]
 	s.PeerTraffic.Groups[0], s.PeerTraffic.Groups[1] = s.PeerTraffic.Groups[1], s.PeerTraffic.Groups[0]
 	got, err := RenderGateway(s)
@@ -227,7 +224,6 @@ func TestRenderGatewayErrors(t *testing.T) {
 func clientSpec() ClientSpec {
 	return ClientSpec{
 		GatewayIPs:    []netip.Addr{a("10.42.3.7"), a("fd00:42::7")},
-		ControlPort:   4790,
 		TunnelPorts:   []uint16{5555, 5556},
 		ClusterCIDRs:  []netip.Prefix{pf("10.42.0.0/16"), pf("10.43.0.0/16"), pf("fd00:42::/48"), pf("fd00:43::/108")},
 		TunnelDevices: []string{"podexit4", "podexit6"},
@@ -242,6 +238,7 @@ func TestRenderClient(t *testing.T) {
 		{"fou", func(*ClientSpec) {}},
 		{"before-tunnel", func(s *ClientSpec) { s.TunnelDevices = nil }},
 		{"ipip", func(s *ClientSpec) { s.TunnelPorts, s.TunnelProtocols = nil, []uint8{4, 41} }},
+		{"before-poll", func(s *ClientSpec) { s.GatewayIPs, s.TunnelDevices = nil, nil }},
 		{"ipv4-only", func(s *ClientSpec) {
 			s.GatewayIPs = s.GatewayIPs[:1]
 			s.ClusterCIDRs = s.ClusterCIDRs[:2]
@@ -262,10 +259,9 @@ func TestRenderClient(t *testing.T) {
 
 func TestRenderClientErrors(t *testing.T) {
 	cases := map[string]func(*ClientSpec){
-		"no control port": func(s *ClientSpec) { s.ControlPort = 0 },
-		"bad device":      func(s *ClientSpec) { s.TunnelDevices = []string{"a/b"} },
-		"empty device":    func(s *ClientSpec) { s.TunnelDevices = []string{"podexit4", ""} },
-		"bad gateway":     func(s *ClientSpec) { s.GatewayIPs = []netip.Addr{{}} },
+		"bad device":   func(s *ClientSpec) { s.TunnelDevices = []string{"a/b"} },
+		"empty device": func(s *ClientSpec) { s.TunnelDevices = []string{"podexit4", ""} },
+		"bad gateway":  func(s *ClientSpec) { s.GatewayIPs = []netip.Addr{{}} },
 	}
 	for name, mod := range cases {
 		t.Run(name, func(t *testing.T) {

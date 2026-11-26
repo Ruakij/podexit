@@ -9,6 +9,8 @@ import (
 	"net"
 	"net/netip"
 	"runtime"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -23,7 +25,6 @@ import (
 
 	"github.com/Ruakij/podexit/internal/addr"
 	"github.com/Ruakij/podexit/internal/annot"
-	"github.com/Ruakij/podexit/internal/api"
 	"github.com/Ruakij/podexit/internal/config"
 	"github.com/Ruakij/podexit/internal/control"
 	"github.com/Ruakij/podexit/internal/nft"
@@ -52,11 +53,14 @@ type countingTunnel struct {
 	tunnel.Driver
 	mu                    sync.Mutex
 	setups, adds, removes int
+	// gw is the last gateway configuration.
+	gw tunnel.GatewayConfig
 }
 
 func (c *countingTunnel) SetupGateway(cfg tunnel.GatewayConfig) error {
 	c.mu.Lock()
 	c.setups++
+	c.gw = cfg
 	c.mu.Unlock()
 	return c.Driver.SetupGateway(cfg)
 }
@@ -84,6 +88,12 @@ func (c *countingTunnel) PeerDevices(p tunnel.Peer) (string, string) {
 	return "", ""
 }
 
+func (c *countingTunnel) gateway() tunnel.GatewayConfig {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.gw
+}
+
 func (c *countingTunnel) counts() (setups, adds, removes int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -107,9 +117,9 @@ func directConfig(t *testing.T, driver string) *config.ResolvedGateway {
 		"-dns-upstream=1.1.1.1", "-peer-traffic=namespace", "-tunnel-driver="+driver)
 }
 
-func pod(t *testing.T, cfg *config.ResolvedGateway, name string, ip netip.Addr, opts ...podOpt) *corev1.Pod {
+func pod(t *testing.T, _ *config.ResolvedGateway, name string, ip netip.Addr, opts ...podOpt) *corev1.Pod {
 	t.Helper()
-	return mkPod(name, ip.String(), 0, append([]podOpt{withAnn(annot.KeyInjected, digestOf(cfg))}, opts...)...)
+	return mkPod(name, ip.String(), 0, opts...)
 }
 
 // newEnv builds the lab and starts the gateway agent in the gateway namespace.
@@ -193,80 +203,84 @@ func podObjects(pods []*corev1.Pod) []kruntime.Object {
 	return out
 }
 
+// joined is what a client of the lab knows after the join: the static part comes
+// from the configuration, the MTU from the gateway.
+type joined struct {
+	driver   string
+	families []addr.Family
+	pod, gw  map[addr.Family]netip.Addr
+	mtu      int
+}
+
 // member is a client pod that has joined the tunnel.
 type member struct {
-	ns    *nstest.NS
-	reply *api.HelloReply
-	drv   tunnel.Driver
+	ns   *nstest.NS
+	info *joined
+	drv  tunnel.Driver
 }
 
 // tun returns the tunnel address of the member in family f.
-func (m *member) tun(f addr.Family) netip.Addr {
-	if f == addr.IPv6 {
-		return m.reply.Pod.IPv6
-	}
-	return m.reply.Pod.IPv4
-}
+func (m *member) tun(f addr.Family) netip.Addr { return m.info.pod[f] }
 
-func (m *member) gateway(f addr.Family) netip.Addr {
-	if f == addr.IPv6 {
-		return m.reply.Gateway.IPv6
-	}
-	return m.reply.Gateway.IPv4
-}
-
-// join does what the client sidecar does: hello over the pod network, the tunnel
-// from the reply, the default routes into it, and an echo through it.
+// join does what the client sidecar does: it waits for the control server of the
+// gateway over the pod network, builds the tunnel from the static configuration and
+// puts the default routes into it.
 func (e *env) join(ns *nstest.NS, pod netip.Addr) *member {
 	t := e.t
 	t.Helper()
-	gwPod := netip.AddrPortFrom(nstest.GatewayPod4, api.ControlPort)
-	var reply *api.HelloReply
+	cfg := e.cfg
+	target := net.JoinHostPort(nstest.GatewayPod4.String(), strconv.Itoa(control.Port))
+	// The HTTP client dials from other threads, so the dial enters the namespace.
+	dial := func(ctx context.Context, network, address string) (net.Conn, error) {
+		var conn net.Conn
+		var err error
+		ns.Do(t, func() {
+			var d net.Dialer
+			conn, err = d.DialContext(ctx, network, address)
+		})
+		return conn, err
+	}
+	var got *control.Config
 	deadline := time.Now().Add(15 * time.Second)
 	for {
-		ns.Do(t, func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer cancel()
-			r, err := control.Hello(ctx, gwPod, "netns-test")
-			if err == nil && r.Status == api.StatusOK {
-				reply = r
-			}
-		})
-		if reply != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		c, err := control.Fetch(ctx, target, control.WithDialer(dial))
+		cancel()
+		if err == nil {
+			got = &c
+		}
+		if got != nil {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("%s: no hello with status ok", ns.Name)
+			t.Fatalf("%s: the control server does not answer", ns.Name)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	must(t, "reply validation", reply.Validate())
-	if reply.VXLANID != 0 && reply.Driver != tunnel.VXLAN {
-		t.Errorf("a %s reply carries VXLANID %d", reply.Driver, reply.VXLANID)
+	if want := cfg.Flags.Digest(cfg.Version); got.ConfigDigest != want {
+		t.Errorf("%s: configDigest %s, want %s", ns.Name, got.ConfigDigest, want)
+	}
+	if want := cfg.Flags.WireDigest(); got.WireDigest != want {
+		t.Errorf("%s: wireDigest %s, want %s", ns.Name, got.WireDigest, want)
+	}
+	if !slices.Contains(got.GatewayIPs, nstest.GatewayPod4) {
+		t.Errorf("%s: gateway IPs %v lack %s", ns.Name, got.GatewayIPs, nstest.GatewayPod4)
 	}
 
-	tcfg := tunnel.Config{OuterFamily: reply.Outer, Families: reply.Families, VXLANID: tunnel.DefaultVXLANID}
-	if reply.VXLANID != 0 {
-		tcfg.VXLANID = reply.VXLANID
-	}
-	for _, p := range reply.Ports {
-		switch {
-		case reply.Driver == tunnel.FOU && p.Family == addr.IPv6:
-			tcfg.FOUPortIPv6 = p.Number
-		case reply.Driver == tunnel.FOU:
-			tcfg.FOUPortIPv4 = p.Number
-		case reply.Driver == tunnel.GUE:
-			tcfg.GUEPort = p.Number
-		case reply.Driver == tunnel.VXLAN:
-			tcfg.VXLANPort = p.Number
-		}
+	gc := e.tun.gateway()
+	tcfg := gc.Config
+	info := &joined{driver: cfg.Flags.TunnelDriver, families: tcfg.Families, pod: map[addr.Family]netip.Addr{}, gw: map[addr.Family]netip.Addr{}, mtu: gc.MTU}
+	for _, f := range tcfg.Families {
+		a, err := cfg.Addr.PodTunnel(pod, f, netip.Addr{})
+		must(t, "tunnel address", err)
+		info.pod[f], info.gw[f] = a, cfg.Addr.Gateway(f)
 	}
 	var drv tunnel.Driver
 	var err error
-	if reply.Driver == tunnel.VXLAN {
+	if info.driver == tunnel.VXLAN {
 		drv, err = vxlan.New(ns.Fd)
 	} else {
-		drv, err = iptun.New(reply.Driver, ns.Fd)
+		drv, err = iptun.New(info.driver, ns.Fd)
 	}
 	must(t, "client driver", err)
 	t.Cleanup(func() {
@@ -274,18 +288,18 @@ func (e *env) join(ns *nstest.NS, pod netip.Addr) *member {
 			_ = c.Close()
 		}
 	})
-	self := tunnel.Peer{PodIP: pod, IPv4: reply.Pod.IPv4, IPv6: reply.Pod.IPv6}
-	gw := tunnel.Peer{PodIP: nstest.GatewayPod4, IPv4: reply.Gateway.IPv4, IPv6: reply.Gateway.IPv6}
+	self := tunnel.Peer{PodIP: pod, IPv4: info.pod[addr.IPv4], IPv6: info.pod[addr.IPv6]}
+	gw := tunnel.Peer{PodIP: nstest.GatewayPod4, IPv4: info.gw[addr.IPv4], IPv6: info.gw[addr.IPv6]}
 	must(t, "check", drv.Check(tcfg))
-	must(t, "SetupClient", drv.SetupClient(tunnel.ClientConfig{Config: tcfg, Self: self, MTU: reply.MTU}, gw))
+	must(t, "SetupClient", drv.SetupClient(tunnel.ClientConfig{Config: tcfg, Self: self, MTU: info.mtu}, gw))
 
 	r, err := route.NewAt(ns.Fd)
 	must(t, "router", err)
 	defer r.Close()
 	var defs []route.TunnelDefault
-	for _, f := range reply.Families {
+	for _, f := range info.families {
 		def := route.TunnelDefault{Dev: drv.(tunnel.ClientDeviceNamer).ClientDevice(f), Family: f}
-		if reply.Driver == tunnel.VXLAN {
+		if info.driver == tunnel.VXLAN {
 			def.Gw = gw.IPv4
 			if f == addr.IPv6 {
 				def.Gw = gw.IPv6
@@ -294,24 +308,7 @@ func (e *env) join(ns *nstest.NS, pod netip.Addr) *member {
 		defs = append(defs, def)
 	}
 	must(t, "default routes", r.SetTunnelDefaults(defs))
-
-	m := &member{ns: ns, reply: reply, drv: drv}
-	for _, f := range reply.Families {
-		var echo *api.EchoReply
-		var err error
-		ns.Do(t, func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			echo, err = control.Echo(ctx, netip.AddrPortFrom(m.gateway(f), api.ControlPort), 1, control.WithLocalAddr(m.tun(f)))
-		})
-		if err != nil {
-			t.Fatalf("%s: echo over the %s tunnel: %v", ns.Name, f, err)
-		}
-		if echo.InstanceID == "" || echo.ParamsDigest != reply.ParamsDigest {
-			t.Errorf("%s: echo %+v does not match the hello reply %s", ns.Name, echo, reply.ParamsDigest)
-		}
-	}
-	return m
+	return &member{ns: ns, info: info, drv: drv}
 }
 
 func eventually(t *testing.T, what string, ok func() bool) {
@@ -337,13 +334,13 @@ func TestGatewayTunnelToExit(t *testing.T) {
 			cfg := directConfig(t, driver)
 			e := newEnv(t, cfg, pod(t, cfg, "client", nstest.ClientPod4))
 			m := e.join(e.lab.C, nstest.ClientPod4)
-			if m.reply.Driver != driver {
-				t.Fatalf("driver %s, want %s", m.reply.Driver, driver)
+			if m.info.driver != driver {
+				t.Fatalf("driver %s, want %s", m.info.driver, driver)
 			}
-			if len(m.reply.Families) != 2 {
-				t.Fatalf("families %v", m.reply.Families)
+			if len(m.info.families) != 2 {
+				t.Fatalf("families %v", m.info.families)
 			}
-			for _, f := range m.reply.Families {
+			for _, f := range m.info.families {
 				t.Run(f.String(), func(t *testing.T) {
 					other, err := cfg.Addr.Pod(nstest.ForeignPod4, f)
 					must(t, "tunnel address of another pod", err)
@@ -382,7 +379,7 @@ func TestGatewayPeerTraffic(t *testing.T) {
 			)
 			c := e.join(e.lab.C, nstest.ClientPod4)
 			x := e.join(e.lab.X, nstest.ForeignPod4)
-			for _, f := range c.reply.Families {
+			for _, f := range c.info.families {
 				t.Run(f.String(), func(t *testing.T) {
 					cEcho := e.lab.C.StartEcho(t, c.tun(f), echoPort)
 					xEcho := e.lab.X.StartEcho(t, x.tun(f), echoPort)

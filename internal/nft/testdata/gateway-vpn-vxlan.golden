@@ -25,14 +25,6 @@ table inet podexit {
 			10.42.1.9
 		}
 	}
-	set pod_ips {
-		type ipv4_addr
-		elements = {
-			10.42.0.5,
-			10.42.1.9,
-			10.42.2.3
-		}
-	}
 	set local4 {
 		type ipv4_addr
 		flags interval
@@ -96,14 +88,14 @@ table inet podexit {
 		icmp type { echo-request, destination-unreachable, time-exceeded, parameter-problem } accept
 		icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem, echo-request, nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept
 		iifname "eth0" tcp dport 8080 accept
-		iifname "eth0" ip saddr @pod_ips udp dport 4790 accept
+		iifname "eth0" tcp dport 4790 accept
 		iifname "eth0" udp dport 4789 @th,224,16 0x0800 ip saddr . @th,336,32 @vxlan_src4 accept
 		iifname "eth0" udp dport 4789 @th,224,16 0x86dd ip saddr . @th,304,128 @vxlan_src6 accept
 		iifname "eth0" udp dport 4789 drop
 		iifname @tunnel_ifs ip daddr 198.19.0.1 tcp dport 5353 accept
-		iifname @tunnel_ifs ip daddr 198.19.0.1 udp dport { 4790, 5353 } accept
+		iifname @tunnel_ifs ip daddr 198.19.0.1 udp dport 5353 accept
 		iifname @tunnel_ifs ip6 daddr fd00:172:16::1 tcp dport 5353 accept
-		iifname @tunnel_ifs ip6 daddr fd00:172:16::1 udp dport { 4790, 5353 } accept
+		iifname @tunnel_ifs ip6 daddr fd00:172:16::1 udp dport 5353 accept
 	}
 	chain output {
 		type filter hook output priority 0; policy drop;

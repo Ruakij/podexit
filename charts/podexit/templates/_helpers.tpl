@@ -47,11 +47,7 @@ app.kubernetes.io/component: {{ index . 1 }}
 {{- printf "%s-controller" (include "podexit.fullname" .) | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
 
-{{- define "podexit.controllerURL" -}}
-{{- printf "https://%s.%s.svc.%s" (include "podexit.controllerName" .) .Release.Namespace .Values.cluster.domain -}}
-{{- end -}}
-
-{{- /* The webhook serving certificate secret, which also holds the CA the gateway verifies it with. */ -}}
+{{- /* The webhook serving certificate secret. */ -}}
 {{- define "podexit.tlsSecret" -}}
 {{- printf "%s-tls" (include "podexit.controllerName" .) -}}
 {{- end -}}
@@ -85,18 +81,29 @@ app.kubernetes.io/component: {{ index . 1 }}
 {{- end -}}
 
 {{- /*
-The flags the webhook and the gateway share. The webhook renders them into the
-sidecar and the gateway compares the digest of the same render, so both get them
-from here.
+The flags the gateway and the controller share. The controller renders them into the
+sidecar, and both hash the same parsed values with the version into the configDigest,
+so a difference between the two shows in /v1/config and keeps the controller unready.
+The gateway Service is named by its FQDN, so the controller resolves it through the
+cluster DNS.
 */ -}}
 {{- define "podexit.sharedArgs" -}}
-- -gateway-service={{ include "podexit.gatewayName" . }}
-- -dns-kubernetes={{ join "," .Values.cluster.dnsServers }}
+- -gateway-service={{ include "podexit.gatewayName" . }}.{{ .Release.Namespace }}.svc.{{ .Values.cluster.domain }}
+- -image={{ include "podexit.image" . }}
+- -cluster-domain={{ .Values.cluster.domain }}
 - -local-cidrs={{ join "," .Values.cluster.localCIDRs }}
-- -keepalive-misses={{ .Values.keepaliveMisses }}
 - -pod-cidr-ipv4={{ .Values.cluster.podCIDRIPv4 }}
 - -tunnel-ipv4={{ .Values.tunnel.ipv4 }}
 - -tunnel-ipv6={{ .Values.tunnel.ipv6 }}
+- -tunnel-driver={{ .Values.tunnel.driver }}
+- -tunnel-outer-family={{ .Values.tunnel.outerFamily }}
+- -fou-port-ipv4={{ .Values.tunnel.fou.portIPv4 }}
+- -fou-port-ipv6={{ .Values.tunnel.fou.portIPv6 }}
+- -gue-port={{ .Values.tunnel.gue.port }}
+- -vxlan-port={{ .Values.tunnel.vxlan.port }}
+- -vxlan-id={{ .Values.tunnel.vxlan.id }}
+- -tunnel-mtu={{ .Values.tunnel.mtu }}
+- -tunnel-timeout={{ .Values.tunnel.timeout }}
 - -routed-namespaces={{ join "," .Values.routedNamespaces }}
 - -v={{ .Values.logLevel }}
 {{- end -}}

@@ -64,21 +64,12 @@ spec:
             - -exit={{ .Values.exit.mode }}
             {{- if eq .Values.exit.mode "vpn" }}
             - -vpn-interface={{ .Values.exit.vpn.interface }}
-            {{- if .Values.exit.vpn.mtu }}
-            - -vpn-mtu={{ .Values.exit.vpn.mtu }}
-            {{- end }}
             {{- if .Values.exit.vpn.endpoints }}
             - -vpn-endpoints={{ join "," .Values.exit.vpn.endpoints }}
             - -vpn-ports={{ join "," .Values.exit.vpn.ports }}
             {{- end }}
             {{- end }}
-            - -tunnel-driver={{ .Values.tunnel.driver }}
-            - -tunnel-outer-family={{ .Values.tunnel.outerFamily }}
-            - -fou-port-ipv4={{ .Values.tunnel.fou.portIPv4 }}
-            - -fou-port-ipv6={{ .Values.tunnel.fou.portIPv6 }}
-            - -gue-port={{ .Values.tunnel.gue.port }}
-            - -vxlan-port={{ .Values.tunnel.vxlan.port }}
-            - -vxlan-id={{ .Values.tunnel.vxlan.id }}
+            - -dns-kubernetes={{ join "," .Values.cluster.dnsServers }}
             - -dns-local-domains={{ join "," (concat (list .Values.cluster.domain) .Values.dns.extraLocalDomains) }}
             {{- with .Values.dns.upstream }}
             - -dns-upstream={{ . }}
@@ -90,12 +81,6 @@ spec:
             - -nat={{ .Values.nat }}
             {{- range .Values.forwardAllow }}
             - -forward-allow={{ . }}
-            {{- end }}
-            - -evict-stale={{ .Values.evict.enabled }}
-            - -evict-interval={{ .Values.evict.interval }}
-            {{- if .Values.evict.enabled }}
-            - -webhook-url={{ include "podexit.controllerURL" . }}
-            - -webhook-ca=/etc/podexit/webhook-ca/ca.crt
             {{- end }}
             - -health-listen=:{{ .Values.gateway.healthPort }}
             {{- range .Values.gateway.extraArgs }}
@@ -123,8 +108,8 @@ spec:
           # and Kubernetes has no ambient capabilities. NET_ADMIN covers what the gateway
           # does in the pod network namespace: the nftables table, the tunnel devices
           # (netlink and generic netlink for fou), routes and policy rules, and the
-          # conntrack flush. Ports are above 1024 (control 4790, DNS 5353), UDP echo
-          # needs no raw sockets, so NET_BIND_SERVICE and NET_RAW stay dropped.
+          # conntrack flush. Ports are above 1024 (control 4790, DNS 5353), so
+          # NET_BIND_SERVICE stays dropped, and NET_RAW is dropped as well.
           securityContext:
             runAsUser: 0
             runAsNonRoot: false
@@ -135,29 +120,12 @@ spec:
               add: [NET_ADMIN]
           resources:
             {{- toYaml .Values.gateway.resources | nindent 12 }}
-          {{- if .Values.evict.enabled }}
-          volumeMounts:
-            - name: webhook-ca
-              mountPath: /etc/podexit/webhook-ca
-              readOnly: true
-          {{- end }}
         {{- with .Values.gateway.extraContainers }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
-      {{- if or .Values.evict.enabled .Values.gateway.extraVolumes }}
+      {{- with .Values.gateway.extraVolumes }}
       volumes:
-        {{- if .Values.evict.enabled }}
-        # Only the CA, not the private key of the webhook certificate in the same Secret.
-        - name: webhook-ca
-          secret:
-            secretName: {{ include "podexit.tlsSecret" . }}
-            items:
-              - key: ca.crt
-                path: ca.crt
-        {{- end }}
-        {{- with .Values.gateway.extraVolumes }}
         {{- toYaml . | nindent 8 }}
-        {{- end }}
       {{- end }}
       {{- with .Values.gateway.nodeSelector }}
       nodeSelector:

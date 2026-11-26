@@ -6,10 +6,9 @@ table inet podexit-client {
 			"podexit6"
 		}
 	}
-	set ports {
+	set tunnel_ports {
 		type inet_service
 		elements = {
-			4790,
 			5555,
 			5556
 		}
@@ -39,13 +38,6 @@ table inet podexit-client {
 			ff02::1:ff00:0/104
 		}
 	}
-	set tunnel_ports {
-		type inet_service
-		elements = {
-			5555,
-			5556
-		}
-	}
 	chain output {
 		type filter hook output priority 0; policy drop;
 		oifname "lo" accept
@@ -53,7 +45,7 @@ table inet podexit-client {
 		oifname "eth0" ct state established,related accept
 		oifname "eth0" ip daddr @cluster4 accept
 		oifname "eth0" icmpv6 type { nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert } ip6 daddr @nd_dests accept
-		oifname "eth0" ip daddr @gateways4 udp dport @ports accept
+		oifname "eth0" ip daddr @gateways4 udp dport @tunnel_ports accept
 	}
 	chain input {
 		type filter hook input priority 0; policy accept;

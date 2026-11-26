@@ -3,6 +3,7 @@
 package webhook
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -61,7 +62,7 @@ func (s *server) mutate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	pod, d := s.decide(req)
+	pod, d := s.decide(r.Context(), req)
 
 	resp := &admissionv1.AdmissionResponse{UID: req.UID, Allowed: d.allowed}
 	if d.allowed && d.patch != nil {
@@ -106,7 +107,7 @@ func reasonFor(code int32) metav1.StatusReason {
 
 // decide admits or rejects one request. The returned pod is nil if the object did
 // not decode.
-func (s *server) decide(req *admissionv1.AdmissionRequest) (*corev1.Pod, decision) {
+func (s *server) decide(ctx context.Context, req *admissionv1.AdmissionRequest) (*corev1.Pod, decision) {
 	// The webhook is registered for pod creation only. Anything else is a
 	// misconfigured registration, and fails loudly rather than skipping the pod.
 	if req.Operation != admissionv1.Create || req.SubResource != "" ||
@@ -134,7 +135,16 @@ func (s *server) decide(req *admissionv1.AdmissionRequest) (*corev1.Pod, decisio
 	if _, err := annot.Parse(pod.Annotations, s.inject.Addr); err != nil {
 		return &pod, deny(http.StatusUnprocessableEntity, "invalid podexit annotations: %v", err)
 	}
-	patch, err := inject.Patch(s.inject, &pod, req.Namespace)
+	ips, err := s.hooks.Resolve(ctx)
+	if err != nil {
+		// failurePolicy Fail keeps the pod out, as a sidecar without the gateway
+		// address cannot work. The author sees this message and retries.
+		return &pod, deny(http.StatusServiceUnavailable, "the gateway Service %s does not resolve, so the pod cannot be routed: %v", s.inject.Shared.GatewayService, err)
+	}
+	if s.hooks.Observe != nil {
+		s.hooks.Observe(s.inject.PodDigest(ips))
+	}
+	patch, err := inject.Patch(s.inject, &pod, req.Namespace, ips)
 	if err != nil {
 		return &pod, deny(http.StatusInternalServerError, "rendering the injection: %v", err)
 	}

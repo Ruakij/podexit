@@ -1,8 +1,9 @@
 {{- /*
-The control Service: the clients and the gateway pods read the ClusterIPs of it, the
-clients send the hello to them. Only a ready gateway is behind it, so a client waits for
-a gateway that has no exit yet. The tunnel itself goes to the gateway pod IP that the
-hello reply names, so the tunnel ports are not listed.
+The control Service: a ClusterIP Service on TCP 4790, which the clients, the controller
+and the stale check read /v1/config from. Only a ready gateway is behind it, so a client
+waits for a gateway that has no exit yet. The controller resolves its FQDN per admission
+and injects the ClusterIPs into the sidecar. The tunnel itself goes to the gateway pod IP
+that /v1/config names, so the tunnel ports are not listed.
 */ -}}
 apiVersion: v1
 kind: Service

@@ -25,7 +25,7 @@ func testEnv(vars map[string]string) (env, *bytes.Buffer, *bytes.Buffer) {
 	}, &out, &errOut
 }
 
-var validClient = []string{"-gateway=gw.vpn.svc.cluster.local", "-dns-kubernetes=10.43.0.10", "-local-cidrs=10.0.0.0/8"}
+var validClient = []string{"-gateway-ips=10.43.0.5", "-wire-digest=0123456789abcdef", "-local-cidrs=10.0.0.0/8", "-pod-cidr-ipv4=10.42.0.0/16"}
 
 // stubClientLoop replaces the sidecar loop and returns where it leaves its config.
 func stubClientLoop(t *testing.T) **config.ResolvedClient {
@@ -46,7 +46,7 @@ func TestClientLoopGetsConfigAndVersion(t *testing.T) {
 	if code := run(context.Background(), append([]string{"client"}, validClient...), e); code != exitError {
 		t.Fatalf("exit code = %d\nstderr: %s", code, errOut)
 	}
-	if *got == nil || (*got).Version != version || (*got).Flags.GatewayName != "gw.vpn.svc.cluster.local" {
+	if *got == nil || (*got).Version != version || len((*got).GatewayIPs) != 1 {
 		t.Errorf("the loop got %+v", *got)
 	}
 }
@@ -66,14 +66,14 @@ func TestRun(t *testing.T) {
 		{name: "help", args: []string{"help"}, wantCode: exitOK, wantOut: "gateway-sysctl"},
 		{name: "version", args: []string{"version"}, wantCode: exitOK, wantOut: "podexit dev"},
 		{name: "version with argument", args: []string{"version", "x"}, wantCode: exitUsage, wantErr: `unexpected argument "x"`},
-		{name: "subcommand help", args: []string{"client", "-h"}, wantCode: exitOK, wantErr: "-keepalive-misses"},
+		{name: "subcommand help", args: []string{"client", "-h"}, wantCode: exitOK, wantErr: "-gateway-ips"},
 		{name: "unknown flag", args: []string{"client", "-nope"}, wantCode: exitUsage, wantErr: "flag provided but not defined"},
-		{name: "client config error", args: []string{"client"}, wantCode: exitUsage, wantErr: "-gateway is required"},
+		{name: "client config error", args: []string{"client"}, wantCode: exitUsage, wantErr: "-gateway-ips is required"},
 		{name: "client runs", args: append([]string{"client"}, validClient...), wantCode: exitError, wantErr: "client loop ran"},
 		{name: "client from env", args: []string{"client"}, vars: map[string]string{
-			"GATEWAY": "gw.vpn.svc.cluster.local", "DNS_KUBERNETES": "10.43.0.10", "LOCAL_CIDRS": "10.0.0.0/8",
+			"GATEWAY_IPS": "10.43.0.5", "WIRE_DIGEST": "0123456789abcdef", "POD_CIDR_IPV4": "10.42.0.0/16", "LOCAL_CIDRS": "10.0.0.0/8",
 		}, wantCode: exitError, wantErr: "client loop ran"},
-		{name: "invalid env", args: []string{"client"}, vars: map[string]string{"KEEPALIVE_MISSES": "x"}, wantCode: exitUsage, wantErr: "invalid $KEEPALIVE_MISSES"},
+		{name: "invalid env", args: []string{"client"}, vars: map[string]string{"TUNNEL_MTU": "x"}, wantCode: exitUsage, wantErr: "invalid $TUNNEL_MTU"},
 		{name: "probe needs nothing else", args: []string{"client", "-probe"}, wantCode: exitError, wantErr: "has not built its tunnel yet"},
 		{name: "gateway config errors", args: []string{"gateway", "-exit=x"}, wantCode: exitUsage, wantErr: `-exit "x"`},
 		{name: "controller config errors", args: []string{"controller"}, wantCode: exitUsage, wantErr: "-image is required"},
@@ -109,7 +109,7 @@ func TestControllerStopsWithContext(t *testing.T) {
 	done := make(chan int, 1)
 	go func() {
 		done <- run(ctx, []string{
-			"controller", "-gateway=gw", "-dns-kubernetes=10.43.0.10", "-local-cidrs=10.0.0.0/8",
+			"controller", "-gateway-service=gw.vpn.svc.cluster.local", "-evict-stale=false", "-local-cidrs=10.0.0.0/8",
 			"-routed-namespaces=vpn", "-pod-cidr-ipv4=10.42.0.0/16", "-image=example.com/podexit:1",
 			"-tls-dir=" + t.TempDir(), "-listen=" + free(), "-health-listen=" + free(),
 		}, e)

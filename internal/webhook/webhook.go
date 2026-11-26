@@ -2,16 +2,17 @@
 
 // Package webhook is the admission webhook that injects the client sidecar. It
 // needs no Kubernetes API access: everything it decides comes from the
-// AdmissionRequest and the flags.
+// AdmissionRequest, the flags and the cluster IPs of the gateway Service that its
+// Hooks resolve.
 package webhook
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"path/filepath"
 	"time"
 
@@ -24,8 +25,6 @@ import (
 const (
 	// MutatePath is the admission endpoint the MutatingWebhookConfiguration calls.
 	MutatePath = "/mutate"
-	// DigestPath serves the digest of the render, for the gateway.
-	DigestPath = "/v1/digest"
 
 	certFile = "tls.crt"
 	keyFile  = "tls.key"
@@ -35,43 +34,48 @@ const (
 	certPollInterval = 10 * time.Second
 
 	shutdownTimeout = 10 * time.Second
+
+	// readyTimeout bounds the gateway check of one readiness probe.
+	readyTimeout = 4 * time.Second
 )
 
-// DigestResponse is the body of GET DigestPath.
-type DigestResponse struct {
-	Digest string `json:"digest"`
-	// Since is the time this webhook process started serving Digest, at second
-	// resolution. A pod created after it that still carries another digest did not
-	// pass through the webhook. It is zero on a response that lacks it.
-	Since time.Time `json:"since"`
+// Hooks are the parts of the webhook that reach the cluster.
+type Hooks struct {
+	// Resolve returns the cluster IPs of the gateway Service, looked up afresh. An
+	// error denies the admission.
+	Resolve func(ctx context.Context) ([]netip.Addr, error)
+	// Ready returns nil while the gateway answers with the configDigest of this
+	// controller. It runs on every readiness probe.
+	Ready func(ctx context.Context) error
+	// Observe, if set, gets the pod digest of every admission that renders a
+	// sidecar.
+	Observe func(podDigest string)
 }
 
 type server struct {
 	inject         inject.Config
+	hooks          Hooks
 	namespaces     map[string]bool
 	certs          *certReloader
 	denyPrivileged bool
-	// since is taken once at start, so it moves with every restart of the webhook.
-	since time.Time
 }
 
-func newServer(cfg *config.ResolvedController) (*server, error) {
+func newServer(cfg *config.ResolvedController, hooks Hooks) (*server, error) {
 	ic := inject.Config{
-		Image:   cfg.Flags.Image,
+		Shared:  cfg.Flags.Shared,
 		Version: cfg.Version,
-		Client:  cfg.Flags.ClientArgs,
 		Addr:    cfg.Addr,
 	}
 	if err := ic.Validate(); err != nil {
 		return nil, fmt.Errorf("webhook: %w", err)
 	}
-	if ic.Image == "" {
-		return nil, errors.New("webhook: image is empty")
+	if hooks.Resolve == nil || hooks.Ready == nil {
+		return nil, errors.New("webhook: the hooks Resolve and Ready are required")
 	}
 	s := &server{
-		since:          time.Now().UTC().Truncate(time.Second),
 		denyPrivileged: cfg.Flags.DenyPrivileged,
 		inject:         ic,
+		hooks:          hooks,
 		namespaces:     map[string]bool{},
 		certs: &certReloader{
 			certFile: filepath.Join(cfg.Flags.TLSDir, certFile),
@@ -86,8 +90,8 @@ func newServer(cfg *config.ResolvedController) (*server, error) {
 }
 
 // Run serves the admission webhook until ctx ends.
-func Run(ctx context.Context, cfg *config.ResolvedController) error {
-	s, err := newServer(cfg)
+func Run(ctx context.Context, cfg *config.ResolvedController, hooks Hooks) error {
+	s, err := newServer(cfg, hooks)
 	if err != nil {
 		return err
 	}
@@ -159,7 +163,6 @@ func newHTTPServer(h http.Handler) *http.Server {
 func (s *server) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST "+MutatePath, s.mutate)
-	mux.HandleFunc("GET "+DigestPath, s.digest)
 	return mux
 }
 
@@ -168,19 +171,21 @@ func (s *server) healthHandler() http.Handler {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("ok\n"))
 	})
-	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
 		if !s.certs.loaded() {
 			http.Error(w, "no certificate loaded", http.StatusServiceUnavailable)
+			return
+		}
+		// A controller that is not ready has no Service endpoint, so the admission of
+		// a routed pod fails (failurePolicy Fail) instead of rendering a sidecar
+		// that does not fit the gateway.
+		ctx, cancel := context.WithTimeout(r.Context(), readyTimeout)
+		defer cancel()
+		if err := s.hooks.Ready(ctx); err != nil {
+			http.Error(w, "the gateway is not ready for this controller: "+err.Error(), http.StatusServiceUnavailable)
 			return
 		}
 		_, _ = w.Write([]byte("ok\n"))
 	})
 	return mux
-}
-
-func (s *server) digest(w http.ResponseWriter, _ *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	if err := json.NewEncoder(w).Encode(DigestResponse{Digest: inject.Digest(s.inject), Since: s.since}); err != nil {
-		klog.ErrorS(err, "write digest")
-	}
 }

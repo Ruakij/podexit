@@ -130,6 +130,20 @@ func (c Config) Pod(pod netip.Addr, f Family) (netip.Addr, error) {
 	return netip.Addr{}, fmt.Errorf("invalid family %d", uint8(f))
 }
 
+// PodTunnel returns the tunnel address of a pod in family f: static if it is set,
+// otherwise the one derived from the pod IP. The zero address with no error means
+// the pod has none in f: an IPv6 only pod has no derived IPv4 address. The gateway
+// and the client call it with the same arguments, which keeps their addresses equal.
+func (c Config) PodTunnel(pod netip.Addr, f Family, static netip.Addr) (netip.Addr, error) {
+	if static.IsValid() {
+		return static, nil
+	}
+	if f == IPv4 && pod.Unmap().Is6() {
+		return netip.Addr{}, nil
+	}
+	return c.Pod(pod, f)
+}
+
 // PodIPv4 maps pod one to one into the lower half of the IPv4 tunnel prefix. pod
 // has to be an IPv4 address inside the pod CIDR.
 func (c Config) PodIPv4(pod netip.Addr) (netip.Addr, error) {

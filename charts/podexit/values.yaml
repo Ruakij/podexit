@@ -22,7 +22,7 @@ imagePullSecrets: []
 routedNamespaces: []
 
 cluster:
-  # -- Cluster DNS domain, for the Service names the gateway resolves
+  # -- Cluster DNS domain, for the FQDN of the gateway Service that the controller resolves
   domain: cluster.local
   # -- Pod CIDR of IPv4. The IPv4 tunnel mirrors it, required while tunnel.ipv4 is set.
   podCIDRIPv4: ""
@@ -49,8 +49,6 @@ exit:
   vpn:
     # -- Interface of the VPN client container
     interface: tun0
-    # -- Cap of the tunnel MTU before the driver overhead, the MTU of the interface if 0
-    mtu: 0
     # -- VPN server addresses that may be reached outside the VPN. Empty blocks all egress
     # outside the VPN. Set together with ports.
     endpoints: []
@@ -77,6 +75,11 @@ tunnel:
   #   + vxlan module is autoloaded on every kernel
   #   - largest overhead, layer 2 with a neighbour entry per pod
   driver: fou
+  # -- Cap of the tunnel MTU after the driver overhead, the MTU of the pod interface minus
+  # the overhead (and in vpn mode the MTU of the VPN interface) if 0
+  mtu: 0
+  # -- Time without a successful poll of the gateway config after which a pod closes its tunnel and stays cut off until the gateway answers, at least 20s (two poll intervals).
+  timeout: 30s
   # -- Family of the outer packets, the pod IP family: ipv4 or ipv6
   outerFamily: ipv4
   # -- IPv4 tunnel prefix, exactly one bit shorter than cluster.podCIDRIPv4. Empty switches
@@ -97,8 +100,8 @@ tunnel:
     # Cilium drops pod traffic to it, which no policy can allow:
     # https://github.com/cilium/cilium/issues/15991
     port: 4789
-    # -- VNI of the vxlan tunnel, both ends agree through the hello reply. Change only if the
-    # network in between needs a specific VNI.
+    # -- VNI of the vxlan tunnel, the same for the gateway and the sidecars. Change only if
+    # the network in between needs a specific VNI.
     id: 42
 
 dns:
@@ -124,14 +127,12 @@ peerTraffic: none
 forwardAllow: []
 
 evict:
-  # -- Evict pods whose sidecar differs from the one the webhook renders, one at a time,
-  # so they come back with the current sidecar. Off only warns with an event.
+  # -- The controller evicts pods whose sidecar differs from the one it renders now, one at
+  # a time, so they come back with the current sidecar. It needs the pods and pods/eviction
+  # permissions in the routed namespaces. Off keeps the pods and logs nothing about them.
   enabled: true
   # -- Minimum time between two evictions
   interval: 30s
-
-# -- Echos in a row a client may miss before it rebuilds the tunnel
-keepaliveMisses: 2
 
 # -- klog verbosity of all components, 4 logs DNS queries
 logLevel: 2
@@ -151,11 +152,13 @@ tls:
   certManager:
     # -- Issuer of the webhook certificate, for example {name: ca, kind: ClusterIssuer}.
     # Empty creates a self-signed CA chain of its own. The issuer has to put the CA into
-    # ca.crt of the Secret, which the API server and the gateway verify the webhook with.
+    # ca.crt of the Secret, which the API server verifies the webhook with.
     issuerRef: {}
 
 controller:
   # -- Replicas. Two keep pod creation in the routed namespaces working while one restarts.
+  # A replica is ready only while the gateway answers with the same configDigest, so
+  # admission fails (failurePolicy Fail) while the gateway is down or runs another release.
   replicas: 2
   # -- Port of the HTTPS server
   port: 8443
@@ -295,8 +298,15 @@ networkPolicy:
           - {protocol: UDP, port: '{{ include "podexit.clientPort" (list . 0) }}'}
           - {protocol: UDP, port: '{{ include "podexit.clientPort" (list . 1) }}'}
   # -- NetworkPolicy spec for the gateway pod: ingress from the routed namespaces on the
-  # control and tunnel ports and the health port, egress to the API server
-  # (cluster.apiServerCIDRs), kube-dns, the routed namespaces on the tunnel ports, the
-  # webhook for its digest and the VPN endpoints (anywhere in direct mode).
+  # control and tunnel ports, from the controller on the control port and the health port,
+  # egress to the API server (cluster.apiServerCIDRs, for the pod watch), kube-dns, the
+  # routed namespaces on the tunnel ports and the VPN endpoints (anywhere in direct mode).
+  # The chart fails without cluster.apiServerCIDRs.
   # Empty renders the built-in spec, a non-empty spec replaces it.
   gateway: {}
+  # -- NetworkPolicy spec for the controller pods: egress to the gateway on the control port,
+  # kube-dns and the API server (cluster.apiServerCIDRs, for the pod watch, the eviction
+  # and the leader lease). The chart fails without cluster.apiServerCIDRs while evict is
+  # enabled. Ingress stays open, since the API server calls the webhook from the node network.
+  # Empty renders the built-in spec, a non-empty spec replaces it.
+  controller: {}

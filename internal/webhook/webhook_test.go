@@ -13,15 +13,18 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"flag"
 	"io"
 	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -34,13 +37,13 @@ import (
 
 var update = flag.Bool("update", false, "rewrite the golden files")
 
-func testServer(t *testing.T) *server {
+func testResolved(t *testing.T) *config.ResolvedController {
 	t.Helper()
 	var w config.Controller
 	fs := flag.NewFlagSet("webhook", flag.ContinueOnError)
 	w.Register(fs)
 	err := fs.Parse([]string{
-		"-gateway=podexit-gateway.vpn.svc.cluster.local", "-dns-kubernetes=10.43.0.10,fd43::a",
+		"-gateway-service=podexit-gateway.vpn.svc.cluster.local",
 		"-local-cidrs=10.0.0.0/8,fd42::/55", "-routed-namespaces=vpn,media", "-pod-cidr-ipv4=10.42.0.0/16",
 		"-tunnel-ipv4=198.18.0.0/15", "-tunnel-ipv6=fd00:172:16::/64", "-image=ghcr.io/ruakij/podexit:1.0.0",
 		"-tls-dir=" + t.TempDir(),
@@ -53,11 +56,25 @@ func testServer(t *testing.T) *server {
 		t.Fatal(err)
 	}
 	r.Version = "1.0.0"
-	s, err := newServer(r)
+	return r
+}
+
+func testServer(t *testing.T) *server {
+	t.Helper()
+	s, err := newServer(testResolved(t), testHooks())
 	if err != nil {
 		t.Fatal(err)
 	}
 	return s
+}
+
+var testClusterIPs = []netip.Addr{netip.MustParseAddr("10.43.0.5"), netip.MustParseAddr("fd43::5")}
+
+func testHooks() Hooks {
+	return Hooks{
+		Resolve: func(context.Context) ([]netip.Addr, error) { return testClusterIPs, nil },
+		Ready:   func(context.Context) error { return nil },
+	}
 }
 
 func post(t *testing.T, h http.Handler, body []byte) *httptest.ResponseRecorder {
@@ -186,7 +203,7 @@ func TestReinvocationEmptyPatch(t *testing.T) {
 	if err := json.Unmarshal(raw, &pod); err != nil {
 		t.Fatal(err)
 	}
-	injected, err := inject.Apply(s.inject, &pod, "vpn")
+	injected, err := inject.Apply(s.inject, &pod, "vpn", testClusterIPs)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -381,10 +398,10 @@ func TestTLS13Only(t *testing.T) {
 	writeCert(t, dir, 1)
 	r := start(t, s)
 
-	if code, body := get(t, tlsClient(0), r.httpsURL+DigestPath); code != http.StatusOK {
+	if code, body := get(t, tlsClient(0), r.httpsURL+MutatePath); code != http.StatusMethodNotAllowed {
 		t.Fatalf("TLS 1.3 client: %d %s", code, body)
 	}
-	if resp, err := tlsClient(tls.VersionTLS12).Get(r.httpsURL + DigestPath); err == nil {
+	if resp, err := tlsClient(tls.VersionTLS12).Get(r.httpsURL + MutatePath); err == nil {
 		_ = resp.Body.Close()
 		t.Fatal("a TLS 1.2 client was served")
 	}
@@ -458,41 +475,112 @@ func TestReadyzWaitsForCertificate(t *testing.T) {
 	}
 }
 
-func TestDigestEndpoint(t *testing.T) {
+// The stamp on an injected pod is the pod digest of the cluster IPs the admission
+// resolved, and the admission reports it.
+func TestAdmissionStampsPodDigest(t *testing.T) {
 	s := testServer(t)
-	dir := filepath.Dir(s.certs.certFile)
-	writeCert(t, dir, 1)
-	r := start(t, s)
-
-	code, body := get(t, tlsClient(0), r.httpsURL+DigestPath)
-	if code != http.StatusOK {
-		t.Fatalf("status %d", code)
-	}
-	var got DigestResponse
-	if err := json.Unmarshal([]byte(body), &got); err != nil {
-		t.Fatal(err)
-	}
-	if want := inject.Digest(s.inject); got.Digest != want || want == "" {
-		t.Errorf("digest = %q, want %q", got.Digest, want)
-	}
-	if got.Since.IsZero() || !got.Since.Equal(s.since) || got.Since != got.Since.Truncate(time.Second) {
-		t.Errorf("since = %v, want the start of the server %v at second resolution", got.Since, s.since)
-	}
-	// The stamp on an injected pod is the digest the endpoint serves.
+	var observed []string
+	s.hooks.Observe = func(d string) { observed = append(observed, d) }
+	want := s.inject.PodDigest(testClusterIPs)
 	var review admissionv1.AdmissionReview
 	if err := json.Unmarshal(post(t, s.handler(), request(t, "allowed")).Body.Bytes(), &review); err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Contains(review.Response.Patch, []byte(got.Digest)) {
-		t.Errorf("patch does not carry digest %s: %s", got.Digest, review.Response.Patch)
+	if !bytes.Contains(review.Response.Patch, []byte(want)) {
+		t.Errorf("patch does not carry pod digest %s: %s", want, review.Response.Patch)
 	}
+	if !bytes.Contains(review.Response.Patch, []byte("-gateway-ips=10.43.0.5,fd43::5")) {
+		t.Errorf("patch does not carry the cluster IPs: %s", review.Response.Patch)
+	}
+	if len(observed) != 1 || observed[0] != want {
+		t.Errorf("observed %v, want [%s]", observed, want)
+	}
+
+	// Other cluster IPs give another stamp.
+	s.hooks.Resolve = func(context.Context) ([]netip.Addr, error) { return testClusterIPs[:1], nil }
+	review = admissionv1.AdmissionReview{}
+	if err := json.Unmarshal(post(t, s.handler(), request(t, "allowed")).Body.Bytes(), &review); err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(review.Response.Patch, []byte(want)) {
+		t.Errorf("the pod digest did not follow the cluster IPs: %s", review.Response.Patch)
+	}
+}
+
+// A gateway Service that does not resolve denies the admission with a message
+// that names it, and the pod gets no sidecar.
+func TestAdmissionDeniedWithoutClusterIPs(t *testing.T) {
+	s := testServer(t)
+	s.hooks.Resolve = func(context.Context) ([]netip.Addr, error) { return nil, errors.New("no such host") }
+	rec := post(t, s.handler(), request(t, "allowed"))
+	var review admissionv1.AdmissionReview
+	if err := json.Unmarshal(rec.Body.Bytes(), &review); err != nil {
+		t.Fatal(err)
+	}
+	r := review.Response
+	if r == nil || r.Allowed || r.Patch != nil || r.Result == nil ||
+		!strings.Contains(r.Result.Message, "podexit-gateway.vpn.svc.cluster.local") || !strings.Contains(r.Result.Message, "no such host") {
+		t.Errorf("response %s, want a denial that names the gateway Service", rec.Body)
+	}
+}
+
+// A pod that needs no sidecar is not delayed by the DNS lookup.
+func TestNoLookupForUnroutedPods(t *testing.T) {
+	s := testServer(t)
+	s.hooks.Resolve = func(context.Context) ([]netip.Addr, error) { return nil, errors.New("must not be called") }
+	rec := post(t, s.handler(), request(t, "hostnetwork"))
+	if strings.Contains(rec.Body.String(), "must not be called") {
+		t.Errorf("hostNetwork pod triggered a lookup: %s", rec.Body)
+	}
+}
+
+// The readiness of the controller needs the certificate and a gateway that agrees on
+// the configDigest.
+func TestReadyzFollowsGateway(t *testing.T) {
+	s := testServer(t)
+	writeCert(t, filepath.Dir(s.certs.certFile), 1)
+	var gwErr atomic.Pointer[error]
+	s.hooks.Ready = func(context.Context) error {
+		if e := gwErr.Load(); e != nil {
+			return *e
+		}
+		return nil
+	}
+	r := start(t, s)
+	c := tlsClient(0)
+	waitReady := func(want int) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			code, body := get(t, c, r.healthURL+"/readyz")
+			if code == want {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("readyz = %d %s, want %d", code, body, want)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	waitReady(http.StatusOK)
+	e := errors.New("gateway configDigest differs")
+	gwErr.Store(&e)
+	waitReady(http.StatusServiceUnavailable)
+	if _, body := get(t, c, r.healthURL+"/readyz"); !strings.Contains(body, "differs") {
+		t.Errorf("readyz body %q does not give the reason", body)
+	}
+	gwErr.Store(nil)
+	waitReady(http.StatusOK)
 }
 
 func TestNewServerRejectsUnrenderableConfig(t *testing.T) {
 	var w config.Controller
 	r := &config.ResolvedController{Flags: w}
-	if _, err := newServer(r); err == nil {
+	if _, err := newServer(r, testHooks()); err == nil {
 		t.Error("an empty config was accepted")
+	}
+	if _, err := newServer(testResolved(t), Hooks{}); err == nil {
+		t.Error("missing hooks were accepted")
 	}
 }
 

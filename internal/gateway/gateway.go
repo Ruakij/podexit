@@ -2,7 +2,8 @@
 
 // Package gateway is the gateway agent. It watches the pods of the routed
 // namespaces, derives the peer table from them and keeps the tunnel devices, the
-// nftables table, the routes, the control server and the DNS forwarder equal to it.
+// nftables table, the routes and the DNS forwarder equal to it. The control server
+// publishes the configDigest and the gateway pod IPs.
 //
 // Every reconcile derives the whole wanted state from the pod cache and the exit
 // state and compares it with the kernel, so a missed event or a restart changes
@@ -11,29 +12,24 @@ package gateway
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/netip"
 	"slices"
 	"sort"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/klog/v2"
 
 	"github.com/Ruakij/podexit/internal/addr"
-	"github.com/Ruakij/podexit/internal/api"
 	"github.com/Ruakij/podexit/internal/config"
 	"github.com/Ruakij/podexit/internal/control"
 	"github.com/Ruakij/podexit/internal/dns"
 	"github.com/Ruakij/podexit/internal/exit"
-	"github.com/Ruakij/podexit/internal/inject"
 	"github.com/Ruakij/podexit/internal/nft"
 	"github.com/Ruakij/podexit/internal/route"
 	"github.com/Ruakij/podexit/internal/tunnel"
@@ -48,7 +44,7 @@ const (
 	defaultRetry    = 5 * time.Second
 	defaultInterval = time.Minute
 
-	// minMTU is the smallest MTU a hello reply may carry.
+	// minMTU is the smallest tunnel MTU the gateway sets up.
 	minMTU = 576
 )
 
@@ -85,11 +81,6 @@ type Link interface {
 	Info() (LinkInfo, error)
 }
 
-// Events records the warning events the pod authors see.
-type Events interface {
-	Event(object runtime.Object, eventtype, reason, message string)
-}
-
 // Deps are the parts of the gateway that touch the outside. Tests replace them.
 type Deps struct {
 	Clientset kubernetes.Interface
@@ -98,10 +89,6 @@ type Deps struct {
 	Router    Router
 	Exit      ExitWatcher
 	Pod       Link
-	// Events may be nil, then findings are only logged.
-	Events Events
-	// Digest reads the digest of the webhook. nil switches eviction off.
-	Digest DigestFunc
 	// VXLANDevice is the one gateway device of the vxlan driver, empty for the
 	// others. The firewall matches the tunnel traffic by it.
 	VXLANDevice string
@@ -121,12 +108,8 @@ type Options struct {
 	Retry time.Duration
 	// Interval is the period of the reconcile that repairs drift without an event.
 	Interval time.Duration
-	// InstanceID identifies this agent start, random if empty.
-	InstanceID string
-	// NonceKey keys the per-peer nonces of the control protocol, random if empty.
-	// It stays in memory, so a restarted gateway hands out other nonces and every
-	// client says hello again.
-	NonceKey []byte
+	// ControlListen is the address of the control server, ":4790" if empty.
+	ControlListen string
 }
 
 func (o Options) withDefaults() Options {
@@ -139,14 +122,8 @@ func (o Options) withDefaults() Options {
 	if o.Interval <= 0 {
 		o.Interval = defaultInterval
 	}
-	if o.InstanceID == "" {
-		var b [8]byte
-		_, _ = rand.Read(b[:])
-		o.InstanceID = hex.EncodeToString(b[:])
-	}
-	if len(o.NonceKey) == 0 {
-		o.NonceKey = make([]byte, 32)
-		_, _ = rand.Read(o.NonceKey)
+	if o.ControlListen == "" {
+		o.ControlListen = ":" + strconv.Itoa(control.Port)
 	}
 	return o
 }
@@ -195,24 +172,25 @@ type Agent struct {
 	deps Deps
 	opts Options
 
-	// digest is the sidecar digest this gateway expects.
-	digest string
+	// configDigest and wireDigest are what the control server publishes: the shared
+	// configuration with the version, and what clients must agree on to exchange
+	// traffic.
+	configDigest string
+	wireDigest   string
 	// namer names the gateway devices of a peer, nil for the vxlan driver.
 	namer tunnel.PeerDeviceNamer
 
-	handler *handler
-	dir     *directory
-	watch   *podWatch
-	ctrl    *control.Server
-	dns     *dns.Server
-	health  *healthServer
+	dir   *directory
+	watch *podWatch
+	ctrl  *control.Server
+	// published is what the control server answers with, nil until the first
+	// reconcile has set the gateway up.
+	published atomic.Pointer[control.Config]
+	dns       *dns.Server
+	health    *healthServer
 
 	trigger chan struct{}
 	ready   atomic.Bool
-
-	// bypassed is the state of the eviction guard that was last logged. It belongs
-	// to the eviction loop.
-	bypassed map[string]bool
 
 	// The fields below belong to the reconcile.
 	setup      *setupKey
@@ -238,13 +216,12 @@ func newAgent(cfg *config.ResolvedGateway, deps Deps, opts Options) (*Agent, err
 	opts = opts.withDefaults()
 	a := &Agent{
 		cfg: cfg, deps: deps, opts: opts,
-		digest:    inject.Digest(inject.Config{Version: cfg.Version, Client: cfg.Flags.ClientArgs, Addr: cfg.Addr}),
-		handler:   &handler{instance: opts.InstanceID, version: cfg.Version},
-		dir:       &directory{},
-		trigger:   make(chan struct{}, 1),
-		bypassed:  map[string]bool{},
-		reported:  map[problemKey]string{},
-		prevAvail: map[addr.Family]string{},
+		configDigest: cfg.Flags.Digest(cfg.Version),
+		wireDigest:   cfg.Flags.WireDigest(),
+		dir:          &directory{},
+		trigger:      make(chan struct{}, 1),
+		reported:     map[problemKey]string{},
+		prevAvail:    map[addr.Family]string{},
 	}
 	if n, ok := deps.Tunnel.(tunnel.PeerDeviceNamer); ok {
 		a.namer = n
@@ -273,15 +250,19 @@ func (a *Agent) start(ctx context.Context, wg *sync.WaitGroup) error {
 		return fmt.Errorf("tunnel driver %s: %w", cfg.Flags.TunnelDriver, err)
 	}
 
-	ctrl, err := control.NewServer(control.ServerConfig{InstanceID: a.opts.InstanceID, GatewayVersion: cfg.Version}, a.handler)
-	if err != nil {
-		return err
-	}
+	ctrl := control.NewServer(func() (control.Config, bool) {
+		c := a.published.Load()
+		if c == nil {
+			return control.Config{}, false
+		}
+		return *c, true
+	})
 	a.ctrl = ctrl
 	kube := make([]netip.AddrPort, len(cfg.DNSKubernetes))
 	for i, ip := range cfg.DNSKubernetes {
 		kube[i] = netip.AddrPortFrom(ip, 53)
 	}
+	var err error
 	a.dns, err = dns.New(ctx, dns.Config{
 		Addr:              cfg.Addr,
 		Directory:         a.dir,
@@ -300,6 +281,10 @@ func (a *Agent) start(ctx context.Context, wg *sync.WaitGroup) error {
 			return fmt.Errorf("health server: %w", err)
 		}
 	}
+	ln, err := control.Listen(a.opts.ControlListen)
+	if err != nil {
+		return fmt.Errorf("control server: %w", err)
+	}
 
 	spawn := func(f func()) {
 		wg.Add(1)
@@ -309,7 +294,7 @@ func (a *Agent) start(ctx context.Context, wg *sync.WaitGroup) error {
 		}()
 	}
 	spawn(func() {
-		if err := ctrl.Run(ctx); err != nil {
+		if err := ctrl.Serve(ctx, ln); err != nil {
 			klog.ErrorS(err, "control server stopped")
 		}
 	})
@@ -329,9 +314,6 @@ func (a *Agent) start(ctx context.Context, wg *sync.WaitGroup) error {
 	}
 	if err := a.preflight(); err != nil {
 		return err
-	}
-	if cfg.Flags.EvictStale && a.deps.Digest != nil {
-		spawn(func() { a.evictLoop(ctx) })
 	}
 	return nil
 }
@@ -430,9 +412,11 @@ func ownAddr(addrs []netip.Addr, f addr.Family) (netip.Addr, bool) {
 	return netip.Addr{}, false
 }
 
-// tunnelMTU is min(pod device MTU - overhead, exit MTU). The exit MTU is the
-// -vpn-mtu cap or the MTU of the exit interface, remembered while the interface is
-// away so a VPN flap does not change the MTU of every client.
+// tunnelMTU is min(pod device MTU - overhead, limit). The limit is -tunnel-mtu or,
+// in vpn mode without it, the MTU of the exit interface, remembered while the
+// interface is away so a VPN flap does not change the MTU of every tunnel. The
+// clients know only the -tunnel-mtu and their own device, so the exit MTU shapes
+// the gateway side alone.
 func (a *Agent) tunnelMTU(linkMTU int, st exit.State) (int, error) {
 	overhead, err := tunnel.OverheadOf(a.cfg.Flags.TunnelDriver, a.cfg.OuterFamily)
 	if err != nil {
@@ -442,14 +426,15 @@ func (a *Agent) tunnelMTU(linkMTU int, st exit.State) (int, error) {
 	if st.MTU > 0 {
 		a.exitMTU = st.MTU
 	}
+	limit := 0
 	if a.cfg.Exit == config.ExitVPN {
-		limit := a.exitMTU
-		if a.cfg.VPNMTU > 0 {
-			limit = a.cfg.VPNMTU
-		}
-		if limit > 0 && limit < mtu {
-			mtu = limit
-		}
+		limit = a.exitMTU
+	}
+	if t := a.cfg.Flags.TunnelMTU; t > 0 {
+		limit = t
+	}
+	if limit > 0 && limit < mtu {
+		mtu = limit
 	}
 	if mtu < minMTU {
 		return 0, fmt.Errorf("the tunnel MTU %d (device MTU %d, overhead %d) is below %d", mtu, linkMTU, overhead, minMTU)
@@ -461,10 +446,8 @@ func (a *Agent) tunnelMTU(linkMTU int, st exit.State) (int, error) {
 // offers right now.
 //
 // IPv6 needs an MTU of 1280, so a smaller one makes the tunnel carry IPv4 only.
-// A carried family the exit cannot serve is withdrawn: the hello reply leaves it
-// out, so clients stop routing it into the tunnel and its traffic stays dropped.
-// If the exit serves none, both are withdrawn, so no client works against a closed
-// exit and the rules drop every tunnel packet that does not leave through it.
+// A carried family the exit cannot serve is withdrawn: the rules drop its tunnel
+// packets and the gateway reports not ready if the exit serves none.
 func (a *Agent) families(mtu int, st exit.State) (carried, avail []addr.Family) {
 	for _, f := range a.cfg.Addr.Active() {
 		if f == addr.IPv6 && mtu < tunnel.MinIPv6MTU {
@@ -528,16 +511,15 @@ func tunnelPeer(p *Peer) tunnel.Peer {
 }
 
 // gatewayAddrs returns the gateway tunnel addresses of the families.
-func (a *Agent) gatewayAddrs(fams []addr.Family) api.Addrs {
-	var out api.Addrs
+func (a *Agent) gatewayAddrs(fams []addr.Family) (v4, v6 netip.Addr) {
 	for _, f := range fams {
 		if f == addr.IPv6 {
-			out.IPv6 = a.cfg.Addr.Gateway(f)
+			v6 = a.cfg.Addr.Gateway(f)
 		} else {
-			out.IPv4 = a.cfg.Addr.Gateway(f)
+			v4 = a.cfg.Addr.Gateway(f)
 		}
 	}
-	return out
+	return v4, v6
 }
 
 // reconcile runs one pass and sets the readiness from it: the gateway is ready
@@ -563,8 +545,8 @@ func (a *Agent) reconcile() error {
 }
 
 // apply makes the system equal to the pods and the exit. The order keeps
-// traffic whole: a peer is added before the firewall admits it and the snapshot
-// answers its hello, and removed after both stopped mentioning it. err holds the
+// traffic whole: a peer is added before the firewall admits it, and removed after
+// the firewall stopped mentioning it. err holds the
 // global failures, soft the ones of single pods.
 func (a *Agent) apply() (soft []error, err error) {
 	cfg := a.cfg
@@ -592,8 +574,6 @@ func (a *Agent) apply() (soft []error, err error) {
 		return nil, fmt.Errorf("list pods: %w", err)
 	}
 	table, problems := BuildTable(cfg.Addr, cfg.OuterFamily, pods)
-	stale := stalePods(pods, a.digest)
-	problems = append(problems, staleProblems(stale, cfg.Flags.EvictStale && a.deps.Digest != nil)...)
 
 	var errs []error
 	if err := a.deps.Router.ReconcileGateway(a.routeConfig()); err != nil {
@@ -602,13 +582,13 @@ func (a *Agent) apply() (soft []error, err error) {
 
 	key := setupKey{mtu: mtu, families: fmt.Sprintf("%v", carried), own: own}
 	force := a.setup == nil || *a.setup != key
-	gw := a.gatewayAddrs(carried)
+	gw4, gw6 := a.gatewayAddrs(carried)
 	if force {
 		tcfg := cfg.Tunnel
 		tcfg.Families = carried
 		gc := tunnel.GatewayConfig{
 			Config: tcfg,
-			Self:   tunnel.Peer{PodIP: own, IPv4: gw.IPv4, IPv6: gw.IPv6},
+			Self:   tunnel.Peer{PodIP: own, IPv4: gw4, IPv6: gw6},
 			MTU:    mtu,
 		}
 		if slices.Contains(carried, addr.IPv4) {
@@ -634,7 +614,7 @@ func (a *Agent) apply() (soft []error, err error) {
 	ready, changes, perr := a.syncPeers(wanted, have, force)
 	soft = append(soft, perr...)
 
-	if err := a.listen(own, carried); err != nil {
+	if err := a.listen(carried); err != nil {
 		errs = append(errs, err)
 	}
 
@@ -650,19 +630,7 @@ func (a *Agent) apply() (soft []error, err error) {
 		return soft, errors.Join(append(errs, fmt.Errorf("nft: %w", err))...)
 	}
 
-	base := snapshot{
-		instance: a.opts.InstanceID, version: cfg.Version, nonceKey: a.opts.NonceKey,
-		driver: cfg.Flags.TunnelDriver, outer: cfg.OuterFamily,
-		mtu: mtu, gateway: gw, avail: avail,
-		dns: dnsAddrs(gw),
-	}
-	if base.driver == tunnel.VXLAN {
-		base.vxlanID = uint32(cfg.Flags.VXLANID)
-	}
-	for _, p := range a.deps.Tunnel.Ports() {
-		base.ports = append(base.ports, api.Port{Family: p.Family, Proto: p.Proto, Number: p.Number})
-	}
-	a.handler.snap.Store(newSnapshot(base, ready, table.Rejected))
+	a.publish(link.Addrs)
 	a.dir.set(ready)
 
 	soft = append(soft, a.removePeers(changes)...)
@@ -671,14 +639,21 @@ func (a *Agent) apply() (soft []error, err error) {
 	return soft, errors.Join(errs...)
 }
 
-func dnsAddrs(gw api.Addrs) []netip.Addr {
-	var out []netip.Addr
-	for _, a := range []netip.Addr{gw.IPv4, gw.IPv6} {
-		if a.IsValid() {
-			out = append(out, a)
+// publish makes the control server answer with the pod IPs of the gateway, IPv4
+// first. It runs after the firewall took the peers, so a client that learns the IPs
+// finds the tunnel ports open.
+func (a *Agent) publish(podIPs []netip.Addr) {
+	ips := slices.Clone(podIPs)
+	slices.SortFunc(ips, func(x, y netip.Addr) int {
+		if x.Is4() != y.Is4() {
+			if x.Is4() {
+				return -1
+			}
+			return 1
 		}
-	}
-	return out
+		return x.Compare(y)
+	})
+	a.published.Store(&control.Config{ConfigDigest: a.configDigest, WireDigest: a.wireDigest, GatewayIPs: ips})
 }
 
 // peerChanges is what syncPeers leaves for after the firewall changed.
@@ -764,32 +739,22 @@ func (a *Agent) removePeers(ch peerChanges) []error {
 	return errs
 }
 
-// listen opens the control and DNS sockets on the addresses the gateway has now.
-// The tunnel addresses exist once SetupGateway ran. A failure is retried by the
-// next reconcile.
-func (a *Agent) listen(own netip.Addr, carried []addr.Family) error {
-	if a.ctrl == nil {
+// listen opens the DNS sockets on the addresses the gateway has now. The tunnel
+// addresses exist once SetupGateway ran. A failure is retried by the next
+// reconcile.
+func (a *Agent) listen(carried []addr.Family) error {
+	if a.dns == nil {
 		return nil
 	}
-	ctrl := []netip.AddrPort{netip.AddrPortFrom(own, api.ControlPort)}
 	dnsAddrs := []netip.AddrPort{netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), DNSPort)}
 	for _, f := range carried {
-		g := a.cfg.Addr.Gateway(f)
-		ctrl = append(ctrl, netip.AddrPortFrom(g, api.ControlPort))
-		dnsAddrs = append(dnsAddrs, netip.AddrPortFrom(g, DNSPort))
+		dnsAddrs = append(dnsAddrs, netip.AddrPortFrom(a.cfg.Addr.Gateway(f), DNSPort))
 	}
-	var errs []error
-	if err := a.ctrl.SetListen(ctrl); err != nil {
-		errs = append(errs, err)
-	}
-	if err := a.dns.SetListeners(dnsAddrs); err != nil {
-		errs = append(errs, err)
-	}
-	return errors.Join(errs...)
+	return a.dns.SetListeners(dnsAddrs)
 }
 
 // spec builds the nftables spec of the gateway.
-func (a *Agent) spec(carried, avail []addr.Family, table *Table, peers []*Peer, forwards []nft.Forward, traffic nft.PeerTraffic) (nft.GatewaySpec, error) {
+func (a *Agent) spec(carried, avail []addr.Family, _ *Table, peers []*Peer, forwards []nft.Forward, traffic nft.PeerTraffic) (nft.GatewaySpec, error) {
 	cfg := a.cfg
 	s := nft.GatewaySpec{
 		Exit:          cfg.Exit,
@@ -798,10 +763,9 @@ func (a *Agent) spec(carried, avail []addr.Family, table *Table, peers []*Peer, 
 		OuterFamily:   cfg.OuterFamily,
 		TunnelPorts:   a.deps.Tunnel.Ports(),
 		VXLANDevice:   a.deps.VXLANDevice,
-		ControlPort:   api.ControlPort,
+		ControlPort:   control.Port,
 		HealthPort:    cfg.HealthPort,
 		DNSPort:       DNSPort,
-		PodIPs:        table.PodIPs,
 		Forwards:      forwards,
 		PeerTraffic:   traffic,
 		IPv6Available: slices.Contains(avail, addr.IPv6),
@@ -829,7 +793,7 @@ func (a *Agent) spec(carried, avail []addr.Family, table *Table, peers []*Peer, 
 	return s, nil
 }
 
-// report raises the findings about pods as events and log lines. A finding is
+// report logs the findings about pods. A finding is
 // reported once while it stays the same, and again if it returns after it was gone.
 func (a *Agent) report(problems []Problem) {
 	seen := make(map[problemKey]string, len(problems))
@@ -840,9 +804,6 @@ func (a *Agent) report(problems []Problem) {
 			continue
 		}
 		klog.InfoS("pod finding", "pod", klog.KObj(p.Pod), "reason", p.Reason, "message", p.Message)
-		if a.deps.Events != nil {
-			a.deps.Events.Event(p.Pod, corev1.EventTypeWarning, p.Reason, p.Message)
-		}
 	}
 	a.reported = seen
 }

@@ -6,7 +6,6 @@ import (
 	"flag"
 	"reflect"
 	"testing"
-	"time"
 
 	"github.com/Ruakij/podexit/internal/config"
 )
@@ -19,26 +18,26 @@ func TestEnvName(t *testing.T) {
 
 func TestApplyEnv(t *testing.T) {
 	tests := []struct {
-		name         string
-		env          map[string]string
-		args         []string
-		wantDriver   string
-		wantInterval time.Duration
-		wantAllow    []string
-		wantErr      bool
+		name       string
+		env        map[string]string
+		args       []string
+		wantDriver string
+		wantMTU    int
+		wantAllow  []string
+		wantErr    bool
 	}{
-		{name: "defaults", wantDriver: "fou", wantInterval: 30 * time.Second},
-		{name: "env", env: map[string]string{"TUNNEL_DRIVER": "gue", "EVICT_INTERVAL": "1m"}, wantDriver: "gue", wantInterval: time.Minute},
-		{name: "flag wins over env", env: map[string]string{"EVICT_INTERVAL": "1m"}, args: []string{"-evict-interval=2m"}, wantDriver: "fou", wantInterval: 2 * time.Minute},
-		{name: "invalid env", env: map[string]string{"EVICT_INTERVAL": "soon"}, wantErr: true},
+		{name: "defaults", wantDriver: "fou"},
+		{name: "env", env: map[string]string{"TUNNEL_DRIVER": "gue", "TUNNEL_MTU": "1400"}, wantDriver: "gue", wantMTU: 1400},
+		{name: "flag wins over env", env: map[string]string{"TUNNEL_MTU": "1400"}, args: []string{"-tunnel-mtu=1500"}, wantDriver: "fou", wantMTU: 1500},
+		{name: "invalid env", env: map[string]string{"TUNNEL_MTU": "soon"}, wantErr: true},
 		{
 			name: "repeatable list from env", env: map[string]string{"FORWARD_ALLOW": "vpn/a=tcp/1,vpn/b=tcp/2"},
-			wantDriver: "fou", wantInterval: 30 * time.Second, wantAllow: []string{"vpn/a=tcp/1", "vpn/b=tcp/2"},
+			wantDriver: "fou", wantAllow: []string{"vpn/a=tcp/1", "vpn/b=tcp/2"},
 		},
 		{
 			name: "repeatable list flag replaces env", env: map[string]string{"FORWARD_ALLOW": "vpn/a=tcp/1"},
 			args:       []string{"-forward-allow=vpn/c=tcp/3", "-forward-allow=vpn/d=tcp/4"},
-			wantDriver: "fou", wantInterval: 30 * time.Second, wantAllow: []string{"vpn/c=tcp/3", "vpn/d=tcp/4"},
+			wantDriver: "fou", wantAllow: []string{"vpn/c=tcp/3", "vpn/d=tcp/4"},
 		},
 	}
 	for _, tt := range tests {
@@ -56,8 +55,8 @@ func TestApplyEnv(t *testing.T) {
 			if err := fs.Parse(tt.args); err != nil {
 				t.Fatal(err)
 			}
-			if g.TunnelDriver != tt.wantDriver || g.EvictInterval != tt.wantInterval {
-				t.Errorf("got %s %v, want %s %v", g.TunnelDriver, g.EvictInterval, tt.wantDriver, tt.wantInterval)
+			if g.TunnelDriver != tt.wantDriver || g.TunnelMTU != tt.wantMTU {
+				t.Errorf("got %s %d, want %s %d", g.TunnelDriver, g.TunnelMTU, tt.wantDriver, tt.wantMTU)
 			}
 			if !reflect.DeepEqual(g.ForwardAllow.Items, tt.wantAllow) {
 				t.Errorf("forward-allow = %v, want %v", g.ForwardAllow.Items, tt.wantAllow)

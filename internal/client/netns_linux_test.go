@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -22,7 +23,6 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/Ruakij/podexit/internal/addr"
-	"github.com/Ruakij/podexit/internal/api"
 	"github.com/Ruakij/podexit/internal/config"
 	"github.com/Ruakij/podexit/internal/control"
 	"github.com/Ruakij/podexit/internal/nft"
@@ -33,11 +33,11 @@ import (
 )
 
 // The lab has a gateway stand-in, the client under test and a foreign pod on one
-// segment. The stand-in answers the control protocol and builds the gateway end
-// of the tunnel with the real driver.
+// segment. The stand-in serves the control endpoint and builds the gateway end of
+// the tunnel with the real driver. The cluster IP of the gateway Service is the
+// gateway pod IP, since the lab has no Service.
 var (
-	gwTunnel = map[addr.Family]netip.Addr{addr.IPv4: netip.MustParseAddr("198.19.0.1"), addr.IPv6: netip.MustParseAddr("fd98::1")}
-	clTunnel = map[addr.Family]netip.Addr{addr.IPv4: netip.MustParseAddr("198.18.0.2"), addr.IPv6: netip.MustParseAddr("fd98::2")}
+	podCIDR = netip.MustParsePrefix("10.199.0.0/24")
 	// internet is a destination outside the cluster, once on the gateway behind the
 	// tunnel and once on the foreign pod behind eth0.
 	internet = map[addr.Family]netip.Addr{addr.IPv4: netip.MustParseAddr("203.0.113.9"), addr.IPv6: netip.MustParseAddr("2001:db8::9")}
@@ -45,24 +45,23 @@ var (
 
 const echoPort = 7777
 
-// standInNonce is the nonce of the stand-in gateway.
-const standInNonce = "00112233445566778899aabbccddeeff"
-
 type rig struct {
 	t   *testing.T
 	lab *nstest.Lab
 	c   nstest.Case
 	gw  tunnel.Driver
-	srv *control.Server
+	// ad holds the addressing of the lab, gwTun and clTun the tunnel addresses.
+	ad         addr.Config
+	gwTun      map[addr.Family]netip.Addr
+	clTun      map[addr.Family]netip.Addr
+	static     map[addr.Family]netip.Addr
+	clFamilies []addr.Family
 
-	mu       sync.Mutex
-	instance string
-	down     bool
-	families []addr.Family
-	hellos   int
-	echos    int
-	// lockAtFirstHello says whether the leak lock existed when the first hello arrived.
-	lockAtFirstHello *bool
+	mu      sync.Mutex
+	down    bool
+	fetches int
+	// lockAtFirstFetch says whether the leak lock existed when the first fetch arrived.
+	lockAtFirstFetch *bool
 
 	gwEcho, fgnEcho map[addr.Family]*nstest.Echo
 	readyFile       string
@@ -84,7 +83,23 @@ func (r *rig) hasFamily(f addr.Family) bool {
 func newRig(t *testing.T, c nstest.Case) *rig {
 	t.Helper()
 	lab := nstest.NewLab(t)
-	r := &rig{t: t, lab: lab, c: c, instance: "instance-1", families: c.Families, readyFile: filepath.Join(t.TempDir(), "ready")}
+	r := &rig{t: t, lab: lab, c: c, clFamilies: c.Families, readyFile: filepath.Join(t.TempDir(), "ready"),
+		gwTun: map[addr.Family]netip.Addr{}, clTun: map[addr.Family]netip.Addr{}, static: map[addr.Family]netip.Addr{}}
+	ad, err := addr.New(podCIDR, netip.MustParsePrefix("198.18.0.0/23"), netip.MustParsePrefix("fd98::/64"))
+	must(t, "addressing", err)
+	r.ad = ad
+	for _, f := range addr.Families {
+		r.gwTun[f] = ad.Gateway(f)
+		pod := lab.Pod(lab.C, c.Outer == addr.IPv4)
+		a, err := ad.PodTunnel(pod, f, netip.Addr{})
+		must(t, "tunnel address", err)
+		if !a.IsValid() {
+			// An IPv6 only pod has no derived IPv4 address.
+			a, _, _ = ad.StaticRange(f)
+			r.static[f] = a
+		}
+		r.clTun[f] = a
+	}
 	r.buildGateway()
 	r.addInternet()
 	return r
@@ -102,7 +117,7 @@ func (r *rig) tunnelConfig() tunnel.Config {
 		OuterFamily: r.c.Outer, Families: r.c.Families,
 		FOUPortIPv4: tunnel.DefaultFOUPortIPv4, FOUPortIPv6: tunnel.DefaultFOUPortIPv6,
 		GUEPort: tunnel.DefaultGUEPort, VXLANPort: tunnel.DefaultVXLANPort,
-		// A VNI other than the default shows that the client takes it from the reply.
+		// A VNI other than the default shows that the client takes it from its arguments.
 		VXLANID: 77,
 	}
 }
@@ -138,23 +153,23 @@ func (r *rig) buildGateway() {
 	cfg := r.tunnelConfig()
 	over, err := tunnel.OverheadOf(r.c.Driver, r.c.Outer)
 	must(t, "overhead", err)
-	self := r.peer(lab.Pod(lab.G, r.outerV4()), gwTunnel)
+	self := r.peer(lab.Pod(lab.G, r.outerV4()), r.gwTun)
 	must(t, "SetupGateway", gw.SetupGateway(tunnel.GatewayConfig{Config: cfg, Self: self, MTU: nstest.LinkMTU - over}))
-	must(t, "AddPeer", gw.AddPeer(r.peer(lab.Pod(lab.C, r.outerV4()), clTunnel)))
-
-	srv, err := control.NewServer(control.ServerConfig{InstanceID: "stand-in", Rate: 1000, Burst: 1000}, r)
-	must(t, "control server", err)
-	var listen []netip.AddrPort
-	for _, a := range []netip.Addr{self.PodIP, self.IPv4, self.IPv6} {
-		if a.IsValid() {
-			listen = append(listen, netip.AddrPortFrom(a, api.ControlPort))
-		}
+	must(t, "AddPeer", gw.AddPeer(r.peer(lab.Pod(lab.C, r.outerV4()), r.clTun)))
+	// The stand-in for the DNS forwarder the client queries to prove the tunnel.
+	for _, f := range r.c.Families {
+		lab.G.StartEcho(t, r.gwTun[f], 53)
 	}
-	lab.G.Do(t, func() { must(t, "listen", srv.SetListen(listen)) })
-	r.srv = srv
+
+	srv := control.NewServer(r.provide)
+	var ln net.Listener
+	lab.G.Do(t, func() {
+		ln, err = control.Listen(net.JoinHostPort(self.PodIP.String(), strconv.Itoa(control.Port)))
+	})
+	must(t, "listen", err)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	go func() { _ = srv.Run(ctx); close(done) }()
+	go func() { _ = srv.Serve(ctx, ln); close(done) }()
 	t.Cleanup(func() { cancel(); <-done })
 }
 
@@ -198,75 +213,29 @@ func (r *rig) lockExists() bool {
 	return false
 }
 
-func (r *rig) HandleHello(_ netip.Addr, _ *api.Hello) *api.HelloReply {
+// provide is the answer of the stand-in gateway.
+func (r *rig) provide() (control.Config, bool) {
 	r.mu.Lock()
-	r.hellos++
-	first := r.hellos == 1
-	down, inst, fams := r.down, r.instance, r.families
+	r.fetches++
+	first := r.fetches == 1
+	down := r.down
 	r.mu.Unlock()
 	if first {
 		v := r.lockExists()
 		r.mu.Lock()
-		r.lockAtFirstHello = &v
+		r.lockAtFirstFetch = &v
 		r.mu.Unlock()
 	}
 	if down {
-		return nil
+		return control.Config{}, false
 	}
-	cfg := r.tunnelConfig()
-	over, _ := tunnel.OverheadOf(r.c.Driver, r.c.Outer)
-	rep := &api.HelloReply{
-		Status:         api.StatusOK,
-		Driver:         r.c.Driver,
-		Outer:          r.c.Outer,
-		Families:       fams,
-		MTU:            nstest.LinkMTU - over,
-		GatewayVersion: "stand-in",
-		InstanceID:     inst,
-		ParamsDigest:   inst,
-		Nonce:          standInNonce,
-	}
-	if r.c.Driver == tunnel.VXLAN {
-		rep.VXLANID = cfg.VXLANID
-	}
-	for _, p := range tunnel.PortsFor(r.c.Driver, cfg) {
-		if p.Family != 0 && !contains(fams, p.Family) {
-			continue
-		}
-		rep.Ports = append(rep.Ports, api.Port{Family: p.Family, Proto: p.Proto, Number: p.Number})
-	}
-	if contains(fams, addr.IPv4) {
-		rep.Pod.IPv4, rep.Gateway.IPv4 = clTunnel[addr.IPv4], gwTunnel[addr.IPv4]
-	}
-	if contains(fams, addr.IPv6) {
-		rep.Pod.IPv6, rep.Gateway.IPv6 = clTunnel[addr.IPv6], gwTunnel[addr.IPv6]
-	}
-	return rep
+	return control.Config{ConfigDigest: "ffffffffffffffff", WireDigest: "0123456789abcdef", GatewayIPs: []netip.Addr{r.lab.Pod(r.lab.G, r.outerV4())}}, true
 }
 
-func (r *rig) HandleEcho(_ netip.Addr, _ *api.Echo) *api.EchoReply {
+func (r *rig) count() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.echos++
-	if r.down {
-		return nil
-	}
-	return &api.EchoReply{InstanceID: r.instance, ParamsDigest: r.instance, Nonce: standInNonce, Families: r.families}
-}
-
-func contains(fs []addr.Family, f addr.Family) bool {
-	for _, x := range fs {
-		if x == f {
-			return true
-		}
-	}
-	return false
-}
-
-func (r *rig) counts() (hellos, echos int) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.hellos, r.echos
+	return r.fetches
 }
 
 func (r *rig) set(f func(r *rig)) {
@@ -279,13 +248,21 @@ func (r *rig) set(f func(r *rig)) {
 // with the client, so no other goroutine ever runs there.
 func (r *rig) start() {
 	t, lab := r.t, r.lab
+	gwPod := lab.Pod(lab.G, r.outerV4())
+	tcfg := r.tunnelConfig()
+	tcfg.Families = r.ad.Active()
 	cfg := &config.ResolvedClient{
-		Flags: config.Client{ClientArgs: config.ClientArgs{GatewayName: "gateway.lab", KeepaliveMisses: 2}},
+		Flags: config.Client{ClientArgs: config.ClientArgs{TunnelDriver: r.c.Driver}, WireDigest: "0123456789abcdef"},
 		ResolvedClientArgs: config.ResolvedClientArgs{
-			DNSKubernetes: []netip.Addr{netip.MustParseAddr("10.199.0.254")},
-			LocalCIDRs:    []netip.Prefix{netip.MustParsePrefix("10.199.0.0/24"), netip.MustParsePrefix("fd99::/64")},
+			LocalCIDRs:  []netip.Prefix{podCIDR, netip.MustParsePrefix("fd99::/64")},
+			Addr:        r.ad,
+			OuterFamily: r.c.Outer,
+			Tunnel:      tcfg,
 		},
-		Version: "netns-test",
+		GatewayIPs: []netip.Addr{gwPod},
+		Families:   r.clFamilies,
+		Static:     r.static,
+		Version:    "netns-test",
 	}
 	// A pod has default routes through eth0, which the client confines.
 	eth, err := lab.C.H.LinkByName("eth0")
@@ -302,13 +279,20 @@ func (r *rig) start() {
 	d := newDeps(h)
 	d.readyFile = r.readyFile
 	d.interval = 200 * time.Millisecond
+	d.timeout = time.Hour
 	d.retryMin, d.retryMax = 100*time.Millisecond, 500*time.Millisecond
-	d.helloOpts = []control.Option{control.WithTimeout(300 * time.Millisecond), control.WithRetries(0)}
-	gwPod := lab.Pod(lab.G, r.outerV4())
-	d.resolve = func(context.Context, string, []netip.Addr) ([]netip.Addr, error) { return []netip.Addr{gwPod}, nil }
-	d.echo = func(ctx context.Context, gw, self netip.Addr, seq uint64, nonce, instanceID string) (*api.EchoReply, error) {
-		return control.Echo(ctx, netip.AddrPortFrom(gw, api.ControlPort), seq,
-			control.WithLocalAddr(self), control.WithNonce(nonce, instanceID), control.WithTimeout(300*time.Millisecond), control.WithRetries(0))
+	// The HTTP client dials from other threads, so the dial enters the namespace.
+	dial := func(ctx context.Context, network, address string) (net.Conn, error) {
+		var conn net.Conn
+		var err error
+		lab.C.Do(t, func() {
+			var d net.Dialer
+			conn, err = d.DialContext(ctx, network, address)
+		})
+		return conn, err
+	}
+	d.fetch = func(ctx context.Context, ip netip.Addr) (control.Config, error) {
+		return control.Fetch(ctx, control.HostPort(ip), control.WithDialer(dial))
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	r.cancel = cancel
@@ -408,7 +392,7 @@ func (r *rig) defaultRoutes(f addr.Family) []netlink.Route {
 }
 
 func (r *rig) viaTunnel(f addr.Family) error {
-	return r.lab.C.Probe(r.t, clTunnel[f], internet[f], echoPort, 32)
+	return r.lab.C.Probe(r.t, r.clTun[f], internet[f], echoPort, 32)
 }
 
 var netnsCases = []nstest.Case{
@@ -426,8 +410,8 @@ func TestNetnsClient(t *testing.T) {
 			r.start()
 			eventually(t, "the client to be ready", r.ready)
 
-			if v := r.lockAtFirstHello; v == nil || !*v {
-				t.Error("the leak lock did not exist when the first hello arrived")
+			if v := r.lockAtFirstFetch; v == nil || !*v {
+				t.Error("the leak lock did not exist when the first fetch arrived")
 			}
 			for _, f := range c.Families {
 				if err := r.viaTunnel(f); err != nil {
@@ -449,8 +433,8 @@ func TestNetnsClient(t *testing.T) {
 				routes[f] = len(r.defaultRoutes(f))
 			}
 			r.set(func(r *rig) { r.down = true })
-			h0, _ := r.counts()
-			eventually(t, "hellos into the void", func() bool { h, _ := r.counts(); return h >= h0+3 })
+			f0 := r.count()
+			eventually(t, "polls into the void", func() bool { return r.count() >= f0+3 })
 			if !r.lockExists() {
 				t.Error("the lock went away while the gateway was down")
 			}
@@ -466,13 +450,10 @@ func TestNetnsClient(t *testing.T) {
 				}
 			}
 
-			// The gateway is back as a new instance. The client says hello again and the tunnel works.
-			r.set(func(r *rig) { r.down = false; r.instance = "instance-2" })
-			h1, e1 := r.counts()
-			eventually(t, "keepalive of the new instance", func() bool { _, e := r.counts(); return e >= e1+3 })
-			if h, _ := r.counts(); h <= h1 {
-				t.Error("no hello after the gateway came back as a new instance")
-			}
+			// The gateway answers again and the tunnel still works.
+			r.set(func(r *rig) { r.down = false })
+			f1 := r.count()
+			eventually(t, "polls after the gateway came back", func() bool { return r.count() >= f1+3 })
 			for _, f := range c.Families {
 				if err := r.viaTunnel(f); err != nil {
 					t.Errorf("%s through the tunnel after the recovery: %v", f, err)
@@ -489,12 +470,12 @@ func TestNetnsClient(t *testing.T) {
 	}
 }
 
-// TestNetnsWithdrawnFamily checks that a family the gateway withdraws has no
-// default route and stays locked.
-func TestNetnsWithdrawnFamily(t *testing.T) {
+// TestNetnsOneFamily checks that a family the pod does not route has no default
+// route and stays locked.
+func TestNetnsOneFamily(t *testing.T) {
 	c := nstest.Case{Driver: tunnel.FOU, Outer: addr.IPv4, Families: []addr.Family{addr.IPv4, addr.IPv6}}
 	r := newRig(t, c)
-	r.set(func(r *rig) { r.families = []addr.Family{addr.IPv4} })
+	r.clFamilies = []addr.Family{addr.IPv4}
 	r.start()
 	eventually(t, "the client to be ready", r.ready)
 
@@ -502,7 +483,7 @@ func TestNetnsWithdrawnFamily(t *testing.T) {
 		t.Error("no IPv4 default route")
 	}
 	if rs := r.defaultRoutes(addr.IPv6); len(rs) != 0 {
-		t.Errorf("IPv6 default routes although the gateway withdrew IPv6: %v", rs)
+		t.Errorf("IPv6 default routes although the pod routes IPv4 only: %v", rs)
 	}
 	if err := r.viaTunnel(addr.IPv4); err != nil {
 		t.Errorf("IPv4 through the tunnel: %v", err)

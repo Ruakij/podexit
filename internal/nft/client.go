@@ -16,7 +16,6 @@ const (
 	clientGateways = "gateways"
 	clientCluster  = "cluster"
 	clientTunnels  = "tunnel_ifs"
-	clientPorts    = "ports"
 	clientTunPorts = "tunnel_ports"
 	clientND       = "nd_dests"
 )
@@ -31,9 +30,11 @@ var ndDests = []netip.Prefix{
 }
 
 // RenderClient turns a spec into the leak lock, the rule set of table inet
-// podexit-client. Output and forward drop everything the rules do not allow. The
-// input chain accepts by default and only drops tunnel packets that do not come
-// from a gateway, so the lock never blocks what else reaches the pod.
+// podexit-client. The tunnel ports and protocols are open to the gateway IPs.
+// Output and forward drop everything the rules do not allow. The input chain
+// accepts by default and only drops tunnel packets that do not come from a gateway
+// (all of them while the gateway set is empty), so the lock never blocks what else
+// reaches the pod.
 func RenderClient(s ClientSpec) (Ruleset, error) {
 	pod := s.PodInterface
 	if pod == "" {
@@ -42,9 +43,6 @@ func RenderClient(s ClientSpec) (Ruleset, error) {
 	var errs []error
 	if !validIfName(pod) {
 		errs = append(errs, fmt.Errorf("pod interface %q is not a valid interface name", pod))
-	}
-	if s.ControlPort == 0 {
-		errs = append(errs, errors.New("control port is missing"))
 	}
 	for _, d := range s.TunnelDevices {
 		if !validIfName(d) {
@@ -60,17 +58,24 @@ func RenderClient(s ClientSpec) (Ruleset, error) {
 	for _, d := range s.TunnelDevices {
 		tunnels = append(tunnels, entry{key: []val{vIf(d)}})
 	}
-	ports := []entry{{key: []val{vPort(s.ControlPort)}}}
+	var ports []entry
 	for _, p := range s.TunnelPorts {
 		ports = append(ports, entry{key: []val{vPort(p)}})
 	}
-	gws := map[addr.Family][]entry{}
-	for _, a := range s.GatewayIPs {
-		if !a.IsValid() {
-			return Ruleset{}, errors.New("invalid gateway IP")
+	byFamily := func(what string, as []netip.Addr) (map[addr.Family][]entry, error) {
+		out := map[addr.Family][]entry{}
+		for _, a := range as {
+			if !a.IsValid() {
+				return nil, fmt.Errorf("invalid %s IP", what)
+			}
+			f := addr.FamilyOf(a)
+			out[f] = append(out[f], entry{key: []val{vAddr(a)}})
 		}
-		f := addr.FamilyOf(a)
-		gws[f] = append(gws[f], entry{key: []val{vAddr(a)}})
+		return out, nil
+	}
+	gws, err := byFamily("gateway", s.GatewayIPs)
+	if err != nil {
+		return Ruleset{}, err
 	}
 	for _, b := range []struct {
 		name string
@@ -78,7 +83,7 @@ func RenderClient(s ClientSpec) (Ruleset, error) {
 		es   []entry
 	}{
 		{clientTunnels, TypeIfName, tunnels},
-		{clientPorts, TypePort, ports},
+		{clientTunPorts, TypePort, ports},
 		{clientGateways + "4", TypeIPv4, gws[addr.IPv4]},
 		{clientGateways + "6", TypeIPv6, gws[addr.IPv6]},
 	} {
@@ -100,17 +105,6 @@ func RenderClient(s ClientSpec) (Ruleset, error) {
 		}
 	}
 	rs.Sets = append(rs.Sets, intervalSet(clientND, TypeIPv6, ndDests))
-	if len(s.TunnelPorts) > 0 {
-		var tp []entry
-		for _, p := range s.TunnelPorts {
-			tp = append(tp, entry{key: []val{vPort(p)}})
-		}
-		set, err := buildSet(clientTunPorts, []KeyType{TypePort}, "", tp)
-		if err != nil {
-			return Ruleset{}, err
-		}
-		rs.Sets = append(rs.Sets, set)
-	}
 	has := func(name string) bool {
 		for _, set := range rs.Sets {
 			if set.Name == name && len(set.Elements) > 0 {
@@ -142,7 +136,9 @@ func RenderClient(s ClientSpec) (Ruleset, error) {
 			continue
 		}
 		gw := In(clientGateways+famDigit(f), daddr(f))
-		out.Rules = append(out.Rules, rule(Is(OIfName, pod), gw, In(clientPorts, UDPDport), Accept))
+		if has(clientTunPorts) {
+			out.Rules = append(out.Rules, rule(Is(OIfName, pod), gw, In(clientTunPorts, UDPDport), Accept))
+		}
 		if len(s.TunnelProtocols) > 0 {
 			protos := make([]string, len(s.TunnelProtocols))
 			for i, p := range s.TunnelProtocols {

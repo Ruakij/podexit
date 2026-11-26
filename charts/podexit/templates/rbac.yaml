@@ -1,7 +1,12 @@
 {{- /*
-The gateway watches one namespace per informer, so each routed namespace gets a Role
-and nothing is cluster-wide. Eviction needs create on pods/eviction only. Events
-come from the stale sidecar and collision warnings.
+The gateway and the controller watch one namespace per informer, so each routed
+namespace gets a Role per component and nothing is cluster-wide. The gateway only
+reads pods. The controller evicts with create on pods/eviction, only while evict is
+enabled, and the Service of the gateway is found by DNS, so neither reads Services.
+The evicting controller replicas elect a leader through one Lease in the release
+namespace. get and update are limited to that Lease by name. create cannot be limited
+by name, because the name of an object is not known to the API server before it exists,
+so the Role allows create on any Lease of the release namespace.
 */ -}}
 {{- range $ns := .Values.routedNamespaces }}
 ---
@@ -15,13 +20,7 @@ metadata:
 rules:
   - apiGroups: [""]
     resources: [pods]
-    verbs: [get, list, watch]
-  - apiGroups: [""]
-    resources: [pods/eviction]
-    verbs: [create]
-  - apiGroups: [""]
-    resources: [events]
-    verbs: [create, patch]
+    verbs: [list, watch]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -38,41 +37,71 @@ subjects:
   - kind: ServiceAccount
     name: {{ include "podexit.gatewayName" $ }}
     namespace: {{ $.Release.Namespace }}
-{{- end }}
-{{- /*
-The webhook and the gateway read the control Service, the webhook for its address and the
-gateway for the digest of the stale check. One name only, so neither can read another
-Service.
-*/}}
+{{- if $.Values.evict.enabled }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
-  name: {{ include "podexit.fullname" . }}-control-service
-  namespace: {{ .Release.Namespace }}
+  name: {{ include "podexit.controllerName" $ }}
+  namespace: {{ $ns }}
   labels:
-    {{- include "podexit.labels" . | nindent 4 }}
+    {{- include "podexit.labels" $ | nindent 4 }}
 rules:
   - apiGroups: [""]
-    resources: [services]
-    resourceNames: [{{ include "podexit.gatewayName" . }}]
-    verbs: [get, list, watch]
+    resources: [pods]
+    verbs: [list, watch]
+  - apiGroups: [""]
+    resources: [pods/eviction]
+    verbs: [create]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: {{ include "podexit.fullname" . }}-control-service
+  name: {{ include "podexit.controllerName" $ }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "podexit.labels" $ | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "podexit.controllerName" $ }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "podexit.controllerName" $ }}
+    namespace: {{ $.Release.Namespace }}
+{{- end }}
+{{- end }}
+{{- if .Values.evict.enabled }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "podexit.controllerName" . }}-lease
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "podexit.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [create]
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    resourceNames: [{{ include "podexit.controllerName" . }}]
+    verbs: [get, update]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "podexit.controllerName" . }}-lease
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "podexit.labels" . | nindent 4 }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
-  name: {{ include "podexit.fullname" . }}-control-service
+  name: {{ include "podexit.controllerName" . }}-lease
 subjects:
   - kind: ServiceAccount
     name: {{ include "podexit.controllerName" . }}
     namespace: {{ .Release.Namespace }}
-  - kind: ServiceAccount
-    name: {{ include "podexit.gatewayName" . }}
-    namespace: {{ .Release.Namespace }}
+{{- end }}

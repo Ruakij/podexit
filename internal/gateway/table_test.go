@@ -54,12 +54,6 @@ func TestBuildTableSelectsPeers(t *testing.T) {
 	if got := keys(tbl); !reflect.DeepEqual(got, []string{"vpn/a-ok", "vpn/dying", "vpn/z-ok"}) {
 		t.Errorf("peers %v", got)
 	}
-	// The sources of the control port are every pod with a network and an IP of the
-	// outer family, a terminating one included.
-	want := []netip.Addr{netip.MustParseAddr("10.42.1.5"), netip.MustParseAddr("10.42.1.6"), netip.MustParseAddr("10.42.1.9"), netip.MustParseAddr("10.42.1.10")}
-	if !reflect.DeepEqual(tbl.PodIPs, want) {
-		t.Errorf("pod IPs %v, want %v", tbl.PodIPs, want)
-	}
 	if len(problems) != 0 {
 		t.Errorf("problems %+v", problems)
 	}
@@ -80,7 +74,6 @@ func TestBuildTableCollisionOldestWins(t *testing.T) {
 		name       string
 		pods       []*corev1.Pod
 		peers      []string
-		rejected   map[string]string
 		problemFor string
 	}{
 		{
@@ -90,7 +83,6 @@ func TestBuildTableCollisionOldestWins(t *testing.T) {
 				mkPod("old", "10.42.1.6", 1, withAnn(annot.KeyIPv4, first.String())),
 			},
 			peers:      []string{"vpn/old"},
-			rejected:   map[string]string{"10.42.1.5": "vpn/young"},
 			problemFor: "vpn/young",
 		},
 		{
@@ -100,7 +92,6 @@ func TestBuildTableCollisionOldestWins(t *testing.T) {
 				mkPod("a", "10.42.1.6", 1, withAnn(annot.KeyIPv4, last.String())),
 			},
 			peers:      []string{"vpn/a"},
-			rejected:   map[string]string{"10.42.1.5": "vpn/b"},
 			problemFor: "vpn/b",
 		},
 		{
@@ -118,7 +109,6 @@ func TestBuildTableCollisionOldestWins(t *testing.T) {
 				mkPod("old", "10.42.1.5", 1),
 			},
 			peers:      []string{"vpn/old"},
-			rejected:   map[string]string{"10.42.1.5": "vpn/new"},
 			problemFor: "vpn/new",
 		},
 		{
@@ -156,8 +146,7 @@ func TestBuildTableCollisionOldestWins(t *testing.T) {
 				mkPod("dying", "10.42.1.5", 1, func(p *corev1.Pod) { p.DeletionTimestamp = &now }),
 				mkPod("new", "10.42.1.5", 5),
 			},
-			peers:    []string{"vpn/new"},
-			rejected: map[string]string{"10.42.1.5": "vpn/dying"},
+			peers: []string{"vpn/new"},
 		},
 	}
 	for _, tt := range tests {
@@ -165,16 +154,6 @@ func TestBuildTableCollisionOldestWins(t *testing.T) {
 			tbl, problems := BuildTable(cfg.Addr, addr.IPv4, tt.pods)
 			if got := keys(tbl); !reflect.DeepEqual(got, tt.peers) {
 				t.Errorf("peers %v, want %v", got, tt.peers)
-			}
-			got := map[string]string{}
-			for ip, r := range tbl.Rejected {
-				got[ip.String()] = r.Key
-				if r.Message == "" {
-					t.Errorf("rejected %s has no message", ip)
-				}
-			}
-			if len(got) != len(tt.rejected) || (len(got) > 0 && !reflect.DeepEqual(got, tt.rejected)) {
-				t.Errorf("rejected %v, want %v", got, tt.rejected)
 			}
 			if tt.problemFor != "" && !slices.Contains(reasons(problems, tt.problemFor), "AddressCollision") {
 				t.Errorf("no collision finding for %s: %+v", tt.problemFor, problems)
@@ -194,7 +173,7 @@ func TestBuildTableIsAFunctionOfThePods(t *testing.T) {
 	want, _ := BuildTable(cfg.Addr, addr.IPv4, pods)
 	slices.Reverse(pods)
 	got, _ := BuildTable(cfg.Addr, addr.IPv4, pods)
-	if !reflect.DeepEqual(keys(want), keys(got)) || !reflect.DeepEqual(want.Rejected, got.Rejected) {
+	if !reflect.DeepEqual(keys(want), keys(got)) {
 		t.Errorf("the order of the pods changes the table: %v %v", keys(want), keys(got))
 	}
 }
@@ -328,14 +307,14 @@ func TestDirectoryBeforeTheFirstTable(t *testing.T) {
 }
 
 // The pod IP of a terminating pod whose client stopped may belong to a new pod,
-// so it is neither a peer nor a source of the control port.
-func TestBuildTableDropsStoppedTerminatingPodFromSources(t *testing.T) {
+// so it is no peer.
+func TestBuildTableDropsStoppedTerminatingPod(t *testing.T) {
 	cfg := testConfig(t)
 	now := metav1.Now()
 	tbl, _ := BuildTable(cfg.Addr, addr.IPv4, []*corev1.Pod{
 		mkPod("dying", "10.42.1.5", 1, func(p *corev1.Pod) { p.DeletionTimestamp = &now }, sidecarStopped),
 	})
-	if len(tbl.Peers) != 0 || len(tbl.PodIPs) != 0 {
-		t.Errorf("peers %v, pod IPs %v", keys(tbl), tbl.PodIPs)
+	if len(tbl.Peers) != 0 {
+		t.Errorf("peers %v", keys(tbl))
 	}
 }

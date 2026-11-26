@@ -24,7 +24,8 @@ spec:
       {{- end }}
     spec:
       serviceAccountName: {{ include "podexit.controllerName" . }}
-      automountServiceAccountToken: true
+      {{- /* The token serves the eviction and its leader Lease, nothing else needs the API. */}}
+      automountServiceAccountToken: {{ .Values.evict.enabled }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -45,7 +46,10 @@ spec:
           args:
             - controller
             {{- include "podexit.sharedArgs" . | nindent 12 }}
-            - -image={{ include "podexit.image" . }}
+            - -evict-stale={{ .Values.evict.enabled }}
+            - -evict-interval={{ .Values.evict.interval }}
+            - -lease-name={{ include "podexit.controllerName" . }}
+            - -lease-namespace={{ .Release.Namespace }}
             - -listen=:{{ .Values.controller.port }}
             - -health-listen=:{{ .Values.controller.healthPort }}
             {{- if not .Values.controller.denyPrivileged }}
@@ -66,9 +70,12 @@ spec:
           livenessProbe:
             httpGet: {path: /healthz, port: health}
             periodSeconds: 10
+          # Ready only while the gateway answers with the same configDigest. The probe asks
+          # the gateway, so its timeout exceeds the 4 s the controller waits for it.
           readinessProbe:
             httpGet: {path: /readyz, port: health}
             periodSeconds: 5
+            timeoutSeconds: 6
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

@@ -11,9 +11,11 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -26,6 +28,8 @@ import (
 
 var update = flag.Bool("update", false, "rewrite the golden files")
 
+var testClusterIPs = []netip.Addr{netip.MustParseAddr("10.43.0.5"), netip.MustParseAddr("fd43::5")}
+
 func testConfig(t *testing.T) Config {
 	t.Helper()
 	a, err := addr.New(
@@ -34,51 +38,54 @@ func testConfig(t *testing.T) Config {
 		t.Fatal(err)
 	}
 	return Config{
-		Image:   "ghcr.io/ruakij/podexit:1.0.0",
-		Version: "1.0.0",
-		Client: config.ClientArgs{
-			GatewayName:     "podexit-gateway.vpn.svc.cluster.local",
-			DNSKubernetes:   config.List{"10.43.0.10", "fd43::a"},
-			LocalCIDRs:      config.List{"10.0.0.0/8", "fd42::/55"},
-			KeepaliveMisses: 2,
+		Shared: config.Shared{
+			ClientArgs: config.ClientArgs{
+				Addressing: config.Addressing{
+					PodCIDRIPv4: "10.42.0.0/16",
+					TunnelIPv4:  "198.18.0.0/15",
+					TunnelIPv6:  "fd00:172:16::/64",
+				},
+				LocalCIDRs:        config.List{"10.0.0.0/8", "fd42::/55"},
+				TunnelDriver:      "fou",
+				TunnelOuterFamily: "ipv4",
+				TunnelTimeout:     30 * time.Second,
+				FOUPortIPv4:       5555,
+				FOUPortIPv6:       5556,
+				GUEPort:           5557,
+				VXLANID:           42,
+				VXLANPort:         4789,
+			},
+			GatewayService: "podexit-gateway.vpn.svc.cluster.local",
+			Image:          "ghcr.io/ruakij/podexit:1.0.0",
+			ClusterDomain:  "cluster.local",
 		},
-		Addr: a,
+		Version: "1.0.0",
+		Addr:    a,
 	}
 }
 
-func TestDigest(t *testing.T) {
+func TestConfigDigest(t *testing.T) {
 	c := testConfig(t)
-	d := Digest(c)
-	if len(d) != digestLength || d != Digest(c) {
+	d := c.ConfigDigest()
+	if d != c.ConfigDigest() || d != c.Shared.Digest(c.Version) {
 		t.Fatalf("digest %q is not stable", d)
-	}
-	// The digest must not change by accident: a new value stales every sidecar.
-	if want := "09265259d0893c78"; d != want {
-		t.Errorf("Digest = %s, want %s", d, want)
-	}
-	// The image is not an input.
-	other := c
-	other.Image = "example.com/other:2"
-	if Digest(other) != d {
-		t.Error("image changes the digest")
 	}
 	changes := map[string]func(*Config){
 		"version":    func(c *Config) { c.Version = "1.0.1" },
-		"gateway":    func(c *Config) { c.Client.GatewayName = "other.vpn.svc.cluster.local" },
-		"dns":        func(c *Config) { c.Client.DNSKubernetes = config.List{"10.43.0.11", "fd43::a"} },
-		"cidrs":      func(c *Config) { c.Client.LocalCIDRs = config.List{"10.0.0.0/8"} },
-		"keepalive":  func(c *Config) { c.Client.KeepaliveMisses = 3 },
-		"cidr order": func(c *Config) { c.Client.LocalCIDRs = config.List{"fd42::/55", "10.0.0.0/8"} },
-		"families": func(c *Config) {
-			a, _ := addr.New(netip.MustParsePrefix("10.42.0.0/16"), netip.MustParsePrefix("198.18.0.0/15"), netip.Prefix{})
-			c.Addr = a
-		},
+		"gateway":    func(c *Config) { c.Shared.GatewayService = "other.vpn.svc.cluster.local" },
+		"image":      func(c *Config) { c.Shared.Image = "example.com/other:2" },
+		"cidrs":      func(c *Config) { c.Shared.LocalCIDRs = config.List{"10.0.0.0/8"} },
+		"cidr order": func(c *Config) { c.Shared.LocalCIDRs = config.List{"fd42::/55", "10.0.0.0/8"} },
+		"driver":     func(c *Config) { c.Shared.TunnelDriver = "gue" },
+		"mtu":        func(c *Config) { c.Shared.TunnelMTU = 1400 },
+		"timeout":    func(c *Config) { c.Shared.TunnelTimeout = time.Minute },
+		"tunnel":     func(c *Config) { c.Shared.TunnelIPv6 = "" },
 	}
 	seen := map[string]string{d: "base"}
 	for name, mod := range changes {
 		cc := testConfig(t)
 		mod(&cc)
-		got := Digest(cc)
+		got := cc.ConfigDigest()
 		if prev, dup := seen[got]; dup {
 			t.Errorf("%s gives the digest of %s", name, prev)
 		}
@@ -86,14 +93,33 @@ func TestDigest(t *testing.T) {
 	}
 }
 
-func TestDigestFieldBoundaries(t *testing.T) {
-	a := testConfig(t)
-	b := testConfig(t)
-	a.Client.DNSKubernetes = config.List{"10.43.0.10", "fd43::a"}
-	b.Client.DNSKubernetes = config.List{"10.43.0.10,fd43::a"}
-	// Same rendered flag, so the same digest is right.
-	if Digest(a) != Digest(b) {
-		t.Error("equal rendered arguments give different digests")
+// The pod digest follows the configuration and the cluster IPs, and ignores their
+// order.
+func TestPodDigest(t *testing.T) {
+	c := testConfig(t)
+	d := c.PodDigest(testClusterIPs)
+	if len(d) != podDigestLength || d != c.PodDigest(testClusterIPs) {
+		t.Fatalf("pod digest %q is not stable", d)
+	}
+	if d != c.PodDigest([]netip.Addr{testClusterIPs[1], testClusterIPs[0]}) {
+		t.Error("the order of the cluster IPs changes the digest")
+	}
+	if d != c.PodDigest([]netip.Addr{netip.MustParseAddr("::ffff:10.43.0.5"), testClusterIPs[1]}) {
+		t.Error("a mapped address changes the digest")
+	}
+	if d == c.PodDigest(testClusterIPs[:1]) || d == c.PodDigest([]netip.Addr{netip.MustParseAddr("10.43.0.6"), testClusterIPs[1]}) {
+		t.Error("the cluster IPs do not change the digest")
+	}
+	other := testConfig(t)
+	other.Version = "1.0.1"
+	if d == other.PodDigest(testClusterIPs) {
+		t.Error("the configuration does not change the digest")
+	}
+	// The fields are length framed, so no two inputs share a rendering.
+	a := PodDigest(PodDigestInput{ConfigDigest: "ab", ClusterIPs: []netip.Addr{netip.MustParseAddr("1.1.1.1")}})
+	b := PodDigest(PodDigestInput{ConfigDigest: "a", ClusterIPs: []netip.Addr{netip.MustParseAddr("1.1.1.1")}})
+	if a == b {
+		t.Error("distinct inputs share a digest")
 	}
 }
 
@@ -104,30 +130,33 @@ func TestValidate(t *testing.T) {
 		want string
 	}{
 		{"version", func(c *Config) { c.Version = "" }, "version is empty"},
-		{"gateway", func(c *Config) { c.Client.GatewayName = "" }, "gateway name is empty"},
+		{"gateway", func(c *Config) { c.Shared.GatewayService = "" }, "gateway"},
 		{"families", func(c *Config) { c.Addr = addr.Config{} }, "no tunnel family"},
-		{"image", func(c *Config) { c.Image = "" }, "image is empty"},
+		{"image", func(c *Config) { c.Shared.Image = "" }, "image is empty"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			c := testConfig(t)
 			tt.mod(&c)
-			_, err := Patch(c, &corev1.Pod{}, "vpn")
+			_, err := Patch(c, &corev1.Pod{}, "vpn", testClusterIPs)
 			if err == nil || !strings.Contains(err.Error(), tt.want) {
 				t.Errorf("error = %v, want %q", err, tt.want)
 			}
 		})
 	}
-	if _, err := Patch(testConfig(t), &corev1.Pod{}, ""); err == nil {
+	if _, err := Patch(testConfig(t), &corev1.Pod{}, "", testClusterIPs); err == nil {
 		t.Error("empty namespace accepted")
 	}
-	if _, err := Patch(testConfig(t), &corev1.Pod{Spec: corev1.PodSpec{HostNetwork: true}}, "vpn"); err == nil {
+	if _, err := Patch(testConfig(t), &corev1.Pod{}, "vpn", nil); err == nil {
+		t.Error("no cluster IP accepted")
+	}
+	if _, err := Patch(testConfig(t), &corev1.Pod{Spec: corev1.PodSpec{HostNetwork: true}}, "vpn", testClusterIPs); err == nil {
 		t.Error("hostNetwork accepted")
 	}
 }
 
 func TestContainer(t *testing.T) {
-	c := Container(testConfig(t))
+	c := Container(testConfig(t), testClusterIPs, annot.Annotations{})
 	if c.Name != "podexit-client" || c.Image != "ghcr.io/ruakij/podexit:1.0.0" {
 		t.Errorf("name and image: %q %q", c.Name, c.Image)
 	}
@@ -136,10 +165,21 @@ func TestContainer(t *testing.T) {
 	}
 	wantArgs := []string{
 		"client",
-		"-gateway=podexit-gateway.vpn.svc.cluster.local",
-		"-dns-kubernetes=10.43.0.10,fd43::a",
+		"-pod-cidr-ipv4=10.42.0.0/16",
+		"-tunnel-ipv4=198.18.0.0/15",
+		"-tunnel-ipv6=fd00:172:16::/64",
 		"-local-cidrs=10.0.0.0/8,fd42::/55",
-		"-keepalive-misses=2",
+		"-tunnel-driver=fou",
+		"-tunnel-outer-family=ipv4",
+		"-fou-port-ipv4=5555",
+		"-fou-port-ipv6=5556",
+		"-gue-port=5557",
+		"-vxlan-id=42",
+		"-vxlan-port=4789",
+		"-tunnel-mtu=0",
+		"-tunnel-timeout=30s",
+		"-gateway-ips=10.43.0.5,fd43::5",
+		"-wire-digest=" + testConfig(t).Shared.WireDigest(),
 	}
 	if !reflect.DeepEqual(c.Args, wantArgs) {
 		t.Errorf("args = %v", c.Args)
@@ -148,12 +188,43 @@ func TestContainer(t *testing.T) {
 		!reflect.DeepEqual(c.StartupProbe.Exec.Command, []string{"/podexit", "client", "-probe"}) {
 		t.Errorf("startup probe: %+v", c.StartupProbe)
 	}
+	if rp := c.ReadinessProbe; rp == nil || rp.Exec == nil || !reflect.DeepEqual(rp.Exec.Command, c.StartupProbe.Exec.Command) ||
+		rp.PeriodSeconds != 5 || rp.FailureThreshold != 1 {
+		t.Errorf("readiness probe: %+v", rp)
+	}
 	sc := c.SecurityContext
 	if sc == nil || *sc.RunAsUser != 0 || *sc.RunAsNonRoot || !*sc.ReadOnlyRootFilesystem || *sc.AllowPrivilegeEscalation ||
 		sc.SeccompProfile.Type != corev1.SeccompProfileTypeRuntimeDefault ||
 		!reflect.DeepEqual(sc.Capabilities.Drop, []corev1.Capability{"ALL"}) ||
 		!reflect.DeepEqual(sc.Capabilities.Add, []corev1.Capability{"NET_ADMIN"}) {
 		t.Errorf("security context: %+v", sc)
+	}
+}
+
+// The per-pod inputs of the annotations are arguments, so the client needs no
+// exchange with the gateway for them.
+func TestContainerPerPodArgs(t *testing.T) {
+	ann := annot.Annotations{Families: []addr.Family{addr.IPv6}, IPv4: netip.MustParseAddr("198.19.0.5")}
+	args := Container(testConfig(t), testClusterIPs, ann).Args
+	for _, want := range []string{"-families=ipv6", "-static-ipv4=198.19.0.5"} {
+		if !slices.Contains(args, want) {
+			t.Errorf("args %v lack %q", args, want)
+		}
+	}
+	if slices.ContainsFunc(args, func(a string) bool { return strings.HasPrefix(a, "-static-ipv6") }) {
+		t.Errorf("args %v carry an unset static address", args)
+	}
+}
+
+func TestDNSConfigFollowsTheClusterDomain(t *testing.T) {
+	c := testConfig(t)
+	c.Shared.ClusterDomain = "k8s.example"
+	d := DNSConfig(c, "vpn")
+	if want := []string{"vpn.svc.k8s.example", "svc.k8s.example", "k8s.example"}; !reflect.DeepEqual(d.Searches, want) {
+		t.Errorf("searches = %v, want %v", d.Searches, want)
+	}
+	if c.ConfigDigest() == testConfig(t).ConfigDigest() {
+		t.Error("the cluster domain is not part of the configDigest")
 	}
 }
 
@@ -207,7 +278,7 @@ func TestPatchGolden(t *testing.T) {
 			}
 		})},
 		{"sidecar-first-but-stale", pod(func(p *corev1.Pod) {
-			old := Container(testConfig(t))
+			old := Container(testConfig(t), testClusterIPs, annot.Annotations{})
 			old.Image = "ghcr.io/ruakij/podexit:0.9.0"
 			p.Spec.InitContainers = []corev1.Container{old, {Name: "migrate", Image: "example.com/migrate:1"}}
 		})},
@@ -216,7 +287,7 @@ func TestPatchGolden(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			c := testConfig(t)
-			patch, err := Patch(c, tt.pod, "vpn")
+			patch, err := Patch(c, tt.pod, "vpn", testClusterIPs)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -225,7 +296,7 @@ func TestPatchGolden(t *testing.T) {
 			// The patched pod is the golden result and equals Apply.
 			got := applyPatch(t, tt.pod, patch)
 			golden(t, filepath.Join("testdata", tt.name+".pod.json"), marshalIndent(t, got))
-			want, err := Apply(c, tt.pod, "vpn")
+			want, err := Apply(c, tt.pod, "vpn", testClusterIPs)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -234,7 +305,7 @@ func TestPatchGolden(t *testing.T) {
 			}
 
 			// Applying the render again changes nothing.
-			again, err := Patch(c, got, "vpn")
+			again, err := Patch(c, got, "vpn", testClusterIPs)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -279,7 +350,7 @@ func TestPatchForeignDigestOverwritten(t *testing.T) {
 	c := testConfig(t)
 	p := pod(func(p *corev1.Pod) { p.Annotations = map[string]string{annot.KeyInjected: "forged"} })
 	got := applyPatch(t, p, mustPatch(t, c, p))
-	if got.Annotations[annot.KeyInjected] != Digest(c) {
+	if got.Annotations[annot.KeyInjected] != c.PodDigest(testClusterIPs) {
 		t.Errorf("digest = %q", got.Annotations[annot.KeyInjected])
 	}
 	if !strings.Contains(string(mustPatch(t, c, p)), "/metadata/annotations/podexit.ruakij.github.io~1injected") {
@@ -302,7 +373,7 @@ func TestPatchStampsAdmittedHash(t *testing.T) {
 	if got.Annotations[annot.KeyAdmitted] != want {
 		t.Errorf("admitted = %q, want %q", got.Annotations[annot.KeyAdmitted], want)
 	}
-	applied, err := Apply(c, p, "vpn")
+	applied, err := Apply(c, p, "vpn", testClusterIPs)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -336,7 +407,7 @@ func TestEscapePointer(t *testing.T) {
 
 func mustPatch(t *testing.T, c Config, p *corev1.Pod) []byte {
 	t.Helper()
-	b, err := Patch(c, p, "vpn")
+	b, err := Patch(c, p, "vpn", testClusterIPs)
 	if err != nil {
 		t.Fatal(err)
 	}

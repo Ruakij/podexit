@@ -357,7 +357,40 @@ func stalePod(t *testing.T) (name, digest string) {
 	return live[0][0], live[0][2]
 }
 
-// A sidecar rendered by an older configuration is evicted by the gateway, and its
+// A replaced gateway has another pod IP. The clients ask the ClusterIP of the Service,
+// learn the new pod IP and retarget the tunnel, so a running pod reaches the echo server
+// again without a restart.
+func TestClientFollowsTheGatewayPod(t *testing.T) {
+	startPod(t, routedNS, "exit")
+	oldIP := gatewayPod(t, "podIP")
+	mustKubectl(t, "-n", releaseNS, "delete", "pod", "-l",
+		"app.kubernetes.io/component=gateway,app.kubernetes.io/instance=podexit", "--wait=true")
+	pollUntil(t, 3*time.Minute, "a new gateway pod", func() error {
+		out, err := kubectl("-n", releaseNS, "get", "pod", "-l",
+			"app.kubernetes.io/component=gateway,app.kubernetes.io/instance=podexit",
+			"-o", `jsonpath={.items[0].status.podIP}{" "}{.items[0].status.containerStatuses[0].ready}`)
+		if err != nil {
+			return err
+		}
+		if f := strings.Fields(out); len(f) != 2 || f[0] == oldIP || f[1] != "true" {
+			return fmt.Errorf("gateway pod %q, old IP %s", out, oldIP)
+		}
+		return nil
+	})
+	gwHost, gwPod := gatewayPod(t, "hostIP"), gatewayPod(t, "podIP")
+	pollUntil(t, 2*time.Minute, "the pod to follow the new gateway", func() error {
+		out, err := seenBy(routedNS, "exit")
+		if err != nil {
+			return err
+		}
+		if out != gwHost && out != gwPod {
+			return fmt.Errorf("echo saw %q, want the new gateway %s or its node %s", out, gwPod, gwHost)
+		}
+		return nil
+	})
+}
+
+// A sidecar rendered by an older configuration is evicted by the controller, and its
 // Deployment creates a pod with the new render. It runs last, as it changes the chart values.
 func TestStaleSidecarEvicted(t *testing.T) {
 	_, _ = kubectl("-n", routedNS, "delete", "deploy", "stale", "--now", "--ignore-not-found")
@@ -371,8 +404,9 @@ func TestStaleSidecarEvicted(t *testing.T) {
 		t.Fatalf("pod %s has no injected digest", oldName)
 	}
 
-	// keepaliveMisses is a client argument, so it changes the digest.
-	if err := helmPodexit("--set", "keepaliveMisses=3"); err != nil {
+	// tunnel.mtu is a shared argument, so it changes the configDigest and with it the
+	// digest of the sidecar.
+	if err := helmPodexit("--set", "tunnel.mtu=1400"); err != nil {
 		t.Fatal(err)
 	}
 	pollUntil(t, 3*time.Minute, "the stale pod to be replaced", func() error {
