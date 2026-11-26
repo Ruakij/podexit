@@ -431,6 +431,11 @@ func TestCertReloadKeepsOldOnMismatch(t *testing.T) {
 	dir := filepath.Dir(s.certs.certFile)
 	writeCert(t, dir, 1)
 	r := start(t, s)
+	// The server loads the first pair on its own goroutine. A mismatching pair
+	// written before that leaves it without a certificate to keep.
+	if got := peerSerial(t, r.httpsAddr); got != 1 {
+		t.Fatalf("serial %d, want 1", got)
+	}
 
 	other := t.TempDir()
 	writeCert(t, other, 2)
