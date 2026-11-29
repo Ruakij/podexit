@@ -26,7 +26,7 @@ spec:
         variables.after.all(k, !k.startsWith('podexit.ruakij.github.io/') || k in variables.before)
       message: annotations under podexit.ruakij.github.io/ cannot change after the pod is created
       reason: Forbidden
-{{- if .Values.webhook.denyPrivileged }}
+{{- if .Values.controller.denyPrivileged }}
     # An ephemeral container joins the pod network namespace, so one with NET_ADMIN
     # could remove the leak lock, and one with SYS_PTRACE could attach to the sidecar.
     - expression: >-

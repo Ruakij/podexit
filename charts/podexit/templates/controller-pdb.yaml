@@ -1,0 +1,13 @@
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "podexit.controllerName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "podexit.labels" . | nindent 4 }}
+    app.kubernetes.io/component: controller
+spec:
+  minAvailable: {{ .Values.controller.minAvailable }}
+  selector:
+    matchLabels:
+      {{- include "podexit.selectorLabels" (list . "controller") | nindent 6 }}

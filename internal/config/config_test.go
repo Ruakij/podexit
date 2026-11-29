@@ -7,8 +7,10 @@ import (
 	"io"
 	"net/netip"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Ruakij/podexit/internal/addr"
 	"github.com/Ruakij/podexit/internal/annot"
@@ -16,20 +18,20 @@ import (
 
 // prodArgs are the prod values of the design for the vpn namespace.
 var prodArgs = []string{
-	"-gateway=podexit-gateway.vpn.svc.cluster.local",
+	"-gateway-service=podexit-gateway.vpn.svc.cluster.local",
+	"-image=ghcr.io/ruakij/podexit:1.0.0",
 	"-routed-namespaces=vpn",
 	"-pod-cidr-ipv4=10.42.0.0/16",
 	"-tunnel-ipv4=198.18.0.0/15",
 	"-tunnel-ipv6=fd00:172:16::/64",
 	"-vpn-interface=wg0",
-	"-vpn-mtu=1320",
+	"-tunnel-mtu=1320",
+	"-tunnel-timeout=45s",
 	"-local-cidrs=10.0.0.0/8,192.168.0.0/16,100.64.0.0/10,fd42::/55,fd43::/108",
 	"-dns-kubernetes=10.43.0.10,fd43::a",
 	"-vpn-endpoints=213.152.161.151",
 	"-vpn-ports=1637",
 	"-forward-allow=vpn/qbittorrent=tcp/6517+udp/6517",
-	"-webhook-url=https://podexit-webhook.podexit.svc:443",
-	"-webhook-ca=/etc/podexit/webhook-ca/ca.crt",
 	"-pod-cidr-ipv6=fd42::/56",
 	"-service-cidr=10.43.0.0/16,fd43::/112",
 }
@@ -53,7 +55,7 @@ func TestGatewayProd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r.Exit != ExitVPN || r.VPNInterface != "wg0" || r.VPNMTU != 1320 {
+	if r.Exit != ExitVPN || r.VPNInterface != "wg0" || r.Flags.TunnelMTU != 1320 || r.Flags.TunnelTimeout != 45*time.Second {
 		t.Errorf("exit settings: %+v", r)
 	}
 	if !r.Addr.Has(addr.IPv4) || !r.Addr.Has(addr.IPv6) || r.Addr.Gateway(addr.IPv4) != netip.MustParseAddr("198.19.0.1") {
@@ -86,13 +88,13 @@ func TestGatewayDefaults(t *testing.T) {
 	if g.Exit != "vpn" || g.TunnelDriver != "fou" || g.TunnelOuterFamily != "ipv4" || g.TunnelIPv4 != "198.18.0.0/15" ||
 		g.TunnelIPv6 != "fdc5:1a3e:9b07::/64" || g.FOUPortIPv4 != 5555 || g.FOUPortIPv6 != 5556 || g.GUEPort != 5557 ||
 		g.VXLANID != 42 || g.VXLANPort != 4789 || g.PeerTraffic != "none" || g.NAT != "masquerade" ||
-		!g.EvictStale || g.EvictInterval.String() != "30s" || g.KeepaliveMisses != 2 || g.DNSZone != "podexit.internal" ||
-		g.DNSLocalDomains.String() != "cluster.local" || g.VPNMTU != 0 {
+		g.DNSZone != "podexit.internal" ||
+		g.DNSLocalDomains.String() != "cluster.local" || g.TunnelMTU != 0 || g.TunnelTimeout != 30*time.Second {
 		t.Errorf("defaults: %+v", g)
 	}
 	// Only the required settings are missing.
 	err := g.Validate()
-	for _, want := range []string{"-gateway is required", "-dns-kubernetes is required", "-local-cidrs is required", "-routed-namespaces is required", "-pod-cidr-ipv4 is required", "-webhook-url is required"} {
+	for _, want := range []string{"-gateway-service is required", "-image is required", "-local-cidrs is required", "-routed-namespaces is required", "-pod-cidr-ipv4 is required"} {
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("defaults error = %v, want it to contain %q", err, want)
 		}
@@ -114,14 +116,14 @@ func TestGatewayErrors(t *testing.T) {
 		{"peer traffic", []string{"-peer-traffic=all"}, "-peer-traffic: invalid peer scope"},
 		{"nat", []string{"-nat=pat"}, `-nat "pat"`},
 		// required
-		{"gateway name missing", []string{"-gateway="}, "-gateway is required"},
-		{"gateway name invalid", []string{"-gateway=Not_A_Name"}, "not a DNS name"},
+		{"gateway service missing", []string{"-gateway-service="}, "-gateway-service is required"},
+		{"image missing", []string{"-image="}, "-image is required"},
+		{"gateway service invalid", []string{"-gateway-service=Not_A_Name"}, "not a DNS name"},
 		{"namespaces missing", []string{"-routed-namespaces="}, "-routed-namespaces is required"},
 		{"namespace invalid", []string{"-routed-namespaces=vpn,Bad_NS"}, "not a namespace name"},
 		{"namespace twice", []string{"-routed-namespaces=vpn,vpn"}, "twice"},
 		{"local cidrs missing", []string{"-local-cidrs="}, "-local-cidrs is required"},
-		{"dns kubernetes missing", []string{"-dns-kubernetes="}, "-dns-kubernetes is required"},
-		{"keepalive zero", []string{"-keepalive-misses=0"}, "-keepalive-misses 0"},
+		{"dns kubernetes missing", []string{"-dns-kubernetes="}, "-dns-kubernetes is required while"},
 		// prefix syntax
 		{"tunnel v4 syntax", []string{"-tunnel-ipv4=198.18.0.0"}, `-tunnel-ipv4: invalid prefix "198.18.0.0"`},
 		{"tunnel v6 syntax", []string{"-tunnel-ipv6=fd00::/x"}, "-tunnel-ipv6: invalid prefix"},
@@ -148,16 +150,18 @@ func TestGatewayErrors(t *testing.T) {
 		// drivers
 		{"fou outer v6 both families", []string{"-tunnel-outer-family=ipv6"}, "use gue"},
 		{"fou ports equal", []string{"-fou-port-ipv6=5555"}, "used twice"},
-		{"driver port is control port", []string{"-fou-port-ipv4=4790"}, "control port"},
 		{"gue port zero", []string{"-gue-port=0"}, "-gue-port 0: port must be 1 to 65535"},
 		{"fou port too big", []string{"-fou-port-ipv4=65536"}, "-fou-port-ipv4 65536"},
 		{"vxlan port negative", []string{"-vxlan-port=-1"}, "-vxlan-port -1"},
 		{"vxlan id too big", []string{"-vxlan-id=16777216"}, "-vxlan-id 16777216"},
 		// mtu
-		{"vpn mtu below 1280 with ipv6", []string{"-vpn-mtu=1200"}, "-vpn-mtu 1200 is below 1280"},
-		{"vpn mtu negative", []string{"-vpn-mtu=-5"}, "-vpn-mtu -5"},
-		{"vpn mtu absurd", []string{"-vpn-mtu=70000"}, "-vpn-mtu 70000"},
-		{"vpn mtu tiny without ipv6", []string{"-tunnel-ipv6=", "-vpn-mtu=100"}, "-vpn-mtu 100"},
+		{"vpn mtu below 1280 with ipv6", []string{"-tunnel-mtu=1200"}, "-tunnel-mtu 1200 is below 1280"},
+		{"vpn mtu negative", []string{"-tunnel-mtu=-5"}, "-tunnel-mtu -5"},
+		{"vpn mtu absurd", []string{"-tunnel-mtu=70000"}, "-tunnel-mtu 70000"},
+		{"vpn mtu tiny without ipv6", []string{"-tunnel-ipv6=", "-tunnel-mtu=100"}, "-tunnel-mtu 100"},
+		// timeout
+		{"timeout below two poll intervals", []string{"-tunnel-timeout=19s"}, "-tunnel-timeout 19s: want at least 20s"},
+		{"timeout negative", []string{"-tunnel-timeout=-1s"}, "-tunnel-timeout -1s"},
 		// exit
 		{"vpn interface too long", []string{"-vpn-interface=averyveryverylongname"}, "not a valid interface name"},
 		{"vpn endpoint syntax", []string{"-vpn-endpoints=vpn.example.com"}, "invalid IP address"},
@@ -166,11 +170,10 @@ func TestGatewayErrors(t *testing.T) {
 		{"endpoints without ports", []string{"-vpn-ports="}, "must be set together"},
 		{"ports without endpoints", []string{"-vpn-endpoints="}, "must be set together"},
 		// direct mode
-		{"direct with vpn interface", []string{"-exit=direct", "-dns-upstream=10.43.0.10", "-vpn-interface=wg0", "-vpn-mtu=0", "-vpn-endpoints=", "-vpn-ports="}, "-vpn-interface is set but -exit is direct"},
-		{"direct with vpn mtu", []string{"-exit=direct", "-dns-upstream=10.43.0.10", "-vpn-interface=", "-vpn-endpoints=", "-vpn-ports="}, "-vpn-mtu is set but -exit is direct"},
-		{"direct with vpn endpoints", []string{"-exit=direct", "-dns-upstream=10.43.0.10", "-vpn-interface=", "-vpn-mtu=0", "-vpn-ports="}, "-vpn-endpoints is set but -exit is direct"},
-		{"direct with vpn ports", []string{"-exit=direct", "-dns-upstream=10.43.0.10", "-vpn-interface=", "-vpn-mtu=0", "-vpn-endpoints="}, "-vpn-ports is set but -exit is direct"},
-		{"direct without dns upstream", []string{"-exit=direct", "-vpn-interface=", "-vpn-mtu=0", "-vpn-endpoints=", "-vpn-ports="}, "-dns-upstream is required with -exit direct"},
+		{"direct with vpn interface", []string{"-exit=direct", "-dns-upstream=10.43.0.10", "-vpn-interface=wg0", "-vpn-endpoints=", "-vpn-ports="}, "-vpn-interface is set but -exit is direct"},
+		{"direct with vpn endpoints", []string{"-exit=direct", "-dns-upstream=10.43.0.10", "-vpn-interface=", "-vpn-ports="}, "-vpn-endpoints is set but -exit is direct"},
+		{"direct with vpn ports", []string{"-exit=direct", "-dns-upstream=10.43.0.10", "-vpn-interface=", "-vpn-endpoints="}, "-vpn-ports is set but -exit is direct"},
+		{"direct without dns upstream", []string{"-exit=direct", "-vpn-interface=", "-vpn-endpoints=", "-vpn-ports="}, "-dns-upstream is required with -exit direct"},
 		// dns
 		{"dns upstream is a name", []string{"-dns-upstream=dns.example.com:53"}, "must be an IP address"},
 		{"dns upstream syntax", []string{"-dns-upstream=::::"}, "-dns-upstream"},
@@ -198,17 +201,11 @@ func TestGatewayErrors(t *testing.T) {
 		{"forward-allow comma instead of plus", []string{"-forward-allow=vpn/qbittorrent=tcp/80,udp/80"}, "-forward-allow"},
 		{"forward-allow not routed", []string{"-forward-allow=media/plex=tcp/80"}, "namespace media is not in -routed-namespaces"},
 		{"forward-allow twice", []string{"-forward-allow=vpn/qbittorrent=tcp/80"}, "twice"},
-		// eviction and webhook url
-		{"evict interval", []string{"-evict-interval=0s"}, "-evict-interval 0s"},
-		{"webhook url missing", []string{"-webhook-url="}, "-webhook-url is required"},
-		{"webhook ca missing", []string{"-webhook-ca="}, "-webhook-ca is required"},
 		{"pod cidr v6 is v4", []string{"-pod-cidr-ipv6=10.1.0.0/16"}, "not an IPv6 prefix"},
 		{"pod cidr v6 syntax", []string{"-pod-cidr-ipv6=fd42::"}, "-pod-cidr-ipv6: invalid prefix"},
 		{"service cidr syntax", []string{"-service-cidr=10.43.0.1/16"}, "-service-cidr: prefix"},
 		{"health listen", []string{"-health-listen=8081"}, "-health-listen"},
 		{"health listen port", []string{"-health-listen=:0"}, "-health-listen"},
-		{"webhook url http", []string{"-webhook-url=http://webhook"}, "want an https URL"},
-		{"webhook url no host", []string{"-webhook-url=https://"}, "want an https URL"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -230,9 +227,9 @@ func TestGatewayValid(t *testing.T) {
 		{"fou outer v6 ipv4 only", []string{"-tunnel-outer-family=ipv6", "-tunnel-ipv6="}},
 		{"ipip outer v6", []string{"-tunnel-driver=ipip", "-tunnel-outer-family=ipv6"}},
 		{"vxlan", []string{"-tunnel-driver=vxlan"}},
-		{"ipv6 off, small mtu", []string{"-tunnel-ipv6=", "-vpn-mtu=1000"}},
+		{"ipv6 off, small mtu", []string{"-tunnel-ipv6=", "-tunnel-mtu=1000"}},
 		{"ipv4 off, pod cidr ignored", []string{"-tunnel-ipv4=", "-pod-cidr-ipv4="}},
-		{"mtu from the exit interface", []string{"-vpn-mtu=0"}},
+		{"mtu from the exit interface", []string{"-tunnel-mtu=0"}},
 		{"no vpn egress allowed", []string{"-vpn-endpoints=", "-vpn-ports="}},
 		{"two forward-allow entries", []string{"-forward-allow=vpn/sonarr=tcp/8989@6+udp/53@4"}},
 		{"explicit upstream outside local cidrs", []string{"-dns-upstream=1.1.1.1"}},
@@ -242,10 +239,9 @@ func TestGatewayValid(t *testing.T) {
 		{"snat v4 only", []string{"-tunnel-ipv6=", "-nat=snat:203.0.113.5"}},
 		{"nat none", []string{"-nat=none"}},
 		{"peer traffic cluster", []string{"-peer-traffic=cluster"}},
-		{"evict off without url", []string{"-evict-stale=false", "-webhook-url="}},
 		{"empty forward-allow", []string{"-forward-allow="}},
-		{"direct mode", []string{"-exit=direct", "-dns-upstream=1.1.1.1", "-vpn-interface=", "-vpn-mtu=0", "-vpn-endpoints=", "-vpn-ports="}},
-		{"dns upstream inside local cidrs in direct mode", []string{"-exit=direct", "-dns-upstream=10.43.0.10", "-vpn-interface=", "-vpn-mtu=0", "-vpn-endpoints=", "-vpn-ports="}},
+		{"direct mode", []string{"-exit=direct", "-dns-upstream=1.1.1.1", "-vpn-interface=", "-vpn-endpoints=", "-vpn-ports="}},
+		{"dns upstream inside local cidrs in direct mode", []string{"-exit=direct", "-dns-upstream=10.43.0.10", "-vpn-interface=", "-vpn-endpoints=", "-vpn-ports="}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -257,7 +253,7 @@ func TestGatewayValid(t *testing.T) {
 }
 
 func TestGatewayDirectResolved(t *testing.T) {
-	g := parseGateway(t, withArgs("-exit=direct", "-dns-upstream=10.43.0.10", "-vpn-interface=", "-vpn-mtu=0", "-vpn-endpoints=", "-vpn-ports=")...)
+	g := parseGateway(t, withArgs("-exit=direct", "-dns-upstream=10.43.0.10", "-vpn-interface=", "-vpn-endpoints=", "-vpn-ports=")...)
 	r, err := g.Resolve()
 	if err != nil {
 		t.Fatal(err)
@@ -272,7 +268,7 @@ func TestGatewayReportsEveryError(t *testing.T) {
 	if err == nil {
 		t.Fatal("no error")
 	}
-	for _, want := range []string{"-exit", "-tunnel-driver", "-peer-traffic", "-nat", "-gateway is required", "-local-cidrs is required"} {
+	for _, want := range []string{"-exit", "-tunnel-driver", "-peer-traffic", "-nat", "-gateway-service is required", "-local-cidrs is required"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error lacks %q:\n%v", want, err)
 		}
@@ -345,21 +341,28 @@ func parseClient(t *testing.T, args ...string) Client {
 }
 
 func TestClient(t *testing.T) {
-	valid := []string{"-gateway=gw.vpn.svc.cluster.local", "-dns-kubernetes=10.43.0.10,fd43::a", "-local-cidrs=10.0.0.0/8,fd42::/55"}
+	valid := []string{"-gateway-ips=10.43.0.5,fd43::5", "-wire-digest=0123456789abcdef", "-local-cidrs=10.0.0.0/8,fd42::/55", "-pod-cidr-ipv4=10.42.0.0/16"}
+	extra := func(a ...string) []string { return append(append([]string(nil), valid...), a...) }
 	r, err := parseClient(t, valid...).Resolve()
-	if err != nil || len(r.DNSKubernetes) != 2 || len(r.LocalCIDRs) != 2 || r.Flags.KeepaliveMisses != 2 {
+	if err != nil || len(r.GatewayIPs) != 2 || len(r.LocalCIDRs) != 2 || len(r.Families) != 2 || len(r.Static) != 0 {
+		t.Fatalf("got %+v, %v", r, err)
+	}
+	r, err = parseClient(t, extra("-families=ipv6", "-static-ipv4=198.18.0.77")...).Resolve()
+	if err != nil || len(r.Families) != 1 || r.Families[0] != addr.IPv6 || r.Static[addr.IPv4] != netip.MustParseAddr("198.18.0.77") {
 		t.Fatalf("got %+v, %v", r, err)
 	}
 	for name, tt := range map[string]struct {
 		args []string
 		want string
 	}{
-		"no gateway":    {[]string{"-dns-kubernetes=10.43.0.10", "-local-cidrs=10.0.0.0/8"}, "-gateway is required"},
-		"no dns":        {[]string{"-gateway=gw", "-local-cidrs=10.0.0.0/8"}, "-dns-kubernetes is required"},
-		"no cidrs":      {[]string{"-gateway=gw", "-dns-kubernetes=10.43.0.10"}, "-local-cidrs is required"},
-		"cidr syntax":   {append(append([]string(nil), valid...), "-local-cidrs=10.0.0.0"), "invalid prefix"},
-		"misses":        {append(append([]string(nil), valid...), "-keepalive-misses=101"), "-keepalive-misses"},
-		"dns is a name": {append(append([]string(nil), valid...), "-dns-kubernetes=kube-dns"), "invalid IP address"},
+		"no gateway ips": {[]string{"-local-cidrs=10.0.0.0/8", "-pod-cidr-ipv4=10.42.0.0/16"}, "-gateway-ips is required"},
+		"no cidrs":       {[]string{"-gateway-ips=10.43.0.5", "-pod-cidr-ipv4=10.42.0.0/16"}, "-local-cidrs is required"},
+		"cidr syntax":    {extra("-local-cidrs=10.0.0.0"), "invalid prefix"},
+		"ip is a name":   {extra("-gateway-ips=gateway"), "invalid IP address"},
+		"family unknown": {extra("-families=ipv5"), "-families"},
+		"family off":     {extra("-tunnel-ipv6=", "-families=ipv6"), "-families"},
+		"static family":  {extra("-static-ipv4=fd00::1"), "is not an ipv4 address"},
+		"driver":         {extra("-tunnel-driver=geneve"), "-tunnel-driver"},
 	} {
 		if err := parseClient(t, tt.args...).Validate(); err == nil || !strings.Contains(err.Error(), tt.want) {
 			t.Errorf("%s: error = %v, want it to contain %q", name, err, tt.want)
@@ -372,27 +375,24 @@ func TestClient(t *testing.T) {
 }
 
 func TestClientArgsRender(t *testing.T) {
-	c := parseClient(t, "-gateway=gw.vpn.svc.cluster.local", "-dns-kubernetes=10.43.0.10, fd43::a", "-local-cidrs=10.0.0.0/8,fd42::/55", "-keepalive-misses=3")
-	want := []string{
-		"-gateway=gw.vpn.svc.cluster.local",
-		"-dns-kubernetes=10.43.0.10,fd43::a",
-		"-local-cidrs=10.0.0.0/8,fd42::/55",
-		"-keepalive-misses=3",
-	}
-	if got := c.Args(); !reflect.DeepEqual(got, want) {
-		t.Errorf("Args() = %v, want %v", got, want)
+	c := parseClient(t, "-gateway-ips=10.43.0.5", "-local-cidrs=10.0.0.0/8, fd42::/55", "-pod-cidr-ipv4=10.42.0.0/16", "-tunnel-mtu=1400")
+	args := c.Args()
+	for _, want := range []string{"-pod-cidr-ipv4=10.42.0.0/16", "-local-cidrs=10.0.0.0/8,fd42::/55", "-tunnel-driver=fou", "-tunnel-mtu=1400", "-tunnel-timeout=30s"} {
+		if !slices.Contains(args, want) {
+			t.Errorf("Args() = %v lacks %q", args, want)
+		}
 	}
 	// The rendered arguments parse back into the same flags.
-	back := parseClient(t, c.Args()...)
-	if !reflect.DeepEqual(back, c) {
-		t.Errorf("round trip: %+v != %+v", back, c)
+	back := parseClient(t, append(args, "-gateway-ips=10.43.0.5")...)
+	if !reflect.DeepEqual(back.ClientArgs, c.ClientArgs) {
+		t.Errorf("round trip: %+v != %+v", back.ClientArgs, c.ClientArgs)
 	}
 }
 
-func parseWebhook(t *testing.T, args ...string) Webhook {
+func parseController(t *testing.T, args ...string) Controller {
 	t.Helper()
-	var w Webhook
-	fs := flag.NewFlagSet("webhook", flag.ContinueOnError)
+	var w Controller
+	fs := flag.NewFlagSet("controller", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	w.Register(fs)
 	if err := fs.Parse(args); err != nil {
@@ -401,12 +401,12 @@ func parseWebhook(t *testing.T, args ...string) Webhook {
 	return w
 }
 
-func TestWebhook(t *testing.T) {
+func TestController(t *testing.T) {
 	valid := []string{
-		"-gateway=gw.vpn.svc.cluster.local", "-dns-kubernetes=10.43.0.10,fd43::a", "-local-cidrs=10.0.0.0/8,fd42::/55",
+		"-gateway-service=gw.vpn.svc.cluster.local", "-local-cidrs=10.0.0.0/8,fd42::/55",
 		"-routed-namespaces=vpn", "-pod-cidr-ipv4=10.42.0.0/16", "-image=ghcr.io/ruakij/podexit:1.0.0",
 	}
-	r, err := parseWebhook(t, valid...).Resolve()
+	r, err := parseController(t, valid...).Resolve()
 	if err != nil || !r.Addr.Has(addr.IPv4) || r.Flags.Listen != ":8443" || r.Flags.HealthListen != ":8081" || r.Flags.TLSDir != "/etc/podexit/tls" {
 		t.Fatalf("got %+v, %v", r, err)
 	}
@@ -414,7 +414,7 @@ func TestWebhook(t *testing.T) {
 		t.Error("-deny-privileged is not on by default")
 	}
 	extra := func(a ...string) []string { return append(append([]string(nil), valid...), a...) }
-	if r, err := parseWebhook(t, extra("-deny-privileged=false")...).Resolve(); err != nil || r.Flags.DenyPrivileged {
+	if r, err := parseController(t, extra("-deny-privileged=false")...).Resolve(); err != nil || r.Flags.DenyPrivileged {
 		t.Errorf("-deny-privileged=false: %+v, %v", r, err)
 	}
 	for name, tt := range map[string]struct {
@@ -433,22 +433,68 @@ func TestWebhook(t *testing.T) {
 		"tunnel overlap":    {extra("-local-cidrs=198.18.0.0/16"), "overlaps -local-cidrs"},
 		"tunnel v6 size":    {extra("-tunnel-ipv6=fd00::/48"), "must be a /64"},
 		"both off":          {extra("-tunnel-ipv4=", "-tunnel-ipv6="), "both tunnel families are off"},
-		"no gateway":        {extra("-gateway="), "-gateway is required"},
+		"no gateway":        {extra("-gateway-service="), "-gateway-service is required"},
 	} {
-		if err := parseWebhook(t, tt.args...).Validate(); err == nil || !strings.Contains(err.Error(), tt.want) {
+		if err := parseController(t, tt.args...).Validate(); err == nil || !strings.Contains(err.Error(), tt.want) {
 			t.Errorf("%s: error = %v, want it to contain %q", name, err, tt.want)
 		}
 	}
-	if err := parseWebhook(t, extra("-listen=127.0.0.1:8443")...).Validate(); err != nil {
+	if err := parseController(t, extra("-listen=127.0.0.1:8443")...).Validate(); err != nil {
 		t.Errorf("host:port listen rejected: %v", err)
 	}
 }
 
-func TestWebhookAndGatewayAgreeOnClientArgs(t *testing.T) {
-	shared := []string{"-gateway=gw.vpn.svc.cluster.local", "-dns-kubernetes=10.43.0.10,fd43::a", "-local-cidrs=10.0.0.0/8,fd42::/55"}
+func TestControllerAndGatewayAgreeOnSharedConfig(t *testing.T) {
+	shared := []string{"-gateway-service=gw.vpn.svc.cluster.local", "-image=img:1", "-local-cidrs=10.0.0.0/8,fd42::/55", "-pod-cidr-ipv4=10.42.0.0/16"}
 	g := parseGateway(t, shared...)
-	w := parseWebhook(t, shared...)
-	if !reflect.DeepEqual(g.Args(), w.Args()) {
-		t.Errorf("gateway %v != webhook %v", g.Args(), w.Args())
+	w := parseController(t, shared...)
+	if !reflect.DeepEqual(g.Args(), w.Args()) || g.Digest("v1") != w.Digest("v1") {
+		t.Errorf("gateway %v != controller %v", g.Args(), w.Args())
+	}
+	if g.Digest("v1") == g.Digest("v2") {
+		t.Error("the digest ignores the version")
+	}
+	w2 := parseController(t, append(shared, "-tunnel-mtu=1400")...)
+	if g.Digest("v1") == w2.Digest("v1") {
+		t.Error("the digest ignores a shared flag")
+	}
+	// Flags that are not shared leave the digest alone.
+	w3 := parseController(t, append(shared, "-evict-interval=1m", "-deny-privileged=false")...)
+	if g.Digest("v1") != w3.Digest("v1") {
+		t.Error("the digest covers a controller only flag")
+	}
+}
+
+// The wire digest covers what client and gateway must agree on for the traffic and
+// nothing else, so a release or an unrelated flag leaves it alone.
+func TestWireDigest(t *testing.T) {
+	shared := []string{"-gateway-service=gw.vpn.svc.cluster.local", "-image=img:1", "-local-cidrs=10.0.0.0/8,fd42::/55", "-pod-cidr-ipv4=10.42.0.0/16"}
+	base := parseController(t, shared...).WireDigest()
+	if g := parseGateway(t, shared...).WireDigest(); g != base {
+		t.Errorf("gateway %s, controller %s", g, base)
+	}
+	for name, extra := range map[string][]string{
+		"image":   {"-image=img:2"},
+		"cidrs":   {"-local-cidrs=10.0.0.0/8"},
+		"timeout": {"-tunnel-timeout=1m"},
+		"domain":  {"-cluster-domain=example.org"},
+		"service": {"-gateway-service=other.vpn.svc.cluster.local"},
+	} {
+		if got := parseController(t, append(slices.Clone(shared), extra...)...).WireDigest(); got != base {
+			t.Errorf("%s changes the wire digest", name)
+		}
+	}
+	for name, extra := range map[string][]string{
+		"driver": {"-tunnel-driver=gue"},
+		"port":   {"-fou-port-ipv4=6000"},
+		"vni":    {"-vxlan-id=7"},
+		"mtu":    {"-tunnel-mtu=1400"},
+		"tunnel": {"-tunnel-ipv6="},
+		"pod":    {"-pod-cidr-ipv4=10.44.0.0/16", "-tunnel-ipv4=198.18.0.0/15"},
+		"outer":  {"-tunnel-outer-family=ipv6"},
+	} {
+		if got := parseController(t, append(slices.Clone(shared), extra...)...).WireDigest(); got == base {
+			t.Errorf("%s leaves the wire digest alone", name)
+		}
 	}
 }

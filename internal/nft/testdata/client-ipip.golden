@@ -6,11 +6,8 @@ table inet podexit-client {
 			"podexit6"
 		}
 	}
-	set ports {
+	set tunnel_ports {
 		type inet_service
-		elements = {
-			4790
-		}
 	}
 	set gateways4 {
 		type ipv4_addr
@@ -56,9 +53,7 @@ table inet podexit-client {
 		oifname "eth0" ip daddr @cluster4 accept
 		oifname "eth0" ip6 daddr @cluster6 accept
 		oifname "eth0" icmpv6 type { nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert } ip6 daddr @nd_dests accept
-		oifname "eth0" ip daddr @gateways4 udp dport @ports accept
 		oifname "eth0" ip daddr @gateways4 meta l4proto { 4, 41 } accept
-		oifname "eth0" ip6 daddr @gateways6 udp dport @ports accept
 		oifname "eth0" ip6 daddr @gateways6 meta l4proto { 4, 41 } accept
 	}
 	chain input {

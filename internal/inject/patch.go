@@ -4,6 +4,7 @@ package inject
 
 import (
 	"encoding/json"
+	"net/netip"
 	"strconv"
 
 	corev1 "k8s.io/api/core/v1"
@@ -28,19 +29,20 @@ type Operation struct {
 // sidecar. A sidecar that sits behind another init container, or differs from the
 // render, is moved or replaced. A dnsConfig, dnsPolicy or digest set by the pod
 // author is overwritten, as a foreign nameserver would be a leak.
-func Patch(c Config, pod *corev1.Pod, namespace string) ([]byte, error) {
-	if err := check(c, pod, namespace); err != nil {
+func Patch(c Config, pod *corev1.Pod, namespace string, clusterIPs []netip.Addr) ([]byte, error) {
+	ann, err := check(c, pod, namespace, clusterIPs)
+	if err != nil {
 		return nil, err
 	}
 	ops := []Operation{}
-	ops = append(ops, sidecarOps(c, pod)...)
+	ops = append(ops, sidecarOps(c, pod, clusterIPs, ann)...)
 	ops = append(ops, dnsOps(c, pod, namespace)...)
-	ops = append(ops, annotationOps(c, pod)...)
+	ops = append(ops, annotationOps(c, pod, clusterIPs)...)
 	return json.Marshal(ops)
 }
 
-func sidecarOps(c Config, pod *corev1.Pod) []Operation {
-	want := Container(c)
+func sidecarOps(c Config, pod *corev1.Pod, clusterIPs []netip.Addr, ann annot.Annotations) []Operation {
+	want := Container(c, clusterIPs, ann)
 	const base = "/spec/initContainers"
 	ics := pod.Spec.InitContainers
 	if len(ics) == 0 {
@@ -100,9 +102,9 @@ func dnsOps(c Config, pod *corev1.Pod, namespace string) []Operation {
 	return ops
 }
 
-func annotationOps(c Config, pod *corev1.Pod) []Operation {
+func annotationOps(c Config, pod *corev1.Pod, clusterIPs []netip.Addr) []Operation {
 	want := map[string]string{
-		annot.KeyInjected: Digest(c),
+		annot.KeyInjected: c.PodDigest(clusterIPs),
 		annot.KeyAdmitted: annot.Hash(pod.Annotations),
 	}
 	if pod.Annotations == nil {

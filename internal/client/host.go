@@ -28,6 +28,8 @@ type host interface {
 	SetupTunnel(driver string, cfg tunnel.ClientConfig, gw tunnel.Peer) (map[addr.Family]string, error)
 	// SetDefaults makes defs the only default routes.
 	SetDefaults(defs []route.TunnelDefault) error
+	// FlushConntrack deletes the conntrack entries towards and from a.
+	FlushConntrack(a netip.Addr) error
 	// Close releases the sockets.
 	Close()
 }

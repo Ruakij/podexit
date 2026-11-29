@@ -8,7 +8,7 @@ import (
 	"os"
 )
 
-// ReadyFile marks that the client has built its tunnel and passed the first echo.
+// ReadyFile marks that the client has built its tunnel and read the gateway config.
 // The startup probe is a second process, so the state lives in a file. The root
 // file system of the container is read-only, but /dev/shm is a tmpfs mount of
 // its own that stays writable. The container runtime may share it across a

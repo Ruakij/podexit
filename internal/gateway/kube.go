@@ -6,21 +6,14 @@ import (
 	"fmt"
 	"net/netip"
 	"net/url"
-	"os"
 
-	corev1 "k8s.io/api/core/v1"
 	"k8s.io/client-go/kubernetes"
-	"k8s.io/client-go/kubernetes/scheme"
-	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
-	"k8s.io/client-go/tools/record"
 	"k8s.io/klog/v2"
 
 	"github.com/Ruakij/podexit/internal/config"
 )
-
-const eventComponent = "podexit-gateway"
 
 // restConfig is the kubeconfig if one is given, the in-cluster configuration
 // otherwise.
@@ -47,7 +40,7 @@ func apiServerAddrs(host string) []netip.Addr {
 }
 
 // newSystemDeps builds the dependencies of a real gateway: the kernel parts of the
-// platform, the Kubernetes client and the webhook digest client.
+// platform and the Kubernetes client. The client only reads pods.
 func newSystemDeps(cfg *config.ResolvedGateway) (Deps, error) {
 	rc, err := restConfig(cfg.Flags.Kubeconfig)
 	if err != nil {
@@ -61,29 +54,7 @@ func newSystemDeps(cfg *config.ResolvedGateway) (Deps, error) {
 	if err != nil {
 		return Deps{}, err
 	}
-	closeSystem := deps.Close
-	fail := func(err error) (Deps, error) {
-		closeSystem()
-		return Deps{}, err
-	}
 	deps.Clientset = cs
 	deps.APIServers = apiServerAddrs(rc.Host)
-	if cfg.Flags.EvictStale {
-		ca, err := os.ReadFile(cfg.Flags.WebhookCA)
-		if err != nil {
-			return fail(fmt.Errorf("read -webhook-ca: %w", err))
-		}
-		deps.Digest, err = NewDigestFunc(cfg.Flags.WebhookURL, ca)
-		if err != nil {
-			return fail(fmt.Errorf("-webhook-ca: %w", err))
-		}
-	}
-	b := record.NewBroadcaster()
-	b.StartRecordingToSink(&typedcorev1.EventSinkImpl{Interface: cs.CoreV1().Events("")})
-	deps.Events = b.NewRecorder(scheme.Scheme, corev1.EventSource{Component: eventComponent})
-	deps.Close = func() {
-		b.Shutdown()
-		closeSystem()
-	}
 	return deps, nil
 }

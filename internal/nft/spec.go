@@ -44,7 +44,7 @@ type GatewaySpec struct {
 	// TunnelPrefixes are the tunnel prefixes of both families, the source of NAT.
 	TunnelPrefixes []netip.Prefix
 	// GatewayAddrs are the gateway tunnel addresses, where the tunnel clients reach
-	// the control server and the DNS forwarder.
+	// the DNS forwarder.
 	GatewayAddrs []netip.Addr
 
 	ControlPort uint16
@@ -53,9 +53,6 @@ type GatewaySpec struct {
 	// Port 53 is redirected there. Zero switches DNS off.
 	DNSPort uint16
 
-	// PodIPs are the pod IPs of the routed namespaces, allowed to reach the control
-	// port.
-	PodIPs []netip.Addr
 	// Peers are the pods with a tunnel. Only they may send tunnel packets.
 	Peers []Peer
 	// Forwards are inbound ports from the exit interface, vpn mode only.
@@ -126,15 +123,17 @@ type PeerPair struct{ From, To netip.Addr }
 type ClientSpec struct {
 	// PodInterface is the pod network interface, DefaultPodInterface if empty.
 	PodInterface string
-	// GatewayIPs are the gateway pod IPs.
+	// GatewayIPs are the gateway pod IPs named by the config poll. They are open
+	// for the tunnel ports and protocols and nothing else. Empty before the first
+	// poll.
 	GatewayIPs []netip.Addr
-	// ControlPort is the UDP port of the control server on the gateway pod IP.
-	ControlPort uint16
 	// TunnelPorts are the UDP ports of the tunnel driver on the gateway pod IP.
 	TunnelPorts []uint16
 	// TunnelProtocols are IP protocols of the driver (ipip: 4 and 41).
 	TunnelProtocols []uint8
 	// ClusterCIDRs are the pod and service networks reached over the pod interface.
+	// They include the cluster IPs of the gateway Service, so the config poll needs
+	// no rule of its own.
 	ClusterCIDRs []netip.Prefix
 	// TunnelDevices are the names of the tunnel devices, open for all traffic.
 	TunnelDevices []string

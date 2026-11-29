@@ -46,17 +46,10 @@ func (p *Peer) Families() []addr.Family {
 	return out
 }
 
-// Rejected is a pod that has no peer because another pod keeps its address.
-type Rejected struct {
-	Pod     *corev1.Pod
-	Key     string
-	Message string
-}
-
-// Problem is a finding about one pod that the pod author should see as an event.
+// Problem is a finding about one pod that the gateway logs.
 type Problem struct {
 	Pod *corev1.Pod
-	// Reason is the CamelCase event reason, a stable key of the finding.
+	// Reason is the CamelCase reason, a stable key of the finding.
 	Reason  string
 	Message string
 }
@@ -65,11 +58,6 @@ type Problem struct {
 type Table struct {
 	// Peers are sorted by Key.
 	Peers []*Peer
-	// Rejected maps the pod IP of a pod that lost an address to the finding.
-	Rejected map[netip.Addr]Rejected
-	// PodIPs are the pod IPs of every live pod of the routed namespaces, the sources
-	// that may reach the control port. Sorted.
-	PodIPs []netip.Addr
 
 	byPodIP  map[netip.Addr]*Peer
 	byTunnel map[netip.Addr]*Peer
@@ -99,9 +87,6 @@ func routable(p *corev1.Pod) bool {
 	return !p.Spec.HostNetwork &&
 		p.Status.Phase != corev1.PodSucceeded && p.Status.Phase != corev1.PodFailed
 }
-
-// live is routable and not on its way out.
-func live(p *corev1.Pod) bool { return routable(p) && p.DeletionTimestamp == nil }
 
 // sidecarRunning reports whether the podexit client of the pod is running.
 func sidecarRunning(p *corev1.Pod) bool {
@@ -176,7 +161,6 @@ func BuildTable(cfg addr.Config, outer addr.Family, pods []*corev1.Pod) (*Table,
 	sort.Slice(sorted, func(i, j int) bool { return podKey(sorted[i]) < podKey(sorted[j]) })
 
 	t := &Table{
-		Rejected: map[netip.Addr]Rejected{},
 		byPodIP:  map[netip.Addr]*Peer{},
 		byTunnel: map[netip.Addr]*Peer{},
 	}
@@ -191,13 +175,11 @@ func BuildTable(cfg addr.Config, outer addr.Family, pods []*corev1.Pod) (*Table,
 			continue
 		}
 		if !hasSidecar(pod) {
-			t.PodIPs = append(t.PodIPs, ip)
 			continue
 		}
 		if !ownsPeer(pod) {
 			continue
 		}
-		t.PodIPs = append(t.PodIPs, ip)
 		p, ps := newPeer(cfg, pod, ip)
 		problems = append(problems, ps...)
 		if p == nil {
@@ -207,12 +189,10 @@ func BuildTable(cfg addr.Config, outer addr.Family, pods []*corev1.Pod) (*Table,
 			Key: p.Key, Created: pod.CreationTimestamp.Time, UID: string(pod.UID),
 		}})
 	}
-	sort.Slice(t.PodIPs, func(i, j int) bool { return t.PodIPs[i].Less(t.PodIPs[j]) })
 
 	problems = append(problems, resolveCollisions(claims)...)
 	for _, c := range claims {
 		if c.lost != "" {
-			t.Rejected[c.peer.PodIP] = Rejected{Pod: c.peer.Pod, Key: c.peer.Key, Message: c.lost}
 			continue
 		}
 		p := c.peer
@@ -242,17 +222,14 @@ func newPeer(cfg addr.Config, pod *corev1.Pod, ip netip.Addr) (*Peer, []Problem)
 		if !ann.Routes(f) {
 			continue
 		}
-		a := ann.Static(f)
+		a, err := cfg.PodTunnel(ip, f, ann.Static(f))
+		if err != nil {
+			problems = append(problems, Problem{pod, "NoTunnelAddress", fmt.Sprintf("no %s tunnel address: %v", f, err)})
+			continue
+		}
 		if !a.IsValid() {
-			if f == addr.IPv4 && ip.Is6() {
-				// Without an IPv4 pod address the inner IPv4 comes from the annotation only.
-				continue
-			}
-			var err error
-			if a, err = cfg.Pod(ip, f); err != nil {
-				problems = append(problems, Problem{pod, "NoTunnelAddress", fmt.Sprintf("no %s tunnel address: %v", f, err)})
-				continue
-			}
+			// Without an IPv4 pod address the inner IPv4 comes from the annotation only.
+			continue
 		}
 		if f == addr.IPv4 {
 			p.IPv4 = a

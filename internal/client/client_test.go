@@ -5,26 +5,33 @@ package client
 import (
 	"context"
 	"errors"
+	"net"
 	"net/netip"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/Ruakij/podexit/internal/addr"
-	"github.com/Ruakij/podexit/internal/api"
 	"github.com/Ruakij/podexit/internal/config"
 	"github.com/Ruakij/podexit/internal/control"
 	"github.com/Ruakij/podexit/internal/nft"
 	"github.com/Ruakij/podexit/internal/route"
 	"github.com/Ruakij/podexit/internal/tunnel"
+	"github.com/miekg/dns"
 )
 
 var (
-	loopback = netip.MustParseAddr("127.0.0.1")
-	dnsAddr  = netip.MustParseAddr("10.43.0.10")
+	clusterIP  = netip.MustParseAddr("10.43.0.5")
+	clusterIP6 = netip.MustParseAddr("fd43::5")
+	gwPod1     = netip.MustParseAddr("10.42.0.9")
+	gwPod2     = netip.MustParseAddr("10.42.0.10")
+	gwPod6     = netip.MustParseAddr("fd42::9")
 )
+
+const testDigest = "0123456789abcdef"
 
 // recorder keeps the order of what the client, the host and the gateway did.
 type recorder struct {
@@ -71,6 +78,7 @@ type fakeHost struct {
 	confined [][]netip.Prefix
 	setups   []setupCall
 	defaults [][]route.TunnelDefault
+	flushed  []netip.Addr
 	setupErr error
 	devices  map[addr.Family]string
 }
@@ -88,9 +96,6 @@ func newFakeHost(rec *recorder) *fakeHost {
 
 func (h *fakeHost) ApplyLock(spec nft.ClientSpec) error {
 	h.rec.add("lock")
-	if len(spec.GatewayIPs) > 1 {
-		h.rec.add("lock-two-gateways")
-	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.locks = append(h.locks, spec)
@@ -134,6 +139,20 @@ func (h *fakeHost) SetDefaults(defs []route.TunnelDefault) error {
 	return nil
 }
 
+func (h *fakeHost) FlushConntrack(a netip.Addr) error {
+	h.rec.add("flush")
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.flushed = append(h.flushed, a)
+	return nil
+}
+
+func (h *fakeHost) flushedAddrs() []netip.Addr {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return slices.Clone(h.flushed)
+}
+
 func (h *fakeHost) Close() {}
 
 func (h *fakeHost) lastLock() nft.ClientSpec {
@@ -172,151 +191,88 @@ func (h *fakeHost) defaultsCount() int {
 	return len(h.defaults)
 }
 
-// fakeGateway is a gateway control server on loopback with a reply that tests change.
-type fakeGateway struct {
-	rec  *recorder
-	port uint16
-
-	mu       sync.Mutex
-	status   api.Status
-	reply    api.HelloReply
-	families []addr.Family
-	down     bool
-	// echoNonce, if set, replaces the nonce of the echo replies, like a pod that
-	// answers in the place of the gateway.
-	echoNonce string
-}
-
-func baseReply() api.HelloReply {
-	return api.HelloReply{
-		Status:  api.StatusOK,
-		Pod:     api.Addrs{IPv4: netip.MustParseAddr("198.18.1.5"), IPv6: netip.MustParseAddr("fd00:172:16::5")},
-		Gateway: api.Addrs{IPv4: netip.MustParseAddr("198.19.0.1"), IPv6: netip.MustParseAddr("fd00:172:16::1")},
-		Driver:  tunnel.FOU,
-		Ports: []api.Port{
-			{Family: addr.IPv4, Proto: "udp", Number: 5555},
-			{Family: addr.IPv6, Proto: "udp", Number: 5556},
-		},
-		Outer:          addr.IPv4,
-		Families:       []addr.Family{addr.IPv4, addr.IPv6},
-		MTU:            1400,
-		GatewayVersion: "gw-test",
-		InstanceID:     "inst-1",
-		ParamsDigest:   "digest-1",
-		Nonce:          goodNonce,
-	}
-}
-
-const (
-	goodNonce  = "00112233445566778899aabbccddeeff"
-	otherNonce = "ffeeddccbbaa99887766554433221100"
-)
-
-func newFakeGateway(t *testing.T, rec *recorder) *fakeGateway {
-	t.Helper()
-	g := &fakeGateway{rec: rec, status: api.StatusOK, reply: baseReply(), families: []addr.Family{addr.IPv4, addr.IPv6}}
-	srv, err := control.NewServer(control.ServerConfig{InstanceID: "srv", Rate: 10000, Burst: 10000}, g)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := srv.SetListen([]netip.AddrPort{netip.AddrPortFrom(loopback, 0)}); err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() { _ = srv.Run(ctx); close(done) }()
-	t.Cleanup(func() { cancel(); <-done })
-	g.port = srv.Addrs()[0].Port()
-	return g
-}
-
-func (g *fakeGateway) HandleHello(_ netip.Addr, _ *api.Hello) *api.HelloReply {
-	g.rec.add("hello")
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if g.down {
-		return nil
-	}
-	r := g.reply
-	r.Status = g.status
-	if g.status != api.StatusOK {
-		r = api.HelloReply{Status: g.status, Message: "test", InstanceID: g.reply.InstanceID}
-	}
-	return &r
-}
-
-func (g *fakeGateway) HandleEcho(_ netip.Addr, _ *api.Echo) *api.EchoReply {
-	g.rec.add("echo")
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if g.down {
-		return nil
-	}
-	nonce := g.reply.Nonce
-	if g.echoNonce != "" {
-		nonce = g.echoNonce
-	}
-	return &api.EchoReply{InstanceID: g.reply.InstanceID, ParamsDigest: g.reply.ParamsDigest, Nonce: nonce, Families: g.families}
-}
-
-func (g *fakeGateway) update(f func(g *fakeGateway)) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	f(g)
-}
-
-// harness runs the client against a fake host and a fake gateway.
+// harness runs the client against a host that records and a gateway config that
+// the tests change.
 type harness struct {
-	t       *testing.T
-	rec     *recorder
-	host    *fakeHost
-	gw      *fakeGateway
-	d       deps
-	cancel  context.CancelFunc
-	done    chan error
-	mu      sync.Mutex
-	gateway []netip.Addr
-}
+	t      *testing.T
+	rec    *recorder
+	host   *fakeHost
+	cfg    *config.ResolvedClient
+	d      deps
+	cancel context.CancelFunc
+	done   chan error
 
-func newHarness(t *testing.T) *harness {
-	t.Helper()
-	rec := &recorder{}
-	h := &harness{t: t, rec: rec, host: newFakeHost(rec), gw: newFakeGateway(t, rec), gateway: []netip.Addr{loopback}}
-	h.d = newDeps(h.host)
-	h.d.readyFile = filepath.Join(t.TempDir(), "ready")
-	h.d.controlPort = h.gw.port
-	h.d.interval = 20 * time.Millisecond
-	h.d.retryMin, h.d.retryMax = 5*time.Millisecond, 20*time.Millisecond
-	h.d.helloOpts = []control.Option{control.WithTimeout(100 * time.Millisecond), control.WithRetries(0)}
-	h.d.resolve = func(context.Context, string, []netip.Addr) ([]netip.Addr, error) {
-		rec.add("resolve")
-		h.mu.Lock()
-		defer h.mu.Unlock()
-		return slices.Clone(h.gateway), nil
-	}
-	h.d.echo = func(ctx context.Context, _, _ netip.Addr, seq uint64, nonce, instanceID string) (*api.EchoReply, error) {
-		r, err := control.Echo(ctx, netip.AddrPortFrom(loopback, h.gw.port), seq, control.WithNonce(nonce, instanceID),
-			control.WithTimeout(100*time.Millisecond), control.WithRetries(0))
-		if err != nil && ctx.Err() == nil {
-			rec.add("echo-lost")
-		}
-		return r, err
-	}
-	return h
+	mu      sync.Mutex
+	reply   control.Config
+	failing map[netip.Addr]error
+	asked   []netip.Addr
+	// silent makes the gateway tunnel address not answer DNS.
+	silent  bool
+	queried []netip.Addr
 }
 
 func testConfig() *config.ResolvedClient {
-	return &config.ResolvedClient{
-		Flags: config.Client{ClientArgs: config.ClientArgs{
-			GatewayName:     "gw.vpn.svc.cluster.local",
-			KeepaliveMisses: 2,
-		}},
-		ResolvedClientArgs: config.ResolvedClientArgs{
-			DNSKubernetes: []netip.Addr{dnsAddr},
-			LocalCIDRs:    []netip.Prefix{netip.MustParsePrefix("10.42.0.0/16")},
-		},
-		Version: "test",
+	a, err := addr.New(netip.MustParsePrefix("10.42.0.0/16"), netip.MustParsePrefix("198.18.0.0/15"), netip.MustParsePrefix("fd00:172:16::/64"))
+	if err != nil {
+		panic(err)
 	}
+	return &config.ResolvedClient{
+		Flags: config.Client{ClientArgs: config.ClientArgs{TunnelDriver: tunnel.FOU}, WireDigest: testDigest},
+		ResolvedClientArgs: config.ResolvedClientArgs{
+			LocalCIDRs:  []netip.Prefix{netip.MustParsePrefix("10.42.0.0/16"), netip.MustParsePrefix("fd42::/48")},
+			Addr:        a,
+			OuterFamily: addr.IPv4,
+			Tunnel: tunnel.Config{
+				OuterFamily: tunnel.IPv4, Families: []tunnel.Family{tunnel.IPv4, tunnel.IPv6},
+				FOUPortIPv4: 5555, FOUPortIPv6: 5556, GUEPort: 5557, VXLANPort: 4789, VXLANID: 42,
+			},
+		},
+		GatewayIPs: []netip.Addr{clusterIP, clusterIP6},
+		Families:   []addr.Family{addr.IPv4, addr.IPv6},
+		Static:     map[addr.Family]netip.Addr{},
+		Version:    "test",
+	}
+}
+
+func newHarness(t *testing.T, mod ...func(*config.ResolvedClient)) *harness {
+	t.Helper()
+	rec := &recorder{}
+	h := &harness{
+		t: t, rec: rec, host: newFakeHost(rec), cfg: testConfig(),
+		reply:   control.Config{ConfigDigest: "release-1", WireDigest: testDigest, GatewayIPs: []netip.Addr{gwPod1}},
+		failing: map[netip.Addr]error{},
+	}
+	for _, m := range mod {
+		m(h.cfg)
+	}
+	h.d = newDeps(h.host)
+	h.d.readyFile = filepath.Join(t.TempDir(), "ready")
+	h.d.interval = 20 * time.Millisecond
+	h.d.timeout = time.Hour
+	h.d.retryMin, h.d.retryMax = 5*time.Millisecond, 20*time.Millisecond
+	h.d.answers = func(_ context.Context, gw netip.Addr) error {
+		rec.add("answers")
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		h.queried = append(h.queried, gw)
+		if h.silent {
+			return errors.New("no answer")
+		}
+		return nil
+	}
+	h.d.fetch = func(_ context.Context, ip netip.Addr) (control.Config, error) {
+		rec.add("fetch")
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		h.asked = append(h.asked, ip)
+		if err := h.failing[ip]; err != nil {
+			return control.Config{}, err
+		}
+		r := h.reply
+		r.GatewayIPs = slices.Clone(r.GatewayIPs)
+		return r, nil
+	}
+	return h
 }
 
 func (h *harness) start() {
@@ -324,7 +280,7 @@ func (h *harness) start() {
 	ctx, cancel := context.WithCancel(context.Background())
 	h.cancel = cancel
 	h.done = make(chan error, 1)
-	go func() { h.done <- run(ctx, testConfig(), h.d) }()
+	go func() { h.done <- run(ctx, h.cfg, h.d) }()
 	h.t.Cleanup(func() { _ = h.stop() })
 }
 
@@ -343,10 +299,11 @@ func (h *harness) stop() error {
 
 func (h *harness) ready() bool { return probeFile(h.d.readyFile) == nil }
 
-func (h *harness) setGateways(as ...netip.Addr) {
+// set changes what the gateway answers.
+func (h *harness) set(f func(r *control.Config, failing map[netip.Addr]error)) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.gateway = as
+	f(&h.reply, h.failing)
 }
 
 func waitFor(t *testing.T, what string, cond func() bool) {
@@ -371,52 +328,69 @@ func index(t *testing.T, events []string, e string) int {
 
 func TestStartOrderAndReady(t *testing.T) {
 	h := newHarness(t)
-	// A mark of an earlier run must not make the probe pass.
-	if err := markReady(h.d.readyFile); err != nil {
-		t.Fatal(err)
-	}
-	h.gw.update(func(g *fakeGateway) { g.status = api.StatusUnknown })
 	h.start()
-	waitFor(t, "a hello", func() bool { return h.rec.count("hello") > 0 })
-	if h.ready() {
-		t.Fatal("ready before the tunnel is up, a stale mark was kept")
-	}
-	h.gw.update(func(g *fakeGateway) { g.status = api.StatusOK })
 	waitFor(t, "ready", h.ready)
-
 	ev := h.rec.snapshot()
-	if ev[0] != "lock" || ev[1] != "confine" {
-		t.Fatalf("the lock and the routes come first, got %v", ev[:2])
+	// The lock and the confinement come before the first request, the lock grows to
+	// the gateway pod and its devices before the default routes move.
+	if index(t, ev, "lock") >= index(t, ev, "confine") || index(t, ev, "confine") >= index(t, ev, "fetch") ||
+		index(t, ev, "fetch") >= index(t, ev, "setup") || index(t, ev, "setup") >= index(t, ev, "defaults") {
+		t.Errorf("order: %v", ev)
 	}
-	lock, confine, resolve := index(t, ev, "lock"), index(t, ev, "confine"), index(t, ev, "resolve")
-	hello, setup, defaults, echo := index(t, ev, "hello"), index(t, ev, "setup"), index(t, ev, "defaults"), index(t, ev, "echo")
-	if lock >= confine || confine >= resolve || resolve >= hello || hello >= setup || setup >= defaults || defaults >= echo {
-		t.Fatalf("order wrong: %v", ev)
+	// The ports are in the lock from the start, so its input chain drops foreign
+	// tunnel packets before the first poll.
+	if first := h.host.locks[0]; len(first.GatewayIPs) != 0 || !slices.Equal(first.TunnelPorts, []uint16{5555, 5556}) || len(first.TunnelDevices) != 0 {
+		t.Errorf("the first lock opens more than the cluster CIDRs: %+v", first)
 	}
-
-	h.host.mu.Lock()
-	first := h.host.locks[0]
-	h.host.mu.Unlock()
-	if len(first.GatewayIPs) != 0 || len(first.TunnelDevices) != 0 || len(first.TunnelPorts) != 0 {
-		t.Errorf("the first lock opens only the cluster, got %+v", first)
-	}
-	if !slices.Contains(first.ClusterCIDRs, netip.MustParsePrefix("10.43.0.10/32")) {
-		t.Errorf("kube-dns is missing from the first lock: %v", first.ClusterCIDRs)
+	if index(t, ev, "defaults") >= index(t, ev, "answers") {
+		t.Errorf("the tunnel is not asked before its routes exist: %v", ev)
 	}
 	last := h.host.lastLock()
-	if !slices.Equal(last.GatewayIPs, []netip.Addr{loopback}) || last.ControlPort != h.gw.port ||
-		!slices.Equal(last.TunnelPorts, []uint16{5555, 5556}) || !slices.Equal(last.TunnelDevices, []string{"podexit4", "podexit6"}) {
-		t.Errorf("final lock = %+v", last)
+	if !slices.Equal(last.GatewayIPs, []netip.Addr{gwPod1}) || !slices.Equal(last.TunnelPorts, []uint16{5555, 5556}) ||
+		!slices.Equal(last.TunnelDevices, []string{"podexit4", "podexit6"}) {
+		t.Errorf("lock = %+v", last)
 	}
-	want := []route.TunnelDefault{{Dev: "podexit4", Family: addr.IPv4}, {Dev: "podexit6", Family: addr.IPv6}}
-	if got := h.host.lastDefaults(); !slices.Equal(got, want) {
-		t.Errorf("defaults = %+v, want %+v", got, want)
+	if want := (netip.MustParsePrefix("10.43.0.5/32")); !slices.Contains(last.ClusterCIDRs, want) {
+		t.Errorf("the cluster IP of the Service is not confined as a host route: %v", last.ClusterCIDRs)
 	}
 	call := h.host.lastSetup()
-	if call.driver != tunnel.FOU || call.cfg.MTU != 1400 || call.cfg.Self.PodIP != h.host.link.IPs[addr.IPv4] ||
-		call.gw.PodIP != loopback || call.cfg.FOUPortIPv4 != 5555 || call.cfg.FOUPortIPv6 != 5556 ||
-		call.cfg.Self.IPv4 != baseReply().Pod.IPv4 || call.gw.IPv6 != baseReply().Gateway.IPv6 {
-		t.Errorf("setup = %+v", call)
+	self := call.cfg.Self
+	if self.PodIP != h.host.link.IPs[addr.IPv4] || call.gw.PodIP != gwPod1 {
+		t.Errorf("setup peers: %+v %+v", self, call.gw)
+	}
+	cfg := h.cfg
+	wantV4, err := cfg.Addr.PodTunnel(self.PodIP, addr.IPv4, netip.Addr{})
+	if err != nil || self.IPv4 != wantV4 || call.gw.IPv4 != cfg.Addr.Gateway(addr.IPv4) {
+		t.Errorf("tunnel addresses %v (derived %v, %v), gateway %v", self.IPv4, wantV4, err, call.gw.IPv4)
+	}
+}
+
+// The ready file waits for a first answer of the gateway, and a gateway that is
+// down keeps the lock and every route as it is.
+func TestNotReadyWhileTheGatewayIsDown(t *testing.T) {
+	h := newHarness(t)
+	h.set(func(_ *control.Config, f map[netip.Addr]error) {
+		f[clusterIP], f[clusterIP6] = errors.New("refused"), errors.New("refused")
+	})
+	h.start()
+	waitFor(t, "three polls", func() bool { return h.rec.count("fetch") >= 6 })
+	if h.ready() || h.host.setupCount() != 0 || h.host.defaultsCount() != 0 {
+		t.Fatal("the tunnel was built without a gateway")
+	}
+	h.set(func(_ *control.Config, f map[netip.Addr]error) { clear(f) })
+	waitFor(t, "ready", h.ready)
+}
+
+// The other family of the Service answers when one does not.
+func TestPollTriesTheNextClusterIP(t *testing.T) {
+	h := newHarness(t)
+	h.set(func(_ *control.Config, f map[netip.Addr]error) { f[clusterIP] = errors.New("refused") })
+	h.start()
+	waitFor(t, "ready", h.ready)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.asked) < 2 || h.asked[0] != clusterIP || h.asked[1] != clusterIP6 {
+		t.Errorf("asked %v", h.asked)
 	}
 }
 
@@ -430,69 +404,59 @@ func TestMTUFollowsTheOwnInterface(t *testing.T) {
 	}
 }
 
-func TestUnknownIsRetried(t *testing.T) {
-	h := newHarness(t)
-	h.gw.update(func(g *fakeGateway) { g.status = api.StatusUnknown })
+func TestTunnelMTUCapsTheInterfaceMTU(t *testing.T) {
+	h := newHarness(t, func(c *config.ResolvedClient) { c.Flags.TunnelMTU = 1300 })
 	h.start()
-	waitFor(t, "three hellos", func() bool { return h.rec.count("hello") >= 3 })
-	if h.ready() || h.host.setupCount() != 0 {
-		t.Fatal("the tunnel was built for an unknown pod")
-	}
-	h.gw.update(func(g *fakeGateway) { g.status = api.StatusOK })
 	waitFor(t, "ready", h.ready)
-}
-
-func TestCollisionAndStaleStayLocked(t *testing.T) {
-	for _, st := range []api.Status{api.StatusCollision, api.StatusStale} {
-		t.Run(string(st), func(t *testing.T) {
-			h := newHarness(t)
-			h.gw.update(func(g *fakeGateway) { g.status = st })
-			h.start()
-			waitFor(t, "three hellos", func() bool { return h.rec.count("hello") >= 3 })
-			if h.ready() || h.host.setupCount() != 0 || h.host.defaultsCount() != 0 {
-				t.Fatal("a pod without a tunnel got a tunnel or the ready mark")
-			}
-			if len(h.host.lastLock().TunnelDevices) != 0 {
-				t.Fatal("the lock opened a tunnel device")
-			}
-			// The gateway lets go of the address, the pod gets it.
-			h.gw.update(func(g *fakeGateway) { g.status = api.StatusOK })
-			waitFor(t, "ready", h.ready)
-		})
+	if got := h.host.lastSetup().cfg.MTU; got != 1300 {
+		t.Errorf("MTU = %d, want the cap 1300", got)
 	}
 }
 
-func TestWithdrawnFamilyGetsNoDefaultRoute(t *testing.T) {
-	h := newHarness(t)
-	h.gw.update(func(g *fakeGateway) {
-		g.reply.Families = []addr.Family{addr.IPv4}
-		g.reply.Pod.IPv6, g.reply.Gateway.IPv6 = netip.Addr{}, netip.Addr{}
-		g.reply.Ports = g.reply.Ports[:1]
-		g.families = []addr.Family{addr.IPv4}
-	})
+// IPv6 needs 1280, so a smaller tunnel carries IPv4 only and IPv6 ends at the lock.
+func TestSmallMTUDropsIPv6(t *testing.T) {
+	h := newHarness(t, func(c *config.ResolvedClient) { c.Flags.TunnelMTU = 1000 })
 	h.start()
 	waitFor(t, "ready", h.ready)
-	if got, want := h.host.lastDefaults(), []route.TunnelDefault{{Dev: "podexit4", Family: addr.IPv4}}; !slices.Equal(got, want) {
-		t.Errorf("defaults = %+v, want %+v", got, want)
+	if got := h.host.lastSetup().cfg.Families; !slices.Equal(got, []tunnel.Family{tunnel.IPv4}) {
+		t.Errorf("families = %v", got)
 	}
-	if c := h.host.lastSetup(); c.cfg.Self.IPv6.IsValid() || !slices.Equal(c.cfg.Families, []addr.Family{addr.IPv4}) {
-		t.Errorf("setup = %+v", c)
+	if got := h.host.lastDefaults(); len(got) != 1 || got[0].Family != addr.IPv4 {
+		t.Errorf("defaults = %+v", got)
+	}
+}
+
+// A pod that routes IPv4 only builds no IPv6 device and no IPv6 default route.
+func TestFamiliesOfThePod(t *testing.T) {
+	h := newHarness(t, func(c *config.ResolvedClient) { c.Families = []addr.Family{addr.IPv4} })
+	h.start()
+	waitFor(t, "ready", h.ready)
+	if got := h.host.lastDefaults(); len(got) != 1 || got[0].Family != addr.IPv4 {
+		t.Errorf("defaults = %+v", got)
+	}
+	if got := h.host.lastLock().TunnelDevices; !slices.Equal(got, []string{"podexit4"}) {
+		t.Errorf("devices = %v", got)
+	}
+}
+
+func TestStaticAddress(t *testing.T) {
+	static := netip.MustParseAddr("198.19.0.77")
+	h := newHarness(t, func(c *config.ResolvedClient) { c.Static[addr.IPv4] = static })
+	h.start()
+	waitFor(t, "ready", h.ready)
+	if got := h.host.lastSetup().cfg.Self.IPv4; got != static {
+		t.Errorf("IPv4 tunnel address = %v, want the static %v", got, static)
 	}
 }
 
 func TestVXLANRoutesViaTheGatewayOnLink(t *testing.T) {
-	h := newHarness(t)
+	h := newHarness(t, func(c *config.ResolvedClient) { c.Flags.TunnelDriver = tunnel.VXLAN })
 	h.host.devices = map[addr.Family]string{addr.IPv4: "podexit", addr.IPv6: "podexit"}
-	h.gw.update(func(g *fakeGateway) {
-		g.reply.Driver = tunnel.VXLAN
-		g.reply.Ports = []api.Port{{Proto: "udp", Number: 4789}}
-	})
 	h.start()
 	waitFor(t, "ready", h.ready)
-	r := baseReply()
 	want := []route.TunnelDefault{
-		{Dev: "podexit", Family: addr.IPv4, Gw: r.Gateway.IPv4},
-		{Dev: "podexit", Family: addr.IPv6, Gw: r.Gateway.IPv6},
+		{Dev: "podexit", Family: addr.IPv4, Gw: h.cfg.Addr.Gateway(addr.IPv4)},
+		{Dev: "podexit", Family: addr.IPv6, Gw: h.cfg.Addr.Gateway(addr.IPv6)},
 	}
 	if got := h.host.lastDefaults(); !slices.Equal(got, want) {
 		t.Errorf("defaults = %+v, want %+v", got, want)
@@ -503,11 +467,7 @@ func TestVXLANRoutesViaTheGatewayOnLink(t *testing.T) {
 }
 
 func TestIPIPOpensTheProtocols(t *testing.T) {
-	h := newHarness(t)
-	h.gw.update(func(g *fakeGateway) {
-		g.reply.Driver = tunnel.IPIP
-		g.reply.Ports = nil
-	})
+	h := newHarness(t, func(c *config.ResolvedClient) { c.Flags.TunnelDriver = tunnel.IPIP })
 	h.start()
 	waitFor(t, "ready", h.ready)
 	got := h.host.lastLock()
@@ -516,189 +476,101 @@ func TestIPIPOpensTheProtocols(t *testing.T) {
 	}
 }
 
-// The lock carries the tunnel ports of the reply before the driver binds them, on
-// the first build and on a reconfigure alike.
+// The lock carries the tunnel ports before the driver binds them.
 func TestLockOpensThePortsBeforeTheDriverBinds(t *testing.T) {
 	h := newHarness(t)
 	h.start()
 	waitFor(t, "ready", h.ready)
-	n := h.host.setupCount()
-	h.gw.update(func(g *fakeGateway) {
-		g.reply.InstanceID, g.reply.ParamsDigest = "inst-2", "digest-2"
-		g.reply.Ports = []api.Port{{Family: addr.IPv4, Proto: "udp", Number: 6001}, {Family: addr.IPv6, Proto: "udp", Number: 6002}}
-	})
-	waitFor(t, "a second setup", func() bool { return h.host.setupCount() > n })
-
 	h.host.mu.Lock()
 	defer h.host.mu.Unlock()
-	if first := h.host.setups[0]; first.lock == nil || !slices.Equal(first.lock.TunnelPorts, []uint16{5555, 5556}) {
+	if first := h.host.setups[0]; first.lock == nil || !slices.Equal(first.lock.TunnelPorts, []uint16{5555, 5556}) ||
+		!slices.Equal(first.lock.GatewayIPs, []netip.Addr{gwPod1}) {
 		t.Errorf("lock at the first setup: %+v", first.lock)
 	}
-	if again := h.host.setups[n]; again.lock == nil || !slices.Equal(again.lock.TunnelPorts, []uint16{6001, 6002}) {
-		t.Errorf("lock at the setup after the change: %+v", again.lock)
-	}
 }
 
-func TestChangedReplyReconfigures(t *testing.T) {
+// A gateway without an address of the outer family cannot be reached, so the client
+// keeps asking until it has one.
+func TestGatewayNeedsTheOuterFamily(t *testing.T) {
+	h := newHarness(t)
+	h.set(func(r *control.Config, _ map[netip.Addr]error) { r.GatewayIPs = []netip.Addr{gwPod6} })
+	h.start()
+	waitFor(t, "two polls", func() bool { return h.rec.count("fetch") >= 2 })
+	if h.ready() || h.host.setupCount() != 0 {
+		t.Fatal("the tunnel was built towards a gateway of the other family")
+	}
+	h.set(func(r *control.Config, _ map[netip.Addr]error) { r.GatewayIPs = []netip.Addr{gwPod6, gwPod1} })
+	waitFor(t, "ready", h.ready)
+}
+
+// A new set of gateway pod IPs retargets the tunnel and the lock, the same set
+// does not.
+func TestGatewayIPChangeRetargets(t *testing.T) {
 	h := newHarness(t)
 	h.start()
 	waitFor(t, "ready", h.ready)
-	n := h.host.setupCount()
-
-	// A new agent instance with another MTU, without IPv6.
-	h.gw.update(func(g *fakeGateway) {
-		g.reply.InstanceID, g.reply.ParamsDigest = "inst-2", "digest-2"
-		g.reply.MTU = 1300
-		g.reply.Families = []addr.Family{addr.IPv4}
-		g.reply.Pod.IPv6, g.reply.Gateway.IPv6 = netip.Addr{}, netip.Addr{}
-		g.reply.Ports = g.reply.Ports[:1]
-		g.families = []addr.Family{addr.IPv4}
-	})
-	waitFor(t, "a second setup", func() bool { return h.host.setupCount() > n })
-	waitFor(t, "echo of the new instance", func() bool {
-		return slices.Equal(h.host.lastDefaults(), []route.TunnelDefault{{Dev: "podexit4", Family: addr.IPv4}})
-	})
-	c := h.host.lastSetup()
-	if c.cfg.MTU != 1300 || !slices.Equal(c.cfg.Families, []addr.Family{addr.IPv4}) {
-		t.Errorf("setup after the change = %+v", c)
+	time.Sleep(100 * time.Millisecond)
+	if n := h.host.setupCount(); n != 1 {
+		t.Fatalf("%d setups for an unchanged gateway", n)
 	}
-	if got := h.host.lastLock(); !slices.Equal(got.TunnelDevices, []string{"podexit4"}) || !slices.Equal(got.TunnelPorts, []uint16{5555}) {
-		t.Errorf("lock after the change = %+v", got)
+	h.set(func(r *control.Config, _ map[netip.Addr]error) { r.GatewayIPs = []netip.Addr{gwPod2} })
+	waitFor(t, "a second setup", func() bool { return h.host.setupCount() == 2 })
+	if got := h.host.lastSetup().gw.PodIP; got != gwPod2 {
+		t.Errorf("remote = %v, want %v", got, gwPod2)
 	}
-	// The keepalive settles on the new instance, so no further rebuild follows.
-	m := h.host.setupCount()
-	e := h.rec.count("echo")
-	waitFor(t, "more echos", func() bool { return h.rec.count("echo") > e+3 })
-	if h.host.setupCount() != m {
-		t.Error("the client keeps rebuilding the tunnel")
+	if got := h.host.lastLock().GatewayIPs; !slices.Equal(got, []netip.Addr{gwPod2}) {
+		t.Errorf("lock gateways = %v, want only the new pod", got)
 	}
-}
-
-// echoesBeforeHello waits for the first hello after the events from index
-// start and returns the echoes the client counted as lost until then.
-func lostEchoesBeforeHello(t *testing.T, rec *recorder, start int) int {
-	t.Helper()
-	var echoes int
-	waitFor(t, "a new hello", func() bool {
-		echoes = 0
-		for _, e := range rec.snapshot()[start:] {
-			switch e {
-			case "hello":
-				return true
-			case "echo-lost":
-				echoes++
-			}
-		}
-		return false
-	})
-	return echoes
-}
-
-// An echo reply of the same instance with another nonce is no answer: the pod
-// that sends it took over the gateway address and never saw the hello reply. It
-// counts as a lost echo, so the client says hello again only after the
-// keepalive misses.
-func TestEchoWithAnotherNonceCountsAsLost(t *testing.T) {
-	h := newHarness(t)
-	h.start()
-	waitFor(t, "ready", h.ready)
-	start := len(h.rec.snapshot())
-	h.gw.update(func(g *fakeGateway) { g.echoNonce = otherNonce })
-	if n := lostEchoesBeforeHello(t, h.rec, start); n != 2 {
-		t.Errorf("%d lost echoes before the new hello, want the 2 misses", n)
-	}
-}
-
-// A restarted gateway has a new key, so its echo reply carries another nonce and
-// another instance ID. The instance change makes the client say hello at once,
-// without waiting for the misses.
-func TestRestartedGatewayTriggersHelloAtOnce(t *testing.T) {
-	h := newHarness(t)
-	h.start()
-	waitFor(t, "ready", h.ready)
-	start := len(h.rec.snapshot())
-	h.gw.update(func(g *fakeGateway) {
-		g.reply.InstanceID = "inst-2"
-		g.reply.Nonce = otherNonce
-	})
-	if n := lostEchoesBeforeHello(t, h.rec, start); n != 0 {
-		t.Errorf("%d lost echoes before the new hello, want none", n)
-	}
-}
-
-func TestFamilyWithdrawalInEchoTriggersHello(t *testing.T) {
-	h := newHarness(t)
-	h.start()
-	waitFor(t, "ready", h.ready)
-	hellos := h.rec.count("hello")
-	h.gw.update(func(g *fakeGateway) { g.families = []addr.Family{addr.IPv4} })
-	waitFor(t, "a new hello", func() bool { return h.rec.count("hello") > hellos })
-}
-
-func TestGatewayDownKeepsLockAndRoutes(t *testing.T) {
-	h := newHarness(t)
-	h.start()
-	waitFor(t, "ready", h.ready)
-	locks, defaults, setups := h.host.lockCount(), h.host.defaultsCount(), h.host.setupCount()
-
-	h.gw.update(func(g *fakeGateway) { g.down = true })
-	hellos := h.rec.count("hello")
-	waitFor(t, "hellos into the void", func() bool { return h.rec.count("hello") >= hellos+3 })
 	if !h.ready() {
-		t.Error("the ready mark of a running pod went away")
+		t.Error("the client is not ready after a retarget")
 	}
-	if h.host.lockCount() != locks || h.host.defaultsCount() != defaults || h.host.setupCount() != setups {
-		t.Error("lock, routes or tunnel changed while the gateway was down")
-	}
-
-	h.gw.update(func(g *fakeGateway) { g.down = false })
-	waitFor(t, "the tunnel rebuilt", func() bool { return h.host.setupCount() > setups })
-	e := h.rec.count("echo")
-	waitFor(t, "keepalive again", func() bool { return h.rec.count("echo") > e+3 })
 }
 
-func TestGatewayAddressChangeFollowsInTheLock(t *testing.T) {
+// The order of the addresses in the answer does not retarget.
+func TestAddressOrderDoesNotRetarget(t *testing.T) {
+	h := newHarness(t)
+	h.set(func(r *control.Config, _ map[netip.Addr]error) { r.GatewayIPs = []netip.Addr{gwPod1, gwPod6} })
+	h.start()
+	waitFor(t, "ready", h.ready)
+	h.set(func(r *control.Config, _ map[netip.Addr]error) { r.GatewayIPs = []netip.Addr{gwPod6, gwPod1} })
+	n := h.rec.count("fetch")
+	waitFor(t, "more polls", func() bool { return h.rec.count("fetch") >= n+3 })
+	if got := h.host.setupCount(); got != 1 {
+		t.Errorf("%d setups, want 1", got)
+	}
+}
+
+// A failed poll keeps the tunnel, the lock and the ready file.
+func TestFailedPollKeepsState(t *testing.T) {
 	h := newHarness(t)
 	h.start()
 	waitFor(t, "ready", h.ready)
-	other := netip.MustParseAddr("127.0.0.2")
-	h.setGateways(loopback, other)
-	h.gw.update(func(g *fakeGateway) { g.reply.InstanceID = "inst-2" })
-	waitFor(t, "the new address in the lock", func() bool {
-		return slices.Contains(h.host.lastLock().GatewayIPs, other)
+	locks, defs := h.host.lockCount(), h.host.defaultsCount()
+	h.set(func(_ *control.Config, f map[netip.Addr]error) {
+		f[clusterIP], f[clusterIP6] = errors.New("refused"), errors.New("refused")
 	})
-	// The lock with both addresses precedes the hello that follows the lookup.
-	var ev []string
-	waitFor(t, "the hello after the lock", func() bool {
-		ev = h.rec.snapshot()
-		i := slices.Index(ev, "lock-two-gateways")
-		return i >= 0 && i+1 < len(ev)
-	})
-	i := index(t, ev, "lock-two-gateways")
-	if ev[i-1] != "lock" || ev[i+1] != "hello" {
-		t.Errorf("events around the lock: %v", ev[i-2:i+2])
+	n := h.rec.count("fetch")
+	waitFor(t, "failed polls", func() bool { return h.rec.count("fetch") >= n+6 })
+	if h.host.setupCount() != 1 || h.host.lockCount() != locks || h.host.defaultsCount() != defs || !h.ready() {
+		t.Errorf("state changed: %d setups, %d locks, %d defaults, ready %v", h.host.setupCount(), h.host.lockCount(), h.host.defaultsCount(), h.ready())
 	}
-	waitFor(t, "the tunnel rebuilt", func() bool { return h.host.setupCount() >= 2 })
 }
 
 func TestSetupFailureIsFatalAndKeepsTheLock(t *testing.T) {
 	h := newHarness(t)
-	h.host.setupErr = errors.New("module fou missing")
+	h.host.setupErr = errors.New("no fou module")
 	h.start()
 	select {
 	case err := <-h.done:
 		h.done <- err
-		if err == nil {
-			t.Fatal("run returned nil")
+		if err == nil || !strings.Contains(err.Error(), "no fou module") {
+			t.Fatalf("run returned %v", err)
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("run did not fail")
+		t.Fatal("the client kept retrying a failure that cannot heal")
 	}
-	if h.ready() {
-		t.Error("ready after a failed setup")
-	}
-	if h.host.lockCount() == 0 {
-		t.Error("no lock")
+	if h.ready() || h.host.lockCount() == 0 {
+		t.Errorf("ready %v, locks %d", h.ready(), h.host.lockCount())
 	}
 }
 
@@ -707,54 +579,294 @@ func TestShutdownReturnsNil(t *testing.T) {
 	h.start()
 	waitFor(t, "ready", h.ready)
 	if err := h.stop(); err != nil {
-		t.Fatalf("run = %v", err)
+		t.Errorf("run returned %v on shutdown", err)
 	}
 }
 
 func TestShutdownWhileWaitingForTheGateway(t *testing.T) {
 	h := newHarness(t)
-	h.gw.update(func(g *fakeGateway) { g.down = true })
+	h.set(func(_ *control.Config, f map[netip.Addr]error) {
+		f[clusterIP], f[clusterIP6] = errors.New("refused"), errors.New("refused")
+	})
 	h.start()
-	waitFor(t, "a hello", func() bool { return h.rec.count("hello") > 0 })
+	waitFor(t, "a poll", func() bool { return h.rec.count("fetch") >= 2 })
 	if err := h.stop(); err != nil {
-		t.Fatalf("run = %v", err)
-	}
-	if h.ready() {
-		t.Error("ready")
+		t.Errorf("run returned %v on shutdown", err)
 	}
 }
 
-func TestTunnelConfig(t *testing.T) {
-	r := baseReply()
-	cfg, err := tunnelConfig(&r)
-	if err != nil || cfg.FOUPortIPv4 != 5555 || cfg.FOUPortIPv6 != 5556 || cfg.OuterFamily != addr.IPv4 {
-		t.Fatalf("fou: %+v %v", cfg, err)
+func (h *harness) lastQueried() []netip.Addr {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return slices.Clone(h.queried)
+}
+
+func (h *harness) setSilent(v bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.silent = v
+}
+
+// A gateway that does not answer through the tunnel is not ready, whatever the
+// config poll says: the answer is the proof that the gateway has the peer.
+func TestNotReadyUntilTheTunnelAnswers(t *testing.T) {
+	h := newHarness(t)
+	h.setSilent(true)
+	h.start()
+	waitFor(t, "three queries", func() bool { return h.rec.count("answers") >= 3 })
+	if h.ready() {
+		t.Fatal("ready without a DNS answer through the tunnel")
 	}
-	r.Ports = r.Ports[:1]
-	if _, err := tunnelConfig(&r); err == nil {
-		t.Error("fou without the IPv6 port for an IPv6 family")
+	if h.host.setupCount() != 1 {
+		t.Errorf("%d setups while waiting, want the one tunnel", h.host.setupCount())
 	}
-	v := baseReply()
-	v.Driver, v.Ports = tunnel.VXLAN, []api.Port{{Proto: "udp", Number: 4790}}
-	if cfg, err := tunnelConfig(&v); err != nil || cfg.VXLANPort != 4790 || cfg.VXLANID != tunnel.DefaultVXLANID {
-		t.Errorf("vxlan default VNI: %+v %v", cfg, err)
+	for _, gw := range h.lastQueried() {
+		if gw != h.cfg.Addr.Gateway(addr.IPv4) && gw != h.cfg.Addr.Gateway(addr.IPv6) {
+			t.Fatalf("queried %v, not a gateway tunnel address", gw)
+		}
 	}
-	v.VXLANID = 77
-	if cfg, err := tunnelConfig(&v); err != nil || cfg.VXLANID != 77 {
-		t.Errorf("vxlan VNI from the reply: %+v %v", cfg, err)
+	h.setSilent(false)
+	waitFor(t, "ready", h.ready)
+}
+
+// After a retarget the new gateway has to answer before the client marks itself
+// ready again, which a closed tunnel removed.
+func TestAnswerIsNeededAfterTheTunnelClosed(t *testing.T) {
+	h := newHarness(t)
+	h.d.timeout = 60 * time.Millisecond
+	h.start()
+	waitFor(t, "ready", h.ready)
+	h.set(func(_ *control.Config, f map[netip.Addr]error) {
+		f[clusterIP], f[clusterIP6] = errors.New("refused"), errors.New("refused")
+	})
+	waitFor(t, "not ready", func() bool { return !h.ready() })
+	h.setSilent(true)
+	h.set(func(_ *control.Config, f map[netip.Addr]error) { clear(f) })
+	waitFor(t, "the tunnel rebuilt", func() bool { return h.host.setupCount() == 2 })
+	n := h.rec.count("answers")
+	waitFor(t, "queries", func() bool { return h.rec.count("answers") >= n+3 })
+	if h.ready() {
+		t.Fatal("ready again without an answer")
 	}
-	g := baseReply()
-	g.Driver, g.Ports = tunnel.GUE, []api.Port{{Proto: "udp", Number: 5557}}
-	if cfg, err := tunnelConfig(&g); err != nil || cfg.GUEPort != 5557 {
-		t.Errorf("gue: %+v %v", cfg, err)
+	h.setSilent(false)
+	waitFor(t, "ready", h.ready)
+}
+
+// An answer of a gateway with another wireDigest changes nothing, another
+// configDigest (a release or an image) does not matter.
+func TestWireDigestMismatchIsRefused(t *testing.T) {
+	h := newHarness(t)
+	h.set(func(r *control.Config, _ map[netip.Addr]error) { r.WireDigest = "ffffffffffffffff" })
+	h.start()
+	waitFor(t, "three polls", func() bool { return h.rec.count("fetch") >= 6 })
+	if h.ready() || h.host.setupCount() != 0 {
+		t.Fatal("the tunnel was built towards a gateway of another configuration")
 	}
-	g.Ports = nil
-	if _, err := tunnelConfig(&g); err == nil {
-		t.Error("gue without a port")
+	h.set(func(r *control.Config, _ map[netip.Addr]error) { r.WireDigest = testDigest })
+	waitFor(t, "ready", h.ready)
+
+	h.set(func(r *control.Config, _ map[netip.Addr]error) {
+		r.WireDigest, r.GatewayIPs = "ffffffffffffffff", []netip.Addr{gwPod2}
+	})
+	n := h.rec.count("fetch")
+	waitFor(t, "polls", func() bool { return h.rec.count("fetch") >= n+4 })
+	if got := h.host.lastLock().GatewayIPs; h.host.setupCount() != 1 || !slices.Equal(got, []netip.Addr{gwPod1}) {
+		t.Errorf("state changed by a refused answer: %d setups, lock gateways %v", h.host.setupCount(), got)
 	}
-	i := baseReply()
-	i.Driver, i.Ports = tunnel.IPIP, nil
-	if _, err := tunnelConfig(&i); err != nil {
-		t.Errorf("ipip: %v", err)
+}
+
+// A gateway of another release or image, with the same wire format, keeps serving
+// the sidecar.
+func TestOtherConfigDigestIsAccepted(t *testing.T) {
+	h := newHarness(t)
+	h.start()
+	waitFor(t, "ready", h.ready)
+	h.set(func(r *control.Config, _ map[netip.Addr]error) {
+		r.ConfigDigest, r.GatewayIPs = "release-2", []netip.Addr{gwPod2}
+	})
+	waitFor(t, "the retarget", func() bool {
+		return slices.Equal(h.host.lastLock().GatewayIPs, []netip.Addr{gwPod2})
+	})
+	if !h.ready() {
+		t.Error("not ready after the retarget to a gateway of another release")
+	}
+}
+
+// The gateway IP of the other family is never used, so it does not have to lie
+// inside the local CIDRs, and the lock never names it.
+func TestOtherFamilyOutsideTheCIDRsIsIgnored(t *testing.T) {
+	h := newHarness(t)
+	h.set(func(r *control.Config, _ map[netip.Addr]error) {
+		r.GatewayIPs = []netip.Addr{gwPod1, netip.MustParseAddr("2001:db8::1")}
+	})
+	h.start()
+	waitFor(t, "ready", h.ready)
+	h.host.mu.Lock()
+	defer h.host.mu.Unlock()
+	for _, l := range h.host.locks {
+		if slices.Contains(l.GatewayIPs, netip.MustParseAddr("2001:db8::1")) {
+			t.Fatalf("the lock opened for the other family: %v", l.GatewayIPs)
+		}
+	}
+	if got := h.host.locks[len(h.host.locks)-1].GatewayIPs; !slices.Equal(got, []netip.Addr{gwPod1}) {
+		t.Errorf("lock gateways %v", got)
+	}
+}
+
+// Gateway IPs of the outer family outside the local CIDRs and more than one per
+// family never reach the lock.
+func TestUnboundedGatewayIPsAreRefused(t *testing.T) {
+	outside := netip.MustParseAddr("192.0.2.9")
+	for name, ips := range map[string][]netip.Addr{
+		"outside the local CIDRs": {outside},
+		"outer one outside":       {outside, gwPod6},
+		"one inside, one outside": {gwPod1, outside},
+		"two of one family":       {gwPod1, gwPod2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			h.set(func(r *control.Config, _ map[netip.Addr]error) { r.GatewayIPs = ips })
+			h.start()
+			waitFor(t, "three polls", func() bool { return h.rec.count("fetch") >= 6 })
+			if h.ready() || h.host.setupCount() != 0 {
+				t.Fatal("the tunnel was built towards an unbounded answer")
+			}
+			for _, l := range h.host.locks {
+				if len(l.GatewayIPs) != 0 {
+					t.Fatalf("the lock opened for %v", l.GatewayIPs)
+				}
+			}
+		})
+	}
+}
+
+// When no poll succeeded for the timeout the gateway set is empty and the default routes are
+// gone, and the first answer opens the tunnel again.
+func TestTunnelClosesAfterFailedPolls(t *testing.T) {
+	h := newHarness(t)
+	h.d.timeout = 60 * time.Millisecond
+	h.start()
+	waitFor(t, "ready", h.ready)
+	h.set(func(_ *control.Config, f map[netip.Addr]error) {
+		f[clusterIP], f[clusterIP6] = errors.New("refused"), errors.New("refused")
+	})
+	waitFor(t, "not ready", func() bool { return !h.ready() })
+	// The ports stay, so the input chain drops foreign tunnel packets while closed.
+	if got := h.host.lastLock(); len(got.GatewayIPs) != 0 || !slices.Equal(got.TunnelPorts, []uint16{5555, 5556}) {
+		t.Errorf("the closed lock: %+v", got)
+	}
+	if got := h.host.lastDefaults(); len(got) != 0 {
+		t.Errorf("default routes %v stay while closed", got)
+	}
+	if got := h.host.flushedAddrs(); !slices.Equal(got, []netip.Addr{gwPod1}) {
+		t.Errorf("flushed %v, want the gateway pod", got)
+	}
+	h.set(func(_ *control.Config, f map[netip.Addr]error) { clear(f) })
+	waitFor(t, "ready", h.ready)
+	if got := h.host.lastLock().GatewayIPs; !slices.Equal(got, []netip.Addr{gwPod1}) {
+		t.Errorf("lock gateways %v after the recovery", got)
+	}
+	if got := h.host.lastDefaults(); len(got) == 0 {
+		t.Error("no default routes after the recovery")
+	}
+}
+
+// A tunnel that came back but is not proven yet is closed again by failed polls.
+func TestClosesAgainAfterAReopenWithoutAnswer(t *testing.T) {
+	h := newHarness(t)
+	h.d.timeout = 60 * time.Millisecond
+	h.start()
+	waitFor(t, "ready", h.ready)
+	failAll := func(_ *control.Config, f map[netip.Addr]error) {
+		f[clusterIP], f[clusterIP6] = errors.New("refused"), errors.New("refused")
+	}
+	h.set(failAll)
+	waitFor(t, "closed", func() bool { return len(h.host.lastLock().GatewayIPs) == 0 })
+
+	// The gateway is back, the tunnel is rebuilt, but the DNS stays silent.
+	h.setSilent(true)
+	h.set(func(_ *control.Config, f map[netip.Addr]error) { clear(f) })
+	waitFor(t, "reopened", func() bool { return len(h.host.lastLock().GatewayIPs) != 0 })
+	if h.ready() {
+		t.Fatal("ready without an answer")
+	}
+	flushes := len(h.host.flushedAddrs())
+	h.set(failAll)
+	waitFor(t, "closed again", func() bool {
+		return len(h.host.lastLock().GatewayIPs) == 0 && len(h.host.lastDefaults()) == 0 && len(h.host.flushedAddrs()) > flushes
+	})
+}
+
+// Failed polls within the timeout keep the tunnel.
+func TestFailedPollsWithinTheTimeoutKeepTheTunnel(t *testing.T) {
+	h := newHarness(t)
+	h.start()
+	waitFor(t, "ready", h.ready)
+	h.set(func(_ *control.Config, f map[netip.Addr]error) {
+		f[clusterIP], f[clusterIP6] = errors.New("refused"), errors.New("refused")
+	})
+	n := h.rec.count("fetch")
+	waitFor(t, "polls", func() bool { return h.rec.count("fetch") >= n+6 })
+	if !h.ready() || len(h.host.flushedAddrs()) != 0 {
+		t.Error("the tunnel closed early")
+	}
+}
+
+// A retarget drops the conntrack entries of the old gateway pod.
+func TestRetargetFlushesTheOldGateway(t *testing.T) {
+	h := newHarness(t)
+	h.start()
+	waitFor(t, "ready", h.ready)
+	h.set(func(r *control.Config, _ map[netip.Addr]error) { r.GatewayIPs = []netip.Addr{gwPod2} })
+	waitFor(t, "a flush", func() bool { return len(h.host.flushedAddrs()) > 0 })
+	if got := h.host.flushedAddrs(); !slices.Equal(got, []netip.Addr{gwPod1}) {
+		t.Errorf("flushed %v, want only the old gateway pod", got)
+	}
+}
+
+// serveDNS answers every query on a loopback UDP port with h and returns the
+// address and a channel of the queried names.
+func serveDNS(t *testing.T, h func(m *dns.Msg) *dns.Msg) (string, <-chan string) {
+	t.Helper()
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := make(chan string, 4)
+	srv := &dns.Server{PacketConn: pc, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
+		names <- r.Question[0].Name + dns.TypeToString[r.Question[0].Qtype]
+		_ = w.WriteMsg(h(r))
+	})}
+	go func() { _ = srv.ActivateAndServe() }()
+	t.Cleanup(func() { _ = srv.Shutdown() })
+	return pc.LocalAddr().String(), names
+}
+
+// The proof asks for the PTR of the gateway tunnel address, which the gateway
+// answers itself, and accepts only a NOERROR answer.
+func TestDNSProofAsksTheLocalPTR(t *testing.T) {
+	gw := netip.MustParseAddr("198.19.0.1")
+	for name, tc := range map[string]struct {
+		rcode int
+		ok    bool
+	}{
+		"answered":    {dns.RcodeSuccess, true},
+		"servfail":    {dns.RcodeServerFailure, false},
+		"nonexistent": {dns.RcodeNameError, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server, names := serveDNS(t, func(r *dns.Msg) *dns.Msg {
+				m := new(dns.Msg)
+				m.SetRcode(r, tc.rcode)
+				return m
+			})
+			err := dnsPTR(t.Context(), server, gw)
+			if (err == nil) != tc.ok {
+				t.Errorf("dnsPTR = %v, want ok %v", err, tc.ok)
+			}
+			if got := <-names; got != "1.0.19.198.in-addr.arpa.PTR" {
+				t.Errorf("queried %q", got)
+			}
+		})
 	}
 }

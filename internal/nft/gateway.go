@@ -31,7 +31,6 @@ const (
 	setTunnelIfs   = "tunnel_ifs"
 	setTunnelSrc   = "tunnel_src" // + family digit: iifname . saddr pairs of the L3 drivers
 	setPeers       = "peers"
-	setPodIPs      = "pod_ips"
 	setTunnelPorts = "tunnel_ports"
 	setVXLANSrc    = "vxlan_src" // + family digit: outer saddr . inner saddr pairs
 	setLocal       = "local"     // + family digit
@@ -254,14 +253,7 @@ func (g *gateway) buildSets() error {
 			}
 		}
 	}
-	var podIPs []entry
-	for _, a := range s.PodIPs {
-		podIPs = append(podIPs, entry{key: []val{vAddr(a)}})
-	}
 	if err := add(buildSet(setPeers, []KeyType{outer}, "", peers)); err != nil {
-		return err
-	}
-	if err := add(buildSet(setPodIPs, []KeyType{outer}, "", podIPs)); err != nil {
 		return err
 	}
 	if g.usesPorts() {
@@ -531,9 +523,11 @@ func (g *gateway) input() Chain {
 	if g.s.HealthPort != 0 {
 		c.Rules = append(c.Rules, rule(Is(IIfName, g.pod), Is(TCPDport, strconv.Itoa(int(g.s.HealthPort))), Accept))
 	}
-	of := g.s.OuterFamily
+	// The config endpoint answers every source: the clients and the controller ask
+	// it, and it names only the gateway pod addresses and a digest. The
+	// NetworkPolicy narrows the sources.
 	c.Rules = append(c.Rules,
-		rule(Is(IIfName, g.pod), In(setPodIPs, saddr(of)), Is(UDPDport, strconv.Itoa(int(g.s.ControlPort))), Accept))
+		rule(Is(IIfName, g.pod), Is(TCPDport, strconv.Itoa(int(g.s.ControlPort))), Accept))
 	c.Rules = append(c.Rules, g.tunnelInput()...)
 	for _, f := range addr.Families {
 		var gw []string
@@ -545,12 +539,11 @@ func (g *gateway) input() Chain {
 		if len(gw) == 0 {
 			continue
 		}
-		udp := []string{strconv.Itoa(int(g.s.ControlPort))}
 		if g.s.DNSPort != 0 {
-			udp = append(udp, strconv.Itoa(int(g.s.DNSPort)))
-			c.Rules = append(c.Rules, rule(fromTunnel, Is(daddr(f), gw...), Is(TCPDport, strconv.Itoa(int(g.s.DNSPort))), Accept))
+			dns := strconv.Itoa(int(g.s.DNSPort))
+			c.Rules = append(c.Rules, rule(fromTunnel, Is(daddr(f), gw...), Is(TCPDport, dns), Accept))
+			c.Rules = append(c.Rules, rule(fromTunnel, Is(daddr(f), gw...), Is(UDPDport, dns), Accept))
 		}
-		c.Rules = append(c.Rules, rule(fromTunnel, Is(daddr(f), gw...), Is(UDPDport, udp...), Accept))
 	}
 	return c
 }

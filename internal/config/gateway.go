@@ -7,16 +7,12 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
-	"net/url"
 	"strings"
-	"time"
 
 	"k8s.io/apimachinery/pkg/util/validation"
 
 	"github.com/Ruakij/podexit/internal/addr"
 	"github.com/Ruakij/podexit/internal/annot"
-	"github.com/Ruakij/podexit/internal/api"
-	"github.com/Ruakij/podexit/internal/tunnel"
 )
 
 // Exit modes.
@@ -46,24 +42,14 @@ const (
 
 // Gateway is the flag set of `podexit gateway`.
 type Gateway struct {
-	ClientArgs
-	Addressing
+	Shared
 
 	Exit             string
 	VPNInterface     string
 	RoutedNamespaces List
 
-	TunnelDriver      string
-	TunnelOuterFamily string
-	FOUPortIPv4       int
-	FOUPortIPv6       int
-	GUEPort           int
-	VXLANID           int
-	VXLANPort         int
-
-	// VPNMTU is the tunnel MTU cap. 0 takes the MTU of the exit interface.
-	VPNMTU int
-
+	// DNSKubernetes are the kube-dns addresses of both families.
+	DNSKubernetes   List
 	DNSLocalDomains List
 	DNSUpstream     string
 	DNSZone         string
@@ -74,12 +60,6 @@ type Gateway struct {
 	VPNEndpoints List
 	VPNPorts     List
 	ForwardAllow RepeatedList
-
-	EvictStale    bool
-	EvictInterval time.Duration
-	WebhookURL    string
-	// WebhookCA is the PEM file that verifies the TLS certificate of -webhook-url.
-	WebhookCA string
 
 	// PodCIDRIPv6 and ServiceCIDRs only select the reverse DNS names that the
 	// Kubernetes DNS servers answer. The pod CIDR of IPv4 is -pod-cidr-ipv4.
@@ -93,23 +73,13 @@ type Gateway struct {
 
 // Register adds the flags to fs, with the defaults as values.
 func (g *Gateway) Register(fs *flag.FlagSet) {
-	g.ClientArgs.Register(fs)
-	g.Addressing.Register(fs)
+	g.Shared.Register(fs)
 
 	fs.StringVar(&g.Exit, "exit", ExitVPN, "exit mode: vpn (a VPN client container owns the exit interface) or direct (eth0 is the exit)")
 	fs.StringVar(&g.VPNInterface, "vpn-interface", "", "name of the VPN interface, "+DefaultVPNInterface+" if empty; vpn mode only")
 	fs.Var(&g.RoutedNamespaces, "routed-namespaces", "comma separated namespaces whose pods are routed through this gateway, required")
 
-	fs.StringVar(&g.TunnelDriver, "tunnel-driver", tunnel.FOU, "tunnel driver: "+strings.Join(tunnel.Names(), ", "))
-	fs.StringVar(&g.TunnelOuterFamily, "tunnel-outer-family", "ipv4", "family of the outer packets, the pod IP family: ipv4 or ipv6")
-	fs.IntVar(&g.FOUPortIPv4, "fou-port-ipv4", tunnel.DefaultFOUPortIPv4, "UDP port of the fou driver for inner IPv4")
-	fs.IntVar(&g.FOUPortIPv6, "fou-port-ipv6", tunnel.DefaultFOUPortIPv6, "UDP port of the fou driver for inner IPv6")
-	fs.IntVar(&g.GUEPort, "gue-port", tunnel.DefaultGUEPort, "UDP port of the gue driver for both families")
-	fs.IntVar(&g.VXLANID, "vxlan-id", tunnel.DefaultVXLANID, "VNI of the vxlan driver")
-	fs.IntVar(&g.VXLANPort, "vxlan-port", tunnel.DefaultVXLANPort, "UDP port of the vxlan driver")
-
-	fs.IntVar(&g.VPNMTU, "vpn-mtu", 0, "cap of the tunnel MTU before the driver overhead, the MTU of the exit interface if 0; vpn mode only")
-
+	fs.Var(&g.DNSKubernetes, "dns-kubernetes", "comma separated kube-dns addresses of both families, required")
 	fs.Var(&g.DNSLocalDomains, "dns-local-domains", "comma separated domains answered by -dns-kubernetes")
 	_ = g.DNSLocalDomains.Set(DefaultDNSLocalDomain)
 	fs.StringVar(&g.DNSUpstream, "dns-upstream", "", "resolver for all other names, ip or ip:port; "+DefaultDNSUpstream+" in vpn mode if empty, required in direct mode")
@@ -121,11 +91,6 @@ func (g *Gateway) Register(fs *flag.FlagSet) {
 	fs.Var(&g.VPNEndpoints, "vpn-endpoints", "comma separated VPN server addresses that may be reached outside the VPN, empty blocks all egress outside the VPN; vpn mode only")
 	fs.Var(&g.VPNPorts, "vpn-ports", "comma separated ports on -vpn-endpoints; vpn mode only")
 	fs.Var(&g.ForwardAllow, "forward-allow", "grant a ServiceAccount inbound forwards, <namespace>/<serviceaccount>=<proto>/<port>[@4|@6][+...], repeatable")
-
-	fs.BoolVar(&g.EvictStale, "evict-stale", true, "evict pods with a stale sidecar digest, one at a time")
-	fs.DurationVar(&g.EvictInterval, "evict-interval", 30*time.Second, "minimum time between two evictions")
-	fs.StringVar(&g.WebhookURL, "webhook-url", "", "https URL of the webhook Service, where the gateway reads the webhook digest")
-	fs.StringVar(&g.WebhookCA, "webhook-ca", "", "PEM file with the CA of the webhook certificate, required while -evict-stale is on")
 
 	fs.StringVar(&g.PodCIDRIPv6, "pod-cidr-ipv6", "", "cluster pod CIDR of IPv6, its reverse names are answered by -dns-kubernetes; optional")
 	fs.Var(&g.ServiceCIDRs, "service-cidr", "comma separated service CIDRs, their reverse names are answered by -dns-kubernetes; optional")
@@ -156,20 +121,14 @@ type ResolvedGateway struct {
 	Version string
 	ResolvedClientArgs
 
-	Addr       addr.Config
-	Namespaces []string
+	DNSKubernetes []netip.Addr
+	Namespaces    []string
 
 	Exit string
 	// VPNInterface is the exit interface in vpn mode, empty in direct mode.
 	VPNInterface string
-	// VPNMTU is the cap in bytes, 0 for the MTU of the exit interface.
-	VPNMTU       int
 	VPNEndpoints []netip.Addr
 	VPNPorts     []uint16
-
-	OuterFamily addr.Family
-	// Tunnel is the driver configuration. Its Families are the families of Addr.
-	Tunnel tunnel.Config
 
 	DNSUpstream netip.AddrPort
 	PeerTraffic annot.Scope
@@ -197,8 +156,8 @@ func (g Gateway) Validate() error {
 func (g Gateway) Resolve() (*ResolvedGateway, error) {
 	var errs errList
 	r := &ResolvedGateway{Flags: g}
-	r.ResolvedClientArgs = g.ClientArgs.resolve(&errs)
-	r.Addr = g.Addressing.resolve(r.LocalCIDRs, &errs)
+	r.ResolvedClientArgs = g.resolve(&errs)
+	r.DNSKubernetes = parseAddrs("dns-kubernetes", g.DNSKubernetes, &errs)
 
 	switch g.Exit {
 	case ExitVPN, ExitDirect:
@@ -208,7 +167,6 @@ func (g Gateway) Resolve() (*ResolvedGateway, error) {
 	r.Exit = g.Exit
 
 	r.Namespaces = g.resolveNamespaces(&errs)
-	g.resolveTunnel(r, &errs)
 	g.resolveExit(r, &errs)
 	g.resolveDNS(r, &errs)
 
@@ -219,23 +177,6 @@ func (g Gateway) Resolve() (*ResolvedGateway, error) {
 	}
 	r.NAT = g.resolveNAT(r.Addr, &errs)
 	r.ForwardAllow = g.resolveForwardAllow(r.Namespaces, &errs)
-
-	if g.EvictStale {
-		if g.EvictInterval <= 0 {
-			errs.addf("-evict-interval %s: must be positive while -evict-stale is on", g.EvictInterval)
-		}
-		if g.WebhookURL == "" {
-			errs.addf("-webhook-url is required while -evict-stale is on, set -evict-stale=false to only warn")
-		}
-		if g.WebhookCA == "" {
-			errs.addf("-webhook-ca is required while -evict-stale is on, set -evict-stale=false to only warn")
-		}
-	}
-	if g.WebhookURL != "" {
-		if u, err := url.Parse(g.WebhookURL); err != nil || u.Scheme != "https" || u.Hostname() == "" {
-			errs.addf("-webhook-url %q: want an https URL with a host", g.WebhookURL)
-		}
-	}
 
 	r.KubernetesReverse = g.resolveKubernetesReverse(&errs)
 	if len(r.KubernetesReverse) > 0 && len(r.DNSKubernetes) == 0 {
@@ -289,48 +230,6 @@ func (g Gateway) resolveNamespaces(errs *errList) []string {
 	return append([]string(nil), g.RoutedNamespaces...)
 }
 
-func (g Gateway) resolveTunnel(r *ResolvedGateway, errs *errList) {
-	driverOK := tunnel.IsName(g.TunnelDriver)
-	if !driverOK {
-		errs.addf("-tunnel-driver %q: want one of %s", g.TunnelDriver, strings.Join(tunnel.Names(), ", "))
-	}
-	outer, err := addr.ParseFamily(g.TunnelOuterFamily)
-	if err != nil {
-		errs.addf("-tunnel-outer-family: %w", err)
-	}
-	r.OuterFamily = outer
-
-	for _, p := range []struct {
-		flag string
-		n    int
-	}{{"fou-port-ipv4", g.FOUPortIPv4}, {"fou-port-ipv6", g.FOUPortIPv6}, {"gue-port", g.GUEPort}, {"vxlan-port", g.VXLANPort}} {
-		checkPort(p.flag, p.n, errs)
-	}
-	if g.VXLANID < 0 || g.VXLANID >= 1<<24 {
-		errs.addf("-vxlan-id %d: want 0 to 16777215", g.VXLANID)
-	}
-	r.Tunnel = tunnel.Config{
-		OuterFamily: outer,
-		Families:    r.Addr.Active(),
-		FOUPortIPv4: uint16(g.FOUPortIPv4), FOUPortIPv6: uint16(g.FOUPortIPv6),
-		GUEPort: uint16(g.GUEPort), VXLANPort: uint16(g.VXLANPort),
-		VXLANID: uint32(g.VXLANID),
-	}
-	if !driverOK || outer == 0 || len(r.Tunnel.Families) == 0 {
-		return
-	}
-	if err := tunnel.CheckFamilies(g.TunnelDriver, outer, r.Tunnel.Families); err != nil {
-		errs.addf("-tunnel-driver: %w", err)
-	}
-	seen := map[uint16]bool{api.ControlPort: true}
-	for _, p := range tunnel.PortsFor(g.TunnelDriver, r.Tunnel) {
-		if seen[p.Number] {
-			errs.addf("-tunnel-driver %s: UDP port %d is used twice or is the control port %d", g.TunnelDriver, p.Number, api.ControlPort)
-		}
-		seen[p.Number] = true
-	}
-}
-
 func (g Gateway) resolveExit(r *ResolvedGateway, errs *errList) {
 	if g.Exit == ExitDirect {
 		for _, f := range []struct {
@@ -338,7 +237,6 @@ func (g Gateway) resolveExit(r *ResolvedGateway, errs *errList) {
 			set  bool
 		}{
 			{"vpn-interface", g.VPNInterface != ""},
-			{"vpn-mtu", g.VPNMTU != 0},
 			{"vpn-endpoints", len(g.VPNEndpoints) > 0},
 			{"vpn-ports", len(g.VPNPorts) > 0},
 		} {
@@ -356,16 +254,6 @@ func (g Gateway) resolveExit(r *ResolvedGateway, errs *errList) {
 	if len(r.VPNInterface) > 15 || strings.ContainsAny(r.VPNInterface, "/ \t\n") {
 		errs.addf("-vpn-interface %q is not a valid interface name", r.VPNInterface)
 	}
-
-	switch {
-	case g.VPNMTU < 0 || g.VPNMTU > 65535:
-		errs.addf("-vpn-mtu %d: want 576 to 65535", g.VPNMTU)
-	case g.VPNMTU != 0 && g.VPNMTU < 576:
-		errs.addf("-vpn-mtu %d: want 576 to 65535", g.VPNMTU)
-	case g.VPNMTU != 0 && g.VPNMTU < tunnel.MinIPv6MTU && r.Addr.Has(addr.IPv6):
-		errs.addf("-vpn-mtu %d is below %d, which IPv6 needs, raise it or set -tunnel-ipv6=\"\"", g.VPNMTU, tunnel.MinIPv6MTU)
-	}
-	r.VPNMTU = g.VPNMTU
 
 	r.VPNEndpoints = parseAddrs("vpn-endpoints", g.VPNEndpoints, errs)
 	for _, s := range g.VPNPorts {

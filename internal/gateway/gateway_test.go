@@ -17,18 +17,17 @@ import (
 
 	"github.com/Ruakij/podexit/internal/addr"
 	"github.com/Ruakij/podexit/internal/annot"
-	"github.com/Ruakij/podexit/internal/api"
 	"github.com/Ruakij/podexit/internal/config"
+	"github.com/Ruakij/podexit/internal/control"
 	"github.com/Ruakij/podexit/internal/exit"
 	"github.com/Ruakij/podexit/internal/tunnel"
 )
 
 func TestReconcileBuildsPeers(t *testing.T) {
 	cfg := testConfig(t)
-	dig := digestOf(cfg)
 	r := newRig(t, cfg,
-		mkPod("a", "10.42.1.5", 0, withAnn(annot.KeyInjected, dig)),
-		mkPod("b", "10.42.2.6", 1, withAnn(annot.KeyInjected, dig)),
+		mkPod("a", "10.42.1.5", 0),
+		mkPod("b", "10.42.2.6", 1),
 		mkPod("plain", "10.42.3.7", 2, noSidecar),
 	)
 	r.reconcile(t)
@@ -53,12 +52,7 @@ func TestReconcileBuildsPeers(t *testing.T) {
 	if len(spec.Peers) != 2 || spec.Peers[0].Device4 != "pe-10.42.1.5" || spec.Peers[0].Device6 != "pe-10.42.1.5" {
 		t.Errorf("nft peers: %+v", spec.Peers)
 	}
-	// The pod without the sidecar is no peer, but it may reach the control port.
-	wantIPs := []netip.Addr{netip.MustParseAddr("10.42.1.5"), netip.MustParseAddr("10.42.2.6"), netip.MustParseAddr("10.42.3.7")}
-	if !reflect.DeepEqual(spec.PodIPs, wantIPs) {
-		t.Errorf("pod IPs %v, want %v", spec.PodIPs, wantIPs)
-	}
-	if spec.Exit != config.ExitVPN || spec.ExitInterface != "wg0" || spec.DNSPort != DNSPort || spec.ControlPort != api.ControlPort || !spec.IPv6Available || !spec.MSSClamp {
+	if spec.Exit != config.ExitVPN || spec.ExitInterface != "wg0" || spec.DNSPort != DNSPort || spec.ControlPort != control.Port || !spec.IPv6Available || !spec.MSSClamp {
 		t.Errorf("spec: %+v", spec)
 	}
 	if !reflect.DeepEqual(spec.GatewayAddrs, []netip.Addr{cfg.Addr.Gateway(addr.IPv4), cfg.Addr.Gateway(addr.IPv6)}) {
@@ -80,10 +74,9 @@ func TestReconcileBuildsPeers(t *testing.T) {
 
 func TestReconcileIsIdempotent(t *testing.T) {
 	cfg := testConfig(t)
-	dig := digestOf(cfg)
 	r := newRig(t, cfg,
-		mkPod("a", "10.42.1.5", 0, withAnn(annot.KeyInjected, dig)),
-		mkPod("b", "10.42.2.6", 1, withAnn(annot.KeyInjected, dig)),
+		mkPod("a", "10.42.1.5", 0),
+		mkPod("b", "10.42.2.6", 1),
 	)
 	r.reconcile(t)
 	first := r.log.take()
@@ -108,10 +101,9 @@ func TestReconcileIsIdempotent(t *testing.T) {
 // the missing ones, then removes the ones whose pod is gone.
 func TestRestartAdoptsKernelState(t *testing.T) {
 	cfg := testConfig(t)
-	dig := digestOf(cfg)
 	r := newRig(t, cfg,
-		mkPod("a", "10.42.1.5", 0, withAnn(annot.KeyInjected, dig)),
-		mkPod("b", "10.42.2.6", 1, withAnn(annot.KeyInjected, dig)),
+		mkPod("a", "10.42.1.5", 0),
+		mkPod("b", "10.42.2.6", 1),
 	)
 	a := tunnel.Peer{PodIP: netip.MustParseAddr("10.42.1.5"), IPv4: tunnelAddr(t, cfg, "10.42.1.5", addr.IPv4), IPv6: tunnelAddr(t, cfg, "10.42.1.5", addr.IPv6)}
 	old := tunnel.Peer{PodIP: netip.MustParseAddr("10.42.9.9"), IPv4: tunnelAddr(t, cfg, "10.42.9.9", addr.IPv4), IPv6: tunnelAddr(t, cfg, "10.42.9.9", addr.IPv6)}
@@ -131,15 +123,14 @@ func TestRestartAdoptsKernelState(t *testing.T) {
 // naming it, and flushes the conntrack entries of its tunnel addresses.
 func TestPodDeleteRemovesPeerAndFlushesConntrack(t *testing.T) {
 	cfg := testConfig(t)
-	dig := digestOf(cfg)
 	r := newRig(t, cfg,
-		mkPod("a", "10.42.1.5", 0, withAnn(annot.KeyInjected, dig)),
-		mkPod("b", "10.42.2.6", 1, withAnn(annot.KeyInjected, dig)),
+		mkPod("a", "10.42.1.5", 0),
+		mkPod("b", "10.42.2.6", 1),
 	)
 	r.reconcile(t)
 	r.log.take()
-	if got := hello(r, "10.42.2.6"); got.Status != api.StatusOK {
-		t.Fatalf("hello of b: %+v", got)
+	if !r.hasPeer("10.42.2.6") {
+		t.Fatal("b has no peer")
 	}
 
 	if err := r.cs.CoreV1().Pods("vpn").Delete(r.ctx, "b", metav1.DeleteOptions{}); err != nil {
@@ -160,9 +151,6 @@ func TestPodDeleteRemovesPeerAndFlushesConntrack(t *testing.T) {
 	if _, ok := r.tun.peers[netip.MustParseAddr("10.42.2.6")]; ok {
 		t.Error("the peer is still in the tunnel")
 	}
-	if got := hello(r, "10.42.2.6"); got.Status != api.StatusUnknown {
-		t.Errorf("hello of the deleted pod: %+v", got)
-	}
 	if _, _, ok := r.a.dir.Lookup("vpn", "b"); ok {
 		t.Error("the deleted pod keeps its DNS name")
 	}
@@ -173,17 +161,13 @@ func TestPodDeleteRemovesPeerAndFlushesConntrack(t *testing.T) {
 // peer goes when the pod reaches a terminal phase or is deleted.
 func TestTerminatingPodKeepsPeerUntilTerminalOrDeleted(t *testing.T) {
 	cfg := testConfig(t)
-	dig := digestOf(cfg)
 	now := metav1.Now()
 	r := newRig(t, cfg,
-		mkPod("a", "10.42.1.5", 0, withAnn(annot.KeyInjected, dig), func(p *corev1.Pod) { p.DeletionTimestamp = &now }),
+		mkPod("a", "10.42.1.5", 0, func(p *corev1.Pod) { p.DeletionTimestamp = &now }),
 	)
 	r.reconcile(t)
 	if len(r.tun.peers) != 1 || len(r.fw.last(t).Peers) != 1 {
 		t.Fatalf("peers %v spec %v", r.tun.peers, r.fw.last(t).Peers)
-	}
-	if got := hello(r, "10.42.1.5"); got.Status != api.StatusOK {
-		t.Errorf("hello of the terminating pod: %+v", got)
 	}
 
 	pod, err := r.cs.CoreV1().Pods("vpn").Get(r.ctx, "a", metav1.GetOptions{})
@@ -204,185 +188,10 @@ func TestTerminatingPodKeepsPeerUntilTerminalOrDeleted(t *testing.T) {
 	}
 }
 
-func TestHelloStatuses(t *testing.T) {
-	cfg := testConfig(t)
-	dig := digestOf(cfg)
-	first, _, _ := cfg.Addr.StaticRange(addr.IPv4)
-	r := newRig(t, cfg,
-		mkPod("a", "10.42.1.5", 0, withAnn(annot.KeyInjected, dig), withAnn(annot.KeyIPv4, first.String())),
-		mkPod("loser", "10.42.2.6", 1, withAnn(annot.KeyInjected, dig), withAnn(annot.KeyIPv4, first.String())),
-		// A stale digest still works: only a protocol version below the minimum is stale.
-		mkPod("old", "10.42.3.7", 2, withAnn(annot.KeyInjected, "0000")),
-	)
-	if got := hello(r, "10.42.1.5"); got.Status != api.StatusUnknown || got.InstanceID != "inst" {
-		t.Errorf("before the first reconcile: %+v", got)
-	}
-	r.reconcile(t)
-
-	ok := hello(r, "10.42.1.5")
-	if ok.Status != api.StatusOK {
-		t.Fatalf("a: %+v", ok)
-	}
-	if err := ok.Validate(); err != nil {
-		t.Errorf("the reply does not validate: %v", err)
-	}
-	if ok.Pod.IPv4 != first || ok.Gateway.IPv4 != cfg.Addr.Gateway(addr.IPv4) || ok.Driver != "fou" || ok.MTU != 1320 || ok.Outer != addr.IPv4 ||
-		!reflect.DeepEqual(ok.Families, []addr.Family{addr.IPv4, addr.IPv6}) || ok.GatewayVersion != "test" || ok.ParamsDigest == "" {
-		t.Errorf("reply: %+v", ok)
-	}
-	if !reflect.DeepEqual(ok.DNS, []netip.Addr{cfg.Addr.Gateway(addr.IPv4), cfg.Addr.Gateway(addr.IPv6)}) || len(ok.Ports) != 2 {
-		t.Errorf("dns %v ports %v", ok.DNS, ok.Ports)
-	}
-
-	if got := hello(r, "10.42.2.6"); got.Status != api.StatusCollision || got.Message == "" {
-		t.Errorf("loser: %+v", got)
-	}
-	if got := hello(r, "10.42.3.7"); got.Status != api.StatusOK {
-		t.Errorf("a pod with a stale digest: %+v", got)
-	}
-	if got := hello(r, "10.42.8.8"); got.Status != api.StatusUnknown {
-		t.Errorf("unknown source: %+v", got)
-	}
-}
-
-func TestEchoOnlyOverTheTunnel(t *testing.T) {
-	cfg := testConfig(t)
-	r := newRig(t, cfg, mkPod("a", "10.42.1.5", 0, withAnn(annot.KeyInjected, digestOf(cfg))))
-	r.reconcile(t)
-	pod := netip.MustParseAddr("10.42.1.5")
-	if r.a.handler.HandleEcho(pod, &api.Echo{}) != nil {
-		t.Error("an echo from the pod IP is answered")
-	}
-	if r.a.handler.HandleEcho(netip.MustParseAddr("198.18.9.9"), &api.Echo{}) != nil {
-		t.Error("an echo from an unknown tunnel address is answered")
-	}
-	got := r.a.handler.HandleEcho(tunnelAddr(t, cfg, "10.42.1.5", addr.IPv4), &api.Echo{})
-	if got == nil || got.InstanceID != "inst" || got.ParamsDigest != hello(r, "10.42.1.5").ParamsDigest {
-		t.Errorf("echo: %+v", got)
-	}
-}
-
-// The hello reply carries a nonce that every echo reply repeats. It differs per
-// pod and, with another key, per gateway process, and is stable across reconciles,
-// so no table of nonces is needed.
-func TestNonceBindsHelloAndEcho(t *testing.T) {
-	cfg := testConfig(t)
-	dig := digestOf(cfg)
-	pods := []*corev1.Pod{
-		mkPod("a", "10.42.1.5", 0, withAnn(annot.KeyInjected, dig)),
-		mkPod("b", "10.42.2.6", 1, withAnn(annot.KeyInjected, dig)),
-	}
-	r := newRig(t, cfg, pods...)
-	r.reconcile(t)
-	a, b := hello(r, "10.42.1.5"), hello(r, "10.42.2.6")
-	if len(a.Nonce) != 2*api.NonceBytes || a.Nonce == b.Nonce {
-		t.Fatalf("nonces %q and %q", a.Nonce, b.Nonce)
-	}
-	for _, f := range []addr.Family{addr.IPv4, addr.IPv6} {
-		if e := r.a.handler.HandleEcho(tunnelAddr(t, cfg, "10.42.1.5", f), &api.Echo{}); e == nil || e.Nonce != a.Nonce {
-			t.Errorf("echo reply over %s: %+v, want nonce %s", f, e, a.Nonce)
-		}
-	}
-	if e := r.a.handler.HandleEcho(tunnelAddr(t, cfg, "10.42.2.6", addr.IPv4), &api.Echo{}); e == nil || e.Nonce != b.Nonce {
-		t.Errorf("echo reply of the other pod: %+v, want nonce %s", e, b.Nonce)
-	}
-	// A new reconcile keeps the nonce.
-	r.a.kick()
-	r.reconcile(t)
-	if got := hello(r, "10.42.1.5"); got.Nonce != a.Nonce {
-		t.Errorf("nonce after a reconcile %s, want %s", got.Nonce, a.Nonce)
-	}
-
-	// Another process of the gateway has another key, hence another nonce.
-	r2 := newRig(t, cfg, pods...)
-	r2.a.opts.NonceKey = []byte("another key of the gateway start")
-	r2.reconcile(t)
-	if got := hello(r2, "10.42.1.5"); got.Nonce == a.Nonce {
-		t.Error("two gateway processes hand out the same nonce")
-	}
-	// A hello reply without status ok carries none.
-	if got := hello(r, "10.42.9.9"); got.Nonce != "" {
-		t.Errorf("nonce for an unknown pod: %+v", got)
-	}
-}
-
-// A family the exit cannot serve is withdrawn from the replies and the firewall,
-// and returns with the exit. The parameters digest stays, so no client rebuilds.
-func TestFamilyWithdrawal(t *testing.T) {
-	cfg := testConfig(t)
-	r := newRig(t, cfg, mkPod("a", "10.42.1.5", 0, withAnn(annot.KeyInjected, digestOf(cfg))))
-	r.reconcile(t)
-	both := hello(r, "10.42.1.5")
-	if !reflect.DeepEqual(both.Families, []addr.Family{addr.IPv4, addr.IPv6}) || !r.fw.last(t).IPv6Available {
-		t.Fatalf("both families: %+v", both)
-	}
-
-	r.ex.set(exitState(true, false, 1320))
-	r.reconcile(t)
-	got := hello(r, "10.42.1.5")
-	if !reflect.DeepEqual(got.Families, []addr.Family{addr.IPv4}) || r.fw.last(t).IPv6Available || got.ParamsDigest != both.ParamsDigest {
-		t.Errorf("IPv6 withdrawn: %+v", got)
-	}
-	if e := r.a.handler.HandleEcho(tunnelAddr(t, cfg, "10.42.1.5", addr.IPv4), &api.Echo{}); !reflect.DeepEqual(e.Families, []addr.Family{addr.IPv4}) {
-		t.Errorf("echo families %v", e.Families)
-	}
-
-	r.ex.set(exitState(true, true, 1320))
-	r.reconcile(t)
-	if got := hello(r, "10.42.1.5"); !reflect.DeepEqual(got.Families, []addr.Family{addr.IPv4, addr.IPv6}) || !r.fw.last(t).IPv6Available {
-		t.Errorf("IPv6 returned: %+v", got)
-	}
-
-	// Without any usable family both are withdrawn, so no client builds a tunnel
-	// into a closed exit.
-	r.ex.set(exitState(false, false, 1320))
-	r.reconcile(t)
-	if got := hello(r, "10.42.1.5"); got.Status == api.StatusOK || len(got.Families) != 0 || r.fw.last(t).IPv6Available {
-		t.Errorf("no exit: %+v", got)
-	}
-	if e := r.a.handler.HandleEcho(tunnelAddr(t, cfg, "10.42.1.5", addr.IPv4), &api.Echo{}); len(e.Families) != 0 {
-		t.Errorf("echo families %v", e.Families)
-	}
-}
-
-func TestTunnelMTU(t *testing.T) {
-	tests := []struct {
-		name     string
-		args     []string
-		linkMTU  int
-		exitMTU  int
-		want     int
-		families []addr.Family
-	}{
-		{"exit MTU caps", nil, 1500, 1320, 1320, []addr.Family{addr.IPv4, addr.IPv6}},
-		{"the device caps", nil, 1400, 1500, 1372, []addr.Family{addr.IPv4, addr.IPv6}},
-		{"vpn-mtu replaces the exit MTU", []string{"-vpn-mtu=1300"}, 1500, 1420, 1300, []addr.Family{addr.IPv4, addr.IPv6}},
-		{"vxlan overhead", []string{"-tunnel-driver=vxlan"}, 1400, 1500, 1350, []addr.Family{addr.IPv4, addr.IPv6}},
-		{"direct mode ignores the exit MTU", []string{"-exit=direct", "-vpn-interface=", "-vpn-endpoints=", "-vpn-ports=", "-dns-upstream=1.1.1.1"}, 1500, 1200, 1472, []addr.Family{addr.IPv4, addr.IPv6}},
-		{"IPv6 needs 1280", []string{"-tunnel-driver=gue"}, 1300, 1500, 1268, []addr.Family{addr.IPv4}},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			cfg := testConfig(t, tt.args...)
-			r := newRig(t, cfg, mkPod("a", "10.42.1.5", 0, withAnn(annot.KeyInjected, digestOf(cfg))))
-			r.link.info.MTU = tt.linkMTU
-			r.ex.set(exitState(true, true, tt.exitMTU))
-			r.reconcile(t)
-			got := hello(r, "10.42.1.5")
-			if got.Status != api.StatusOK || got.MTU != tt.want || !reflect.DeepEqual(got.Families, tt.families) {
-				t.Errorf("mtu %d families %v, want %d %v (%+v)", got.MTU, got.Families, tt.want, tt.families, got)
-			}
-			if err := got.Validate(); err != nil {
-				t.Error(err)
-			}
-		})
-	}
-}
-
 // The tunnel is set up again, and every peer added again, when the MTU changes.
 func TestMTUChangeRebuildsPeers(t *testing.T) {
 	cfg := testConfig(t)
-	r := newRig(t, cfg, mkPod("a", "10.42.1.5", 0, withAnn(annot.KeyInjected, digestOf(cfg))))
+	r := newRig(t, cfg, mkPod("a", "10.42.1.5", 0))
 	r.reconcile(t)
 	r.log.take()
 	r.ex.set(exitState(true, true, 1280))
@@ -396,12 +205,12 @@ func TestMTUChangeRebuildsPeers(t *testing.T) {
 // The exit MTU is remembered while the VPN interface is away.
 func TestExitMTUSurvivesAFlap(t *testing.T) {
 	cfg := testConfig(t)
-	r := newRig(t, cfg, mkPod("a", "10.42.1.5", 0, withAnn(annot.KeyInjected, digestOf(cfg))))
+	r := newRig(t, cfg, mkPod("a", "10.42.1.5", 0))
 	r.reconcile(t)
 	down := exit.State{Interface: "wg0"}
 	r.ex.set(down)
 	r.reconcile(t)
-	if got := r.a.handler.snap.Load().mtu; got != 1320 {
+	if got := r.a.exitMTU; got != 1320 {
 		t.Errorf("mtu %d after the interface vanished", got)
 	}
 }
@@ -410,7 +219,7 @@ func TestExitMTUSurvivesAFlap(t *testing.T) {
 // serves no family is not ready, and it recovers with the next good pass.
 func TestReadinessFollowsReconcileAndExit(t *testing.T) {
 	cfg := testConfig(t)
-	r := newRig(t, cfg, mkPod("a", "10.42.1.5", 0, withAnn(annot.KeyInjected, digestOf(cfg))))
+	r := newRig(t, cfg, mkPod("a", "10.42.1.5", 0))
 	if r.a.ready.Load() {
 		t.Fatal("ready before the first pass")
 	}
@@ -457,7 +266,7 @@ func TestReadinessFollowsReconcileAndExit(t *testing.T) {
 // Direct mode has no VPN interface, so the exit state does not gate readiness.
 func TestDirectModeIsReadyWithoutExitFamilies(t *testing.T) {
 	cfg := testConfig(t, "-exit=direct", "-vpn-interface=", "-vpn-endpoints=", "-vpn-ports=", "-dns-upstream=1.1.1.1")
-	r := newRig(t, cfg, mkPod("a", "10.42.1.5", 0, withAnn(annot.KeyInjected, digestOf(cfg))))
+	r := newRig(t, cfg, mkPod("a", "10.42.1.5", 0))
 	r.ex.set(exit.State{})
 	r.reconcile(t)
 	if !r.a.ready.Load() {
@@ -467,10 +276,9 @@ func TestDirectModeIsReadyWithoutExitFamilies(t *testing.T) {
 
 func TestFailedAddKeepsThePodOutOfTheFirewall(t *testing.T) {
 	cfg := testConfig(t)
-	dig := digestOf(cfg)
 	r := newRig(t, cfg,
-		mkPod("a", "10.42.1.5", 0, withAnn(annot.KeyInjected, dig)),
-		mkPod("b", "10.42.2.6", 1, withAnn(annot.KeyInjected, dig)),
+		mkPod("a", "10.42.1.5", 0),
+		mkPod("b", "10.42.2.6", 1),
 	)
 	r.tun.failAdd[netip.MustParseAddr("10.42.2.6")] = true
 	if err := r.a.reconcile(); err == nil {
@@ -482,14 +290,14 @@ func TestFailedAddKeepsThePodOutOfTheFirewall(t *testing.T) {
 	if got := len(r.fw.last(t).Peers); got != 1 {
 		t.Errorf("nft peers %d, want only the pod with a tunnel", got)
 	}
-	if got := hello(r, "10.42.2.6"); got.Status == api.StatusOK {
-		t.Errorf("hello of a pod without a tunnel: %+v", got)
+	if r.hasPeer("10.42.2.6") {
+		t.Error("a pod without a tunnel has a peer")
 	}
 	// The next pass repairs it.
 	delete(r.tun.failAdd, netip.MustParseAddr("10.42.2.6"))
 	r.reconcile(t)
-	if got := hello(r, "10.42.2.6"); got.Status != api.StatusOK {
-		t.Errorf("after the repair: %+v", got)
+	if !r.hasPeer("10.42.2.6") {
+		t.Error("the repair did not add the peer")
 	}
 }
 
@@ -497,10 +305,9 @@ func TestFailedAddKeepsThePodOutOfTheFirewall(t *testing.T) {
 // of a single pod is retried, and the pods that work keep their tunnels.
 func TestReadinessCountsOnlyGlobalFailures(t *testing.T) {
 	cfg := testConfig(t)
-	dig := digestOf(cfg)
 	r := newRig(t, cfg,
-		mkPod("a", "10.42.1.5", 0, withAnn(annot.KeyInjected, dig)),
-		mkPod("b", "10.42.2.6", 1, withAnn(annot.KeyInjected, dig)),
+		mkPod("a", "10.42.1.5", 0),
+		mkPod("b", "10.42.2.6", 1),
 	)
 	r.reconcile(t)
 	if !r.a.ready.Load() {
@@ -558,7 +365,7 @@ func TestReadinessCountsOnlyGlobalFailures(t *testing.T) {
 // Without the kernel state no peer is touched and the firewall stays.
 func TestTunnelListFailureChangesNothing(t *testing.T) {
 	cfg := testConfig(t)
-	r := newRig(t, cfg, mkPod("a", "10.42.1.5", 0, withAnn(annot.KeyInjected, digestOf(cfg))))
+	r := newRig(t, cfg, mkPod("a", "10.42.1.5", 0))
 	r.reconcile(t)
 	n := len(r.fw.specs)
 	r.log.take()
@@ -571,44 +378,26 @@ func TestTunnelListFailureChangesNothing(t *testing.T) {
 	}
 }
 
-func TestFindingsBecomeEventsOnce(t *testing.T) {
-	cfg := testConfig(t)
-	dig := digestOf(cfg)
-	r := newRig(t, cfg, mkPod("bad", "10.42.1.5", 0, withAnn(annot.KeyInjected, dig), withAnn(annot.KeyIPv4, "not-an-address")))
-	r.reconcile(t)
-	r.reconcile(t)
-	if got := r.events.reasons("vpn/bad"); !reflect.DeepEqual(got, []string{"InvalidAnnotation"}) {
-		t.Errorf("events %v", got)
-	}
-}
-
 func TestForwardsNeedAGrant(t *testing.T) {
 	cfg := testConfig(t, "-forward-allow=vpn/qb=tcp/6517+udp/6517")
-	dig := digestOf(cfg)
-	granted := mkPod("granted", "10.42.1.5", 0, withAnn(annot.KeyInjected, dig), withAnn(annot.KeyPorts, "tcp/6517"), func(p *corev1.Pod) { p.Spec.ServiceAccountName = "qb" })
-	other := mkPod("other", "10.42.2.6", 1, withAnn(annot.KeyInjected, dig), withAnn(annot.KeyPorts, "tcp/6517"))
+	granted := mkPod("granted", "10.42.1.5", 0, withAnn(annot.KeyPorts, "tcp/6517"), func(p *corev1.Pod) { p.Spec.ServiceAccountName = "qb" })
+	other := mkPod("other", "10.42.2.6", 1, withAnn(annot.KeyPorts, "tcp/6517"))
 	r := newRig(t, cfg, granted, other)
 	r.reconcile(t)
 	fw := r.fw.last(t).Forwards
 	if len(fw) != 2 || fw[0].Proto != "tcp" || fw[0].Port != 6517 || fw[0].Family != addr.IPv4 || fw[0].Target != tunnelAddr(t, cfg, "10.42.1.5", addr.IPv4) {
 		t.Errorf("forwards: %+v", fw)
 	}
-	if got := r.events.reasons("vpn/other"); !reflect.DeepEqual(got, []string{"PortNotGranted"}) {
-		t.Errorf("events of the pod without a grant: %v", got)
-	}
 }
 
 func TestDirectModeHasNoForwardsOrVPNEgress(t *testing.T) {
 	cfg := testConfig(t, "-exit=direct", "-vpn-interface=", "-vpn-endpoints=", "-vpn-ports=", "-dns-upstream=1.1.1.1", "-forward-allow=vpn/qb=tcp/6517")
-	r := newRig(t, cfg, mkPod("a", "10.42.1.5", 0, withAnn(annot.KeyInjected, digestOf(cfg)), withAnn(annot.KeyPorts, "tcp/6517"), func(p *corev1.Pod) { p.Spec.ServiceAccountName = "qb" }))
+	r := newRig(t, cfg, mkPod("a", "10.42.1.5", 0, withAnn(annot.KeyPorts, "tcp/6517"), func(p *corev1.Pod) { p.Spec.ServiceAccountName = "qb" }))
 	r.ex.set(exitState(true, true, 1500))
 	r.reconcile(t)
 	s := r.fw.last(t)
 	if s.Exit != config.ExitDirect || s.ExitInterface != "" || len(s.VPNEndpoints) != 0 || len(s.Forwards) != 0 {
 		t.Errorf("spec: %+v", s)
-	}
-	if got := r.events.reasons("vpn/a"); !reflect.DeepEqual(got, []string{"PortsIgnored"}) {
-		t.Errorf("events %v", got)
 	}
 	if rc := r.rt.cfgs[len(r.rt.cfgs)-1]; rc.Suppress {
 		t.Error("a direct exit installs the suppress rule")
@@ -627,11 +416,10 @@ func TestRouteConfig(t *testing.T) {
 
 func TestPeerTrafficPairs(t *testing.T) {
 	cfg := testConfig(t, "-peer-traffic=namespace")
-	dig := digestOf(cfg)
 	r := newRig(t, cfg,
-		mkPod("sonarr-1", "10.42.1.5", 0, withAnn(annot.KeyInjected, dig), withController("ReplicaSet", "sonarr-7d9f"), withAnn(annot.KeyPeers, "none")),
-		mkPod("radarr-1", "10.42.2.6", 1, withAnn(annot.KeyInjected, dig), withController("ReplicaSet", "radarr-5b"), withAnn(annot.KeyPeers, "vpn/sonarr-1")),
-		mkPod("open-1", "10.42.3.7", 2, withAnn(annot.KeyInjected, dig)),
+		mkPod("sonarr-1", "10.42.1.5", 0, withController("ReplicaSet", "sonarr-7d9f"), withAnn(annot.KeyPeers, "none")),
+		mkPod("radarr-1", "10.42.2.6", 1, withController("ReplicaSet", "radarr-5b"), withAnn(annot.KeyPeers, "vpn/sonarr-1")),
+		mkPod("open-1", "10.42.3.7", 2),
 	)
 	r.reconcile(t)
 	pt := r.fw.last(t).PeerTraffic
@@ -670,7 +458,7 @@ func TestPeerTrafficPairs(t *testing.T) {
 
 func TestRunWithStopsAndKeepsTheTable(t *testing.T) {
 	cfg := testConfig(t)
-	r := newRig(t, cfg, mkPod("a", "10.42.1.5", 0, withAnn(annot.KeyInjected, digestOf(cfg))))
+	r := newRig(t, cfg, mkPod("a", "10.42.1.5", 0))
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan error, 1)
@@ -678,8 +466,8 @@ func TestRunWithStopsAndKeepsTheTable(t *testing.T) {
 		// The fakes cannot open the control sockets on the fake addresses, the
 		// listeners fail and the retry keeps running.
 		done <- RunWith(ctx, cfg, Deps{
-			Clientset: r.cs, Tunnel: r.tun, Firewall: r.fw, Router: r.rt, Exit: r.ex, Pod: r.link, Events: r.events,
-		}, Options{Debounce: time.Millisecond, Retry: 10 * time.Millisecond, InstanceID: "x"})
+			Clientset: r.cs, Tunnel: r.tun, Firewall: r.fw, Router: r.rt, Exit: r.ex, Pod: r.link,
+		}, Options{Debounce: time.Millisecond, Retry: 10 * time.Millisecond})
 	}()
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
@@ -707,29 +495,100 @@ func TestRunWithStopsAndKeepsTheTable(t *testing.T) {
 	}
 }
 
-// The hello reply names the VNI for vxlan only, and the params digest follows it.
-func TestHelloCarriesTheVXLANID(t *testing.T) {
-	reply := func(args ...string) *api.HelloReply {
-		cfg := testConfig(t, args...)
-		r := newRig(t, cfg, mkPod("a", "10.42.1.5", 0, withAnn(annot.KeyInjected, digestOf(cfg))))
-		r.reconcile(t)
-		got := hello(r, "10.42.1.5")
-		if got.Status != api.StatusOK {
-			t.Fatalf("%v: %+v", args, got)
-		}
-		if err := got.Validate(); err != nil {
-			t.Fatalf("%v: %v", args, err)
-		}
-		return got
+func TestTunnelMTU(t *testing.T) {
+	tests := []struct {
+		name     string
+		args     []string
+		linkMTU  int
+		exitMTU  int
+		want     int
+		families []addr.Family
+	}{
+		{"exit MTU caps", nil, 1500, 1320, 1320, []addr.Family{addr.IPv4, addr.IPv6}},
+		{"the device caps", nil, 1400, 1500, 1372, []addr.Family{addr.IPv4, addr.IPv6}},
+		{"tunnel-mtu replaces the exit MTU", []string{"-tunnel-mtu=1300"}, 1500, 1420, 1300, []addr.Family{addr.IPv4, addr.IPv6}},
+		{"vxlan overhead", []string{"-tunnel-driver=vxlan"}, 1400, 1500, 1350, []addr.Family{addr.IPv4, addr.IPv6}},
+		{"direct mode ignores the exit MTU", []string{"-exit=direct", "-vpn-interface=", "-vpn-endpoints=", "-vpn-ports=", "-dns-upstream=1.1.1.1"}, 1500, 1200, 1472, []addr.Family{addr.IPv4, addr.IPv6}},
+		{"IPv6 needs 1280", []string{"-tunnel-driver=gue"}, 1300, 1500, 1268, []addr.Family{addr.IPv4}},
 	}
-	a := reply("-tunnel-driver=vxlan", "-vxlan-id=77")
-	if a.VXLANID != 77 {
-		t.Errorf("VXLANID = %d, want 77", a.VXLANID)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := testConfig(t, tt.args...)
+			r := newRig(t, cfg, mkPod("a", "10.42.1.5", 0))
+			r.link.info.MTU = tt.linkMTU
+			r.ex.set(exitState(true, true, tt.exitMTU))
+			r.reconcile(t)
+			gc := r.tun.lastSetup(t)
+			if gc.MTU != tt.want || !reflect.DeepEqual(gc.Families, tt.families) {
+				t.Errorf("mtu %d families %v, want %d %v", gc.MTU, gc.Families, tt.want, tt.families)
+			}
+		})
 	}
-	if b := reply("-tunnel-driver=vxlan", "-vxlan-id=78"); b.VXLANID != 78 || b.ParamsDigest == a.ParamsDigest {
-		t.Errorf("another VNI: %d, digest %s and %s", b.VXLANID, b.ParamsDigest, a.ParamsDigest)
+}
+
+// A family the exit cannot serve is withdrawn from the firewall and returns with
+// the exit. The tunnel keeps carrying both, so no peer is rebuilt.
+func TestFamilyWithdrawal(t *testing.T) {
+	cfg := testConfig(t)
+	r := newRig(t, cfg, mkPod("a", "10.42.1.5", 0))
+	r.reconcile(t)
+	if !r.fw.last(t).IPv6Available {
+		t.Fatal("IPv6 is not available with both families")
 	}
-	if got := reply("-vxlan-id=77"); got.VXLANID != 0 {
-		t.Errorf("fou reply carries VXLANID %d", got.VXLANID)
+
+	r.ex.set(exitState(true, false, 1320))
+	r.reconcile(t)
+	if r.fw.last(t).IPv6Available {
+		t.Error("IPv6 is still available without an IPv6 exit")
+	}
+
+	r.ex.set(exitState(true, true, 1320))
+	r.reconcile(t)
+	if !r.fw.last(t).IPv6Available {
+		t.Error("IPv6 did not return with the exit")
+	}
+	if len(r.tun.setups) != 1 {
+		t.Errorf("SetupGateway ran %d times", len(r.tun.setups))
+	}
+}
+
+// The control server answers only after the first reconcile applied the firewall,
+// so a client that learns the gateway IPs finds the tunnel ports open. The answer
+// holds the shared digest and the pod IPs, IPv4 first.
+func TestPublishesTheGatewayConfig(t *testing.T) {
+	cfg := testConfig(t)
+	r := newRig(t, cfg, mkPod("a", "10.42.1.5", 0))
+	if r.a.published.Load() != nil {
+		t.Fatal("the gateway answers before the first reconcile")
+	}
+	r.link.info.Addrs = []netip.Addr{netip.MustParseAddr("fd00::1"), gatewayPodIP}
+	r.reconcile(t)
+	got := r.a.published.Load()
+	if got == nil {
+		t.Fatal("the gateway does not answer after the reconcile")
+	}
+	want := control.Config{
+		ConfigDigest: cfg.Flags.Digest(cfg.Version),
+		WireDigest:   cfg.Flags.WireDigest(),
+		GatewayIPs:   []netip.Addr{gatewayPodIP, netip.MustParseAddr("fd00::1")},
+	}
+	if !reflect.DeepEqual(*got, want) {
+		t.Errorf("config %+v, want %+v", *got, want)
+	}
+	if r.fw.last(t).ControlPort != control.Port {
+		t.Errorf("control port %d in the firewall", r.fw.last(t).ControlPort)
+	}
+}
+
+// A failed firewall apply publishes nothing.
+func TestNothingIsPublishedBeforeTheFirewall(t *testing.T) {
+	cfg := testConfig(t)
+	r := newRig(t, cfg, mkPod("a", "10.42.1.5", 0))
+	r.fw.err = errors.New("nft failed")
+	if err := r.a.reconcile(); err == nil {
+		t.Fatal("a failed firewall is not reported")
+	}
+	if r.a.published.Load() != nil {
+		t.Error("the gateway answers with a firewall that was not applied")
 	}
 }

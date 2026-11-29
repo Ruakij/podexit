@@ -17,7 +17,7 @@ const (
 )
 
 // Addressing are the flags of the tunnel address scheme. The gateway and the
-// webhook take the same ones: the gateway to map pods, the webhook to check static
+// controller take the same ones: the gateway to map pods, the controller to check static
 // addresses and to set the pod DNS servers.
 type Addressing struct {
 	PodCIDRIPv4 string

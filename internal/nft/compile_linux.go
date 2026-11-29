@@ -119,7 +119,12 @@ func parseAddr(want addr.Family) func(string) ([]byte, error) {
 	}
 }
 
+// parseIfName encodes an interface name. The empty name is an error: it would
+// become an all-zero element that matches no interface and hides a missing name.
 func parseIfName(s string) ([]byte, error) {
+	if s == "" {
+		return nil, errors.New("interface name is empty")
+	}
 	if len(s) >= 16 {
 		return nil, fmt.Errorf("interface name %q is too long", s)
 	}

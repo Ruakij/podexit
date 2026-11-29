@@ -8,13 +8,37 @@
         "image": "ghcr.io/ruakij/podexit:1.0.0",
         "args": [
           "client",
-          "-gateway=podexit-gateway.vpn.svc.cluster.local",
-          "-dns-kubernetes=10.43.0.10,fd43::a",
+          "-pod-cidr-ipv4=10.42.0.0/16",
+          "-tunnel-ipv4=198.18.0.0/15",
+          "-tunnel-ipv6=fd00:172:16::/64",
           "-local-cidrs=10.0.0.0/8,fd42::/55",
-          "-keepalive-misses=2"
+          "-tunnel-driver=fou",
+          "-tunnel-outer-family=ipv4",
+          "-fou-port-ipv4=5555",
+          "-fou-port-ipv6=5556",
+          "-gue-port=5557",
+          "-vxlan-id=42",
+          "-vxlan-port=4789",
+          "-tunnel-mtu=0",
+          "-tunnel-timeout=30s",
+          "-gateway-ips=10.43.0.5,fd43::5",
+          "-wire-digest=6d88bcf76eec9805"
         ],
         "resources": {},
         "restartPolicy": "Always",
+        "readinessProbe": {
+          "exec": {
+            "command": [
+              "/podexit",
+              "client",
+              "-probe"
+            ]
+          },
+          "timeoutSeconds": 1,
+          "periodSeconds": 5,
+          "successThreshold": 1,
+          "failureThreshold": 1
+        },
         "startupProbe": {
           "exec": {
             "command": [
@@ -77,7 +101,7 @@
   {
     "op": "add",
     "path": "/metadata/annotations/podexit.ruakij.github.io~1injected",
-    "value": "09265259d0893c78"
+    "value": "89d7c751e3cbe296"
   },
   {
     "op": "add",

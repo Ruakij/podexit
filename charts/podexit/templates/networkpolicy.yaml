@@ -37,8 +37,9 @@ spec:
       {{- include "podexit.selectorLabels" (list . "gateway") | nindent 6 }}
   policyTypes: [Ingress, Egress]
   ingress:
-    # Control and tunnel from the routed namespaces. ipip has no ports, so the rule
-    # names none.
+    # Control and tunnel from the routed namespaces (their pods ask the control port
+    # after the ClusterIP is translated to the gateway pod). ipip has no ports, so the
+    # rule names none.
     - from:
         - {{- toYaml $routed | nindent 10 }}
       {{- if ne .Values.tunnel.driver "ipip" }}
@@ -48,6 +49,13 @@ spec:
         - {protocol: {{ .protocol }}, port: {{ int .port }}}
         {{- end }}
       {{- end }}
+    # The controller reads /v1/config for its readiness and the eviction.
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "podexit.selectorLabels" (list . "controller") | nindent 14 }}
+      ports:
+        - {protocol: TCP, port: 4790}
     # The kubelet probes.
     - ports:
         - {protocol: TCP, port: {{ .Values.gateway.healthPort }}}
@@ -62,7 +70,10 @@ spec:
       ports:
         - {protocol: UDP, port: 53}
         - {protocol: TCP, port: 53}
-    {{- if .Values.cluster.apiServerCIDRs }}
+    {{- /* The pod watch of the gateway needs the API server in every mode. */}}
+    {{- if not .Values.cluster.apiServerCIDRs }}
+    {{- fail "networkPolicy.enabled needs cluster.apiServerCIDRs: the built-in gateway policy has no egress to the API server without it, so the pod watch times out. Set the value or set networkPolicy.gateway" }}
+    {{- end }}
     - to:
         {{- range .Values.cluster.apiServerCIDRs }}
         - ipBlock: {cidr: {{ . | quote }}}
@@ -70,7 +81,6 @@ spec:
       ports:
         - {protocol: TCP, port: 443}
         - {protocol: TCP, port: 6443}
-    {{- end }}
     # The tunnel packets back to the routed pods.
     - to:
         - {{- toYaml $routed | nindent 10 }}
@@ -80,15 +90,6 @@ spec:
         - {protocol: {{ .protocol }}, port: {{ int .port }}}
         {{- end }}
       {{- end }}
-    {{- if .Values.evict.enabled }}
-    # The webhook digest.
-    - to:
-        - podSelector:
-            matchLabels:
-              {{- include "podexit.selectorLabels" (list . "webhook") | nindent 14 }}
-      ports:
-        - {protocol: TCP, port: {{ .Values.webhook.port }}}
-    {{- end }}
     {{- if eq .Values.exit.mode "direct" }}
     # eth0 is the exit.
     - {}
@@ -102,6 +103,56 @@ spec:
         - {protocol: UDP, port: {{ int . }}}
         - {protocol: TCP, port: {{ int . }}}
         {{- end }}
+    {{- end }}
+  {{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "podexit.controllerName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "podexit.labels" . | nindent 4 }}
+    app.kubernetes.io/component: controller
+spec:
+  {{- if .Values.networkPolicy.controller }}
+  {{- include "podexit.policySpec" (list . .Values.networkPolicy.controller) | nindent 2 }}
+  {{- else }}
+  {{- /* Built in: what the controller does, derived from the values. */}}
+  podSelector:
+    matchLabels:
+      {{- include "podexit.selectorLabels" (list . "controller") | nindent 6 }}
+  policyTypes: [Egress]
+  egress:
+    # The gateway: /v1/config for the readiness and the stale check.
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "podexit.selectorLabels" (list . "gateway") | nindent 14 }}
+      ports:
+        - {protocol: TCP, port: 4790}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+    {{- if .Values.evict.enabled }}
+    {{- /* Without this rule the pod watch and the eviction time out, so the controller never evicts. */}}
+    {{- if not .Values.cluster.apiServerCIDRs }}
+    {{- fail "networkPolicy.enabled with evict.enabled needs cluster.apiServerCIDRs: the built-in controller policy has no egress to the API server without it. Set the value, set networkPolicy.controller, or turn evict.enabled off" }}
+    {{- end }}
+    - to:
+        {{- range .Values.cluster.apiServerCIDRs }}
+        - ipBlock: {cidr: {{ . | quote }}}
+        {{- end }}
+      ports:
+        - {protocol: TCP, port: 443}
+        - {protocol: TCP, port: 6443}
     {{- end }}
   {{- end }}
 {{- end }}

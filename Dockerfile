@@ -13,7 +13,7 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} \
 # The binary is static, so the image needs nothing else: no shell or tools for
 # anyone who gets code execution in the gateway or in a routed pod.
 FROM scratch
-# The client and the gateway need root to keep NET_ADMIN, the webhook overrides the
+# The client and the gateway need root to keep NET_ADMIN, the controller overrides the
 # user in its pod spec.
 USER 0:0
 COPY --from=build /out/podexit /podexit

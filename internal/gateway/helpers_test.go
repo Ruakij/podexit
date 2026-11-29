@@ -22,7 +22,6 @@ import (
 
 	"github.com/Ruakij/podexit/internal/addr"
 	"github.com/Ruakij/podexit/internal/annot"
-	"github.com/Ruakij/podexit/internal/api"
 	"github.com/Ruakij/podexit/internal/config"
 	"github.com/Ruakij/podexit/internal/exit"
 	"github.com/Ruakij/podexit/internal/inject"
@@ -35,11 +34,10 @@ import (
 func testConfig(t testing.TB, extra ...string) *config.ResolvedGateway {
 	t.Helper()
 	args := append([]string{
-		"-gateway=gw.vpn.svc", "-routed-namespaces=vpn", "-pod-cidr-ipv4=10.42.0.0/16",
+		"-gateway-service=gw.vpn.svc.cluster.local", "-image=podexit:test", "-routed-namespaces=vpn", "-pod-cidr-ipv4=10.42.0.0/16",
 		"-tunnel-ipv4=198.18.0.0/15", "-tunnel-ipv6=fd00:172:16::/64", "-vpn-interface=wg0",
 		"-local-cidrs=10.0.0.0/8,100.64.0.0/10,fd42::/55", "-dns-kubernetes=10.43.0.10",
 		"-vpn-endpoints=213.152.161.151", "-vpn-ports=1637",
-		"-webhook-url=https://wh.podexit.svc:443", "-webhook-ca=/nonexistent",
 	}, extra...)
 	var g config.Gateway
 	fs := flag.NewFlagSet("gateway", flag.ContinueOnError)
@@ -55,10 +53,6 @@ func testConfig(t testing.TB, extra ...string) *config.ResolvedGateway {
 	r.Version = "test"
 	r.Flags.HealthListen = ""
 	return r
-}
-
-func digestOf(cfg *config.ResolvedGateway) string {
-	return inject.Digest(inject.Config{Version: cfg.Version, Client: cfg.Flags.ClientArgs, Addr: cfg.Addr})
 }
 
 var epoch = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -140,6 +134,16 @@ func (f *fakeTunnel) SetupGateway(c tunnel.GatewayConfig) error {
 	f.setups = append(f.setups, c)
 	f.log.add("setup mtu=%d", c.MTU)
 	return nil
+}
+
+func (f *fakeTunnel) lastSetup(t testing.TB) tunnel.GatewayConfig {
+	t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.setups) == 0 {
+		t.Fatal("SetupGateway did not run")
+	}
+	return f.setups[len(f.setups)-1]
 }
 
 func (f *fakeTunnel) AddPeer(p tunnel.Peer) error {
@@ -266,45 +270,18 @@ type fakeLink struct{ info LinkInfo }
 
 func (l *fakeLink) Info() (LinkInfo, error) { return l.info, nil }
 
-type recordedEvent struct{ pod, reason, message string }
-
-type fakeEvents struct {
-	mu  sync.Mutex
-	got []recordedEvent
-}
-
-func (e *fakeEvents) Event(o runtime.Object, _, reason, message string) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	p := o.(*corev1.Pod)
-	e.got = append(e.got, recordedEvent{podKey(p), reason, message})
-}
-
-func (e *fakeEvents) reasons(pod string) []string {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	var out []string
-	for _, ev := range e.got {
-		if ev.pod == pod {
-			out = append(out, ev.reason)
-		}
-	}
-	return out
-}
-
 // rig is an agent on fakes.
 type rig struct {
-	a      *Agent
-	cfg    *config.ResolvedGateway
-	cs     *fake.Clientset
-	tun    *fakeTunnel
-	fw     *fakeFirewall
-	rt     *fakeRouter
-	ex     *fakeExit
-	link   *fakeLink
-	events *fakeEvents
-	log    *callLog
-	ctx    context.Context
+	a    *Agent
+	cfg  *config.ResolvedGateway
+	cs   *fake.Clientset
+	tun  *fakeTunnel
+	fw   *fakeFirewall
+	rt   *fakeRouter
+	ex   *fakeExit
+	link *fakeLink
+	log  *callLog
+	ctx  context.Context
 }
 
 var gatewayPodIP = netip.MustParseAddr("10.42.0.1")
@@ -314,12 +291,11 @@ func newRig(t *testing.T, cfg *config.ResolvedGateway, pods ...*corev1.Pod) *rig
 	log := &callLog{}
 	r := &rig{
 		cfg: cfg, log: log,
-		tun:    &fakeTunnel{log: log, peers: map[netip.Addr]tunnel.Peer{}, failAdd: map[netip.Addr]bool{}, failRemove: map[netip.Addr]bool{}, ports: []tunnel.Port{{Proto: "udp", Number: 5555, Family: addr.IPv4}, {Proto: "udp", Number: 5556, Family: addr.IPv6}}},
-		fw:     &fakeFirewall{log: log},
-		rt:     &fakeRouter{log: log},
-		ex:     &fakeExit{st: exitState(true, true, 1320), ch: make(chan exit.Event, 8)},
-		link:   &fakeLink{info: LinkInfo{MTU: 1500, Addrs: []netip.Addr{gatewayPodIP}}},
-		events: &fakeEvents{},
+		tun:  &fakeTunnel{log: log, peers: map[netip.Addr]tunnel.Peer{}, failAdd: map[netip.Addr]bool{}, failRemove: map[netip.Addr]bool{}, ports: []tunnel.Port{{Proto: "udp", Number: 5555, Family: addr.IPv4}, {Proto: "udp", Number: 5556, Family: addr.IPv6}}},
+		fw:   &fakeFirewall{log: log},
+		rt:   &fakeRouter{log: log},
+		ex:   &fakeExit{st: exitState(true, true, 1320), ch: make(chan exit.Event, 8)},
+		link: &fakeLink{info: LinkInfo{MTU: 1500, Addrs: []netip.Addr{gatewayPodIP}}},
 	}
 	objs := make([]runtime.Object, len(pods))
 	for i, p := range pods {
@@ -328,8 +304,7 @@ func newRig(t *testing.T, cfg *config.ResolvedGateway, pods ...*corev1.Pod) *rig
 	r.cs = fake.NewSimpleClientset(objs...)
 	a, err := newAgent(cfg, Deps{
 		Clientset: r.cs, Tunnel: r.tun, Firewall: r.fw, Router: r.rt, Exit: r.ex, Pod: r.link,
-		Events: r.events,
-	}, Options{InstanceID: "inst"})
+	}, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -387,8 +362,11 @@ func tunnelAddr(t testing.TB, cfg *config.ResolvedGateway, ip string, f addr.Fam
 	return a
 }
 
-func hello(r *rig, src string) *api.HelloReply {
-	return r.a.handler.HandleHello(netip.MustParseAddr(src), &api.Hello{ClientVersion: "test"})
+func (r *rig) hasPeer(ip string) bool {
+	r.tun.mu.Lock()
+	defer r.tun.mu.Unlock()
+	_, ok := r.tun.peers[netip.MustParseAddr(ip)]
+	return ok
 }
 
 func has(lines []string, prefix string) bool {

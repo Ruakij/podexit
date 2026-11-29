@@ -13,6 +13,7 @@ import (
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netns"
 	"golang.org/x/sys/unix"
+	"k8s.io/klog/v2"
 
 	"github.com/Ruakij/podexit/internal/addr"
 	"github.com/Ruakij/podexit/internal/nft"
@@ -64,6 +65,14 @@ func (l *linuxHost) Confine(cidrs []netip.Prefix) error {
 
 func (l *linuxHost) SetDefaults(defs []route.TunnelDefault) error {
 	return l.router.SetTunnelDefaults(defs)
+}
+
+func (l *linuxHost) FlushConntrack(a netip.Addr) error {
+	n, err := l.router.FlushConntrack(a)
+	if err == nil && n > 0 {
+		klog.V(2).InfoS("conntrack entries of the old gateway flushed", "gatewayPod", a, "entries", n)
+	}
+	return err
 }
 
 func (l *linuxHost) PodLink() (podLink, error) {
