@@ -83,7 +83,7 @@ done
 
 # denyPrivileged=false drops the ephemeral container rule and sets the controller flag.
 off=$(helm template ci "$chart" -n "$release_ns" -f "$chart/ci/fou-vpn-values.yaml" --set controller.denyPrivileged=false)
-if grep -q 'ephemeralContainers' <<<"$off" || ! grep -q -- '-deny-privileged=false' <<<"$off"; then
+if printf '%s\n' "$off" | grep -q 'ephemeralContainers' || ! printf '%s\n' "$off" | grep -q -- '-deny-privileged=false'; then
 	echo "controller.denyPrivileged=false does not switch the privileged checks off" >&2
 	fail=1
 fi
