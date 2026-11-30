@@ -255,15 +255,42 @@ if helm template ci "$chart" -n "$release_ns" >/dev/null 2>&1; then
 	fail=1
 fi
 
-# The built-in gateway and controller policies without an API server rule would cut the
-# pod watch, the eviction and the leader lease.
-for extra in "" "--set evict.enabled=false"; do
-	# shellcheck disable=SC2086
-	if helm template ci "$chart" -n "$release_ns" -f "$chart/ci/fou-vpn-values.yaml" --set cluster.apiServerCIDRs=null $extra >/dev/null 2>&1; then
-		echo "a built-in NetworkPolicy renders without API server egress (${extra:-evict on})" >&2
+# The built-in gateway and controller policies allow the API server on TCP 443 and 6443:
+# to cluster.apiServerCIDRs, and to cluster.localCIDRs while that is empty. The controller
+# rule is absent while it needs no API (evict off, tls.existingSecret set).
+api_blocks() {
+	# prints the ipBlock cidrs of the egress rule with port 6443 of the policy named $2
+	printf '%s\n' "$1" | awk -v RS='---' -v name="$2" '/\nkind: NetworkPolicy\n/ && index($0, "name: " name "\n") {
+		n = split($0, l, "\n"); for (i = 1; i <= n; i++) {
+			if (l[i] ~ /cidr:/) { c = l[i]; sub(/.*cidr: /, "", c); sub(/}.*/, "", c); gsub(/"/, "", c); cur = cur (cur == "" ? "" : ",") c }
+			if (l[i] ~ /^ +- to:/) { if (hit) print cur; cur = ""; hit = 0 }
+			if (l[i] ~ /port: 6443/) hit = 1
+		}
+		if (hit) print cur
+	}'
+}
+for pol in ci-podexit-gateway ci-podexit-controller; do
+	set=$(helm template ci "$chart" -n "$release_ns" -f "$chart/ci/fou-vpn-values.yaml")
+	if [ "$(api_blocks "$set" "$pol")" != "100.64.0.0/10" ]; then
+		echo "$pol: the API server egress does not follow cluster.apiServerCIDRs" >&2
+		fail=1
+	fi
+	# fou-vpn lists its own localCIDRs, ipip takes the default ones
+	none=$(helm template ci "$chart" -n "$release_ns" -f "$chart/ci/fou-vpn-values.yaml" --set cluster.apiServerCIDRs=null)
+	if [ "$(api_blocks "$none" "$pol")" != "10.0.0.0/8,192.168.0.0/16,100.64.0.0/10,fd42::/55,fd43::/108" ]; then
+		echo "$pol: the API server egress is not cluster.localCIDRs without cluster.apiServerCIDRs" >&2
+		fail=1
+	fi
+	none=$(helm template ci "$chart" -n "$release_ns" -f "$chart/ci/ipip-values.yaml" --set cluster.apiServerCIDRs=null)
+	if [ "$(api_blocks "$none" "$pol")" != "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7" ]; then
+		echo "$pol: the API server egress is not the default cluster.localCIDRs without cluster.apiServerCIDRs" >&2
 		fail=1
 	fi
 done
+if [ -n "$(api_blocks "$(helm template ci "$chart" -n "$release_ns" -f "$chart/ci/fou-vpn-values.yaml" --set evict.enabled=false --set tls.existingSecret=x)" ci-podexit-controller)" ]; then
+	echo "the controller policy has an API server rule while it needs no API" >&2
+	fail=1
+fi
 if ! helm template ci "$chart" -n "$release_ns" -f "$chart/ci/fou-vpn-values.yaml" --set cluster.apiServerCIDRs=null --set networkPolicy.enabled=false >/dev/null 2>&1; then
 	echo "the chart needs the API server CIDRs while the NetworkPolicy is off" >&2
 	fail=1

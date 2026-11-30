@@ -58,8 +58,12 @@ cluster:
   # the gateway refuses to start otherwise. NodeLocal DNSCache (169.254.20.10 by default)
   # needs its address in cluster.localCIDRs.
   dnsServers: []
-  # -- Networks of the API server for the built-in gateway NetworkPolicy, as the gateway
-  # connects to it (after service load balancing). Empty renders no egress rule for it.
+  # -- Networks of the API server for the built-in gateway and controller NetworkPolicies
+  # (egress on TCP 443 and 6443), optional. Empty allows both ports to cluster.localCIDRs.
+  # An ipBlock rule matches the address of the API server endpoint after the CNI has
+  # resolved the kubernetes Service (the node address of the control plane, not the
+  # ClusterIP), so list that. A narrower value is better, for example the control plane
+  # node addresses as /32 and /128 entries.
   apiServerCIDRs: []
 
 exit:
@@ -186,7 +190,7 @@ guardPolicy:
 # certificate without a restart and writes the CA into the caBundle of the
 # MutatingWebhookConfiguration. The chart renders no caBundle and no Secret data, so a
 # GitOps tool that diffs the desired fields shows no difference. The controller reads the
-# API for this, so networkPolicy needs cluster.apiServerCIDRs.
+# API for this, so the controller NetworkPolicy allows the API server (cluster.apiServerCIDRs).
 #   + needs no other component
 #   + the Secret goes with the release (helm uninstall, a prune)
 #   - a ClusterRole grants get and patch on the one MutatingWebhookConfiguration, and
@@ -364,14 +368,15 @@ networkPolicy:
           - {protocol: UDP, port: '{{ include "podexit.clientPort" (list . 1) }}'}
   # -- NetworkPolicy spec for the gateway pod: ingress from the routed namespaces on the
   # control and tunnel ports, from the controller on the control port and the health port,
-  # egress to the API server (cluster.apiServerCIDRs, for the pod watch), kube-dns, the
-  # routed namespaces on the tunnel ports and the VPN endpoints (anywhere in direct mode).
-  # The chart fails without cluster.apiServerCIDRs.
+  # egress to the API server (cluster.apiServerCIDRs, cluster.localCIDRs if empty, for the
+  # pod watch), kube-dns, the routed namespaces on the tunnel ports and the VPN endpoints
+  # (anywhere in direct mode).
   # Empty renders the built-in spec, a non-empty spec replaces it.
   gateway: {}
   # -- NetworkPolicy spec for the controller pods: egress to the gateway on the control port,
-  # kube-dns and the API server (cluster.apiServerCIDRs, for the pod watch, the eviction,
-  # the leader lease and the certificate Secret). The chart fails without
-  # cluster.apiServerCIDRs while evict is enabled or tls.existingSecret is empty. Ingress stays open, since the API server calls the webhook from the node network.
+  # kube-dns and the API server (cluster.apiServerCIDRs, cluster.localCIDRs if empty, for the
+  # pod watch, the eviction, the leader lease and the certificate Secret). The API rule is
+  # absent while evict is off and tls.existingSecret is set. Ingress stays open, since the
+  # API server calls the webhook from the node network.
   # Empty renders the built-in spec, a non-empty spec replaces it.
   controller: {}

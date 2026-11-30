@@ -58,7 +58,7 @@ func (w *podWatch) waitSynced(ctx context.Context, timeout time.Duration) bool {
 		if ctx.Err() != nil {
 			return false
 		}
-		klog.ErrorS(nil, "the pod caches are not synced, so nothing is evicted: check that the API server is reachable (NetworkPolicy egress, cluster.apiServerCIDRs) and that the Roles grant list and watch on pods",
+		klog.ErrorS(nil, "the pod caches are not synced, so nothing is evicted: check that the API server is reachable (NetworkPolicy egress, cluster.apiServerCIDRs or cluster.localCIDRs) and that the Roles grant list and watch on pods",
 			"after", timeout)
 	}
 }
