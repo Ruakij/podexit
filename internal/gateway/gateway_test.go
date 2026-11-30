@@ -9,17 +9,23 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/watch"
+	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/Ruakij/podexit/internal/addr"
 	"github.com/Ruakij/podexit/internal/annot"
 	"github.com/Ruakij/podexit/internal/config"
 	"github.com/Ruakij/podexit/internal/control"
 	"github.com/Ruakij/podexit/internal/exit"
+	"github.com/Ruakij/podexit/internal/nft"
 	"github.com/Ruakij/podexit/internal/tunnel"
 )
 
@@ -472,9 +478,9 @@ func TestRunWithStopsAndKeepsTheTable(t *testing.T) {
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		r.fw.mu.Lock()
-		n := len(r.fw.specs)
+		peers := len(r.fw.specs) > 0 && len(r.fw.specs[len(r.fw.specs)-1].Peers) > 0
 		r.fw.mu.Unlock()
-		if n > 0 {
+		if peers {
 			break
 		}
 		time.Sleep(5 * time.Millisecond)
@@ -590,5 +596,52 @@ func TestNothingIsPublishedBeforeTheFirewall(t *testing.T) {
 	}
 	if r.a.published.Load() != nil {
 		t.Error("the gateway answers with a firewall that was not applied")
+	}
+}
+
+// The input chain drops a reply of a connection that began before the table, so
+// the table is loaded before the first request to the API server.
+func TestFirewallLoadsBeforeTheAPIIsUsed(t *testing.T) {
+	cfg := testConfig(t)
+	r := newRig(t, cfg)
+	r.log.take()
+	cs := fake.NewSimpleClientset()
+	cs.PrependReactor("*", "*", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		r.log.add("api %s", a.GetVerb())
+		return false, nil, nil
+	})
+	cs.PrependWatchReactor("*", func(k8stesting.Action) (bool, watch.Interface, error) {
+		r.log.add("api watch")
+		return false, nil, nil
+	})
+	a, err := newAgent(cfg, Deps{
+		Clientset: cs, Tunnel: r.tun, Firewall: r.fw, Router: r.rt, Exit: r.ex, Pod: r.link,
+	}, Options{ControlListen: "127.0.0.1:0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	defer func() {
+		cancel()
+		wg.Wait()
+	}()
+	if err := a.start(ctx, &wg); err != nil {
+		t.Fatal(err)
+	}
+	log := r.log.take()
+	nftAt, apiAt := indexOf(log, "nft "), indexOf(log, "api ")
+	if nftAt < 0 || apiAt < 0 || nftAt > apiAt {
+		t.Fatalf("the firewall must load before the first API request: %v", log)
+	}
+	specs := r.fw.specs
+	if len(specs) == 0 || len(specs[0].Peers) != 0 {
+		t.Fatalf("the table before the first reconcile has peers: %+v", specs)
+	}
+	if len(specs[0].TunnelPorts) == 0 {
+		t.Error("the table before the first reconcile has no tunnel ports")
+	}
+	if _, err := nft.RenderGateway(specs[0]); err != nil {
+		t.Errorf("the table before the first reconcile does not render: %v", err)
 	}
 }
