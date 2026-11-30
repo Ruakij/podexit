@@ -67,7 +67,8 @@ func TestMain(m *testing.M) {
 	} else {
 		code = m.Run()
 	}
-	if code != 0 {
+	// E2E_DIAGNOSE prints the cluster state of a passing run too.
+	if code != 0 || os.Getenv("E2E_DIAGNOSE") != "" {
 		diagnose()
 	}
 	if os.Getenv("E2E_KEEP") == "" {
@@ -287,17 +288,55 @@ func helmPodexit(extra ...string) error {
 	return stream(exec.Command("helm", args...))
 }
 
+// diagnose prints the cluster state of a failed run.
 func diagnose() {
-	for _, args := range [][]string{
-		{"get", "pods", "-A", "-o", "wide"},
+	args := [][]string{
+		{"get", "nodes,pods", "-A", "-o", "wide"},
 		{"-n", routedNS, "get", "events", "--sort-by=.lastTimestamp"},
 		{"-n", releaseNS, "get", "events", "--sort-by=.lastTimestamp"},
-		{"-n", releaseNS, "logs", "-l", "app.kubernetes.io/instance=podexit", "--all-containers", "--tail=60", "--prefix"},
-		{"-n", routedNS, "logs", "-l", "e2e=client", "-c", "podexit-client", "--tail=40", "--prefix"},
-		{"-n", "kube-system", "exec", "ds/cilium", "--", "cilium-dbg", "status", "--brief"},
-	} {
-		_ = stream(exec.Command("kubectl", append([]string{"--context", kubeCtx}, args...)...))
 	}
+	if cni == "cilium" {
+		args = append(args, []string{"-n", "kube-system", "exec", "ds/cilium", "--", "cilium-dbg", "status", "--brief"})
+	}
+	for _, a := range args {
+		diagnoseStep(a...)
+	}
+	diagnoseControl()
+}
+
+// diagnoseControl prints the logs of the gateway and the controller.
+func diagnoseControl() {
+	diagnoseStep("-n", releaseNS, "logs", "-l", "app.kubernetes.io/instance=podexit", "--all-containers",
+		"--tail=60", "--prefix")
+}
+
+// diagnosePods prints what explains a routed pod that fails: its description with the
+// events, the logs of the client sidecar (current and previous run), the gateway and
+// the controller. selector is a pod name or "-l", "label=value". It must run before
+// the pod is deleted.
+func diagnosePods(ns string, selector ...string) {
+	fmt.Fprintf(os.Stderr, "e2e: diagnostics for %s in %s\n", strings.Join(selector, " "), ns)
+	diagnoseStep(append([]string{"-n", ns, "describe", "pod"}, selector...)...)
+	diagnoseStep(append([]string{"-n", ns, "logs"}, append(selector, "-c", "podexit-client", "--tail=200", "--prefix")...)...)
+	diagnoseStep(append([]string{"-n", ns, "logs"}, append(selector, "-c", "podexit-client", "--previous", "--tail=200", "--prefix")...)...)
+	diagnoseControl()
+}
+
+// diagnoseOnFailure registers a cleanup that prints diagnosePods when the test has
+// failed. Cleanups run last in first out, so call it after the cleanup that deletes the
+// pods.
+func diagnoseOnFailure(t *testing.T, ns string, selector ...string) {
+	t.Helper()
+	t.Cleanup(func() {
+		if t.Failed() {
+			diagnosePods(ns, selector...)
+		}
+	})
+}
+
+func diagnoseStep(args ...string) {
+	fmt.Fprintf(os.Stderr, "e2e: kubectl %s\n", strings.Join(args, " "))
+	_ = stream(exec.Command("kubectl", append([]string{"--context", kubeCtx}, args...)...))
 }
 
 // pollUntil retries cond every two seconds. It reports the last error on timeout.
