@@ -76,15 +76,15 @@ app.kubernetes.io/component: {{ index . 1 }}
 {{- end -}}
 
 {{- /*
-The webhook serving certificate secret. With tls.mode self the controller owns it
-under a name of its own, so a Secret of tls.secretName is never read or overwritten by
-a switch of the mode.
+The webhook serving certificate secret. Without tls.existingSecret the controller owns
+it under a name of its own, so a Secret of tls.existingSecret is never read or
+overwritten.
 */ -}}
 {{- define "podexit.tlsSecret" -}}
-{{- if eq .Values.tls.mode "self" -}}
-{{- printf "%s-self-tls" (include "podexit.controllerName" .) -}}
+{{- if .Values.tls.existingSecret -}}
+{{- .Values.tls.existingSecret -}}
 {{- else -}}
-{{- .Values.tls.secretName -}}
+{{- printf "%s-self-tls" (include "podexit.controllerName" .) -}}
 {{- end -}}
 {{- end -}}
 
@@ -102,7 +102,7 @@ a switch of the mode.
 
 {{- /* "true" while the controller pods need the API: it keeps the certificate or evicts. */ -}}
 {{- define "podexit.controllerAPI" -}}
-{{- or .Values.evict.enabled (eq .Values.tls.mode "self") -}}
+{{- or .Values.evict.enabled (not .Values.tls.existingSecret) -}}
 {{- end -}}
 
 {{- /* Checks that apply to the whole release. */ -}}
@@ -113,14 +113,11 @@ a switch of the mode.
 {{- if has .Release.Namespace .Values.routedNamespaces -}}
 {{- fail (printf "the release namespace %s must not be in routedNamespaces: the webhook runs there, and failurePolicy Fail would block its own pods" .Release.Namespace) -}}
 {{- end -}}
-{{- if not (has .Values.tls.mode (list "self" "secret")) -}}
-{{- fail (printf "tls.mode must be self or secret, got %q" .Values.tls.mode) -}}
+{{- if or (hasKey .Values.tls "mode") (hasKey .Values.tls "secretName") -}}
+{{- fail "tls.mode and tls.secretName are replaced by tls.existingSecret: set it to the name of a Secret with the certificate, or leave it empty for the self-managed one" -}}
 {{- end -}}
-{{- if and (eq .Values.tls.mode "secret") (not .Values.tls.secretName) -}}
-{{- fail "tls.secretName is required with tls.mode secret: the name of the kubernetes.io/tls Secret with the webhook certificate" -}}
-{{- end -}}
-{{- if and (eq .Values.tls.mode "self") .Values.tls.caBundle -}}
-{{- fail "tls.caBundle needs tls.mode secret: with tls.mode self the controller writes the caBundle" -}}
+{{- if and .Values.tls.caBundle (not .Values.tls.existingSecret) -}}
+{{- fail "tls.caBundle needs tls.existingSecret: without it the controller writes the caBundle" -}}
 {{- end -}}
 {{- if hasKey (default (dict) .Values.globalLabels) "app.kubernetes.io/component" -}}
 {{- fail "globalLabels must not set app.kubernetes.io/component, the chart sets it per component" -}}

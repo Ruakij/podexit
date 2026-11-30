@@ -8,7 +8,7 @@ The evicting controller replicas elect a leader through one Lease in the release
 namespace. get and update are limited to that Lease by name. create cannot be limited
 by name, because the name of an object is not known to the API server before it exists,
 so the Role allows create on any Lease of the release namespace.
-With tls.mode self the controller keeps the content of the Secret of its serving
+Without tls.existingSecret the controller keeps the content of the Secret of its serving
 certificate, which the chart creates, and the caBundle of its MutatingWebhookConfiguration.
 get and update are limited to that Secret by name, and a Role of the release namespace
 grants them. The MutatingWebhookConfiguration is cluster-scoped, so get and patch on that
@@ -135,7 +135,7 @@ subjects:
     name: {{ include "podexit.controllerName" . }}
     namespace: {{ .Release.Namespace }}
 {{- end }}
-{{- if eq .Values.tls.mode "self" }}
+{{- if not .Values.tls.existingSecret }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role

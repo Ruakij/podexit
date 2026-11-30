@@ -1,4 +1,4 @@
-{{- if eq .Values.tls.mode "self" }}
+{{- if not .Values.tls.existingSecret }}
 {{- /*
 RBAC cannot say which fields of its MutatingWebhookConfiguration the controller may
 change. This policy limits its service account to the CA bundle, so a compromised
