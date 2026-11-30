@@ -131,9 +131,6 @@ overwritten.
 {{- if not .Values.cluster.localCIDRs -}}
 {{- fail "cluster.localCIDRs is required: the cluster networks that stay outside the exit, including the pod, service and node networks" -}}
 {{- end -}}
-{{- if not .Values.cluster.dnsServers -}}
-{{- fail "cluster.dnsServers is required: the kube-dns addresses of both families" -}}
-{{- end -}}
 {{- if and .Values.tunnel.ipv4 (not .Values.cluster.podCIDRIPv4) -}}
 {{- fail "cluster.podCIDRIPv4 is required while tunnel.ipv4 is set" -}}
 {{- end -}}

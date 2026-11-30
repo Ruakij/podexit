@@ -166,3 +166,43 @@ func TestGatewaySysctl(t *testing.T) {
 		t.Errorf("missing sysctl tree: exit code = %d, want %d", code, exitError)
 	}
 }
+
+func TestGatewaySysctlNameservers(t *testing.T) {
+	root := t.TempDir()
+	for _, rel := range []string{"proc/sys/net/ipv4/ip_forward", "proc/sys/net/ipv6/conf/all/forwarding"} {
+		p := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("0\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := procRoot
+	procRoot = root
+	t.Cleanup(func() { procRoot = old })
+
+	dir := t.TempDir()
+	resolvConf := filepath.Join(dir, "resolv.conf")
+	out := filepath.Join(dir, "nameservers")
+	args := []string{"gateway-sysctl", "-resolv-conf=" + resolvConf, "-nameservers-file=" + out}
+	e, _, errOut := testEnv(nil)
+
+	if err := os.WriteFile(resolvConf, []byte("search x\nnameserver 10.43.0.10\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if code := run(context.Background(), args, e); code != exitOK {
+		t.Fatalf("exit code = %d: %s", code, errOut)
+	}
+	if b, _ := os.ReadFile(out); string(b) != "10.43.0.10\n" {
+		t.Errorf("nameservers = %q", b)
+	}
+
+	// A loopback resolver fails the init container, so the pod does not start.
+	if err := os.WriteFile(resolvConf, []byte("nameserver 127.0.0.11\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if code := run(context.Background(), args, e); code != exitError {
+		t.Errorf("loopback resolver: exit code = %d, want %d", code, exitError)
+	}
+}

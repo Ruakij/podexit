@@ -262,4 +262,38 @@ if ! helm template ci "$chart" -n "$release_ns" -f "$chart/ci/fou-vpn-values.yam
 	fail=1
 fi
 
+# Without cluster.dnsServers the first init container copies the nameservers of the pod
+# resolv.conf into an emptyDir that the gateway reads. With it neither exists.
+nodns=$(helm template ci "$chart" -n "$release_ns" -f "$chart/ci/fou-vpn-values.yaml" --set cluster.dnsServers=null)
+for want in '-nameservers-file=/run/podexit/nameservers\]' '- -dns-kubernetes-file=/run/podexit/nameservers' 'name: podexit-nameservers' 'mountPath: /run/podexit}$' 'mountPath: /run/podexit, readOnly: true'; do
+	if ! printf '%s\n' "$nodns" | grep -q -- "$want"; then
+		echo "an empty cluster.dnsServers does not render: $want" >&2
+		fail=1
+	fi
+done
+if printf '%s\n' "$nodns" | grep -q -- '- -dns-kubernetes='; then
+	echo "an empty cluster.dnsServers still renders -dns-kubernetes" >&2
+	fail=1
+fi
+# The copy is made by the first init container, before any VPN container can run.
+if ! printf '%s\n' "$nodns" | awk -v RS='---' '/\nkind: Deployment\n/ && /name: ci-podexit-gateway\n/ {
+	i = index($0, "initContainers:")
+	rest = substr($0, i)
+	n = index(rest, "- name: ")
+	first = substr(rest, n, index(substr(rest, n), "\n") - 1)
+	ok = (first == "- name: sysctl" && index(rest, "-nameservers-file=") > n && index(rest, "-nameservers-file=") < index(rest, "containers:\n        - name: gateway"))
+} END { exit !ok }'; then
+	echo "the nameservers copy does not run in the first init container" >&2
+	fail=1
+fi
+withdns=$(helm template ci "$chart" -n "$release_ns" -f "$chart/ci/fou-vpn-values.yaml")
+if printf '%s\n' "$withdns" | grep -q -E -- 'name: podexit-nameservers|-dns-kubernetes-file|-nameservers-file'; then
+	echo "cluster.dnsServers renders the nameservers copy" >&2
+	fail=1
+fi
+if ! printf '%s\n' "$withdns" | grep -q -- '- -dns-kubernetes=10.43.0.10,fd43::a'; then
+	echo "cluster.dnsServers does not render -dns-kubernetes" >&2
+	fail=1
+fi
+
 exit $fail

@@ -7,12 +7,14 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 
 	"k8s.io/apimachinery/pkg/util/validation"
 
 	"github.com/Ruakij/podexit/internal/addr"
 	"github.com/Ruakij/podexit/internal/annot"
+	"github.com/Ruakij/podexit/internal/resolv"
 )
 
 // Exit modes.
@@ -48,11 +50,13 @@ type Gateway struct {
 	VPNInterface     string
 	RoutedNamespaces List
 
-	// DNSKubernetes are the kube-dns addresses of both families.
-	DNSKubernetes   List
-	DNSLocalDomains List
-	DNSUpstream     string
-	DNSZone         string
+	// DNSKubernetes are the kube-dns addresses of both families. DNSKubernetesFile
+	// names a file with them, one per line, that is read while DNSKubernetes is empty.
+	DNSKubernetes     List
+	DNSKubernetesFile string
+	DNSLocalDomains   List
+	DNSUpstream       string
+	DNSZone           string
 
 	PeerTraffic string
 	NAT         string
@@ -79,10 +83,11 @@ func (g *Gateway) Register(fs *flag.FlagSet) {
 	fs.StringVar(&g.VPNInterface, "vpn-interface", "", "name of the VPN interface, "+DefaultVPNInterface+" if empty; vpn mode only")
 	fs.Var(&g.RoutedNamespaces, "routed-namespaces", "comma separated namespaces whose pods are routed through this gateway, required")
 
-	fs.Var(&g.DNSKubernetes, "dns-kubernetes", "comma separated kube-dns addresses of both families, required")
+	fs.Var(&g.DNSKubernetes, "dns-kubernetes", "comma separated kube-dns addresses of both families")
+	fs.StringVar(&g.DNSKubernetesFile, "dns-kubernetes-file", "", "file with the kube-dns addresses, one per line (written by gateway-sysctl -nameservers-file), read while -dns-kubernetes is empty")
 	fs.Var(&g.DNSLocalDomains, "dns-local-domains", "comma separated domains answered by -dns-kubernetes")
 	_ = g.DNSLocalDomains.Set(DefaultDNSLocalDomain)
-	fs.StringVar(&g.DNSUpstream, "dns-upstream", "", "resolver for all other names, ip or ip:port; "+DefaultDNSUpstream+" in vpn mode if empty, required in direct mode")
+	fs.StringVar(&g.DNSUpstream, "dns-upstream", "", "resolver for all other names, ip or ip:port; if empty "+DefaultDNSUpstream+" in vpn mode and the first -dns-kubernetes address in direct mode")
 	fs.StringVar(&g.DNSZone, "dns-zone", DefaultDNSZone, "zone of the names the gateway answers for routed pods")
 
 	fs.StringVar(&g.PeerTraffic, "peer-traffic", string(annot.ScopeNone), "widest scope of pod to pod traffic through the tunnel: none, workload, namespace, cluster")
@@ -157,7 +162,7 @@ func (g Gateway) Resolve() (*ResolvedGateway, error) {
 	var errs errList
 	r := &ResolvedGateway{Flags: g}
 	r.ResolvedClientArgs = g.resolve(&errs)
-	r.DNSKubernetes = parseAddrs("dns-kubernetes", g.DNSKubernetes, &errs)
+	r.DNSKubernetes = g.resolveKubernetesDNS(&errs)
 
 	switch g.Exit {
 	case ExitVPN, ExitDirect:
@@ -211,6 +216,19 @@ func (g Gateway) resolveKubernetesReverse(errs *errList) []netip.Prefix {
 		}
 	}
 	return append(out, parsePrefixes("service-cidr", g.ServiceCIDRs, errs)...)
+}
+
+// resolveKubernetesDNS returns -dns-kubernetes, or the addresses in
+// -dns-kubernetes-file while the flag is empty.
+func (g Gateway) resolveKubernetesDNS(errs *errList) []netip.Addr {
+	if len(g.DNSKubernetes) == 0 && g.DNSKubernetesFile != "" {
+		list, err := resolv.ReadList(g.DNSKubernetesFile)
+		if err != nil {
+			errs.addf("-dns-kubernetes-file: %w", err)
+		}
+		return list
+	}
+	return parseAddrs("dns-kubernetes", g.DNSKubernetes, errs)
 }
 
 func (g Gateway) resolveNamespaces(errs *errList) []string {
@@ -280,10 +298,26 @@ func (g Gateway) resolveDNS(r *ResolvedGateway, errs *errList) {
 		errs.addf("-dns-zone %q is not a domain: %s", g.DNSZone, strings.Join(msgs, ", "))
 	}
 
+	// In vpn mode an address outside -local-cidrs goes into the VPN, so the cluster DNS
+	// (kube-dns, or NodeLocal DNSCache on 169.254.20.10) must be local.
+	if g.Exit == ExitVPN {
+		for _, d := range r.DNSKubernetes {
+			if !slices.ContainsFunc(r.LocalCIDRs, func(l netip.Prefix) bool { return l.Contains(d) }) {
+				errs.addf("the cluster DNS address %s is outside -local-cidrs, so its queries would enter the VPN: add it to cluster.localCIDRs", d)
+			}
+		}
+	}
+
 	up := g.DNSUpstream
 	if up == "" {
 		if g.Exit == ExitDirect {
-			errs.addf("-dns-upstream is required with -exit %s, there is no VPN resolver", ExitDirect)
+			// The cluster DNS forwards the names outside the cluster, and the gateway
+			// reaches it as any pod does.
+			if len(r.DNSKubernetes) == 0 {
+				errs.addf("-dns-upstream is required with -exit %s without -dns-kubernetes or -dns-kubernetes-file, there is no VPN resolver", ExitDirect)
+				return
+			}
+			r.DNSUpstream = netip.AddrPortFrom(r.DNSKubernetes[0], 53)
 			return
 		}
 		up = DefaultDNSUpstream

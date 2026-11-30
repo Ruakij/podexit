@@ -45,7 +45,13 @@ cluster:
   # the gateway reaches (with Cilium socket load balancing the node address of the API
   # server, which is 100.64.0.0/10 with NetBird).
   localCIDRs: []
-  # -- Addresses of kube-dns of both families, required
+  # -- Addresses of kube-dns of both families, optional. Empty takes the nameservers of the
+  # /etc/resolv.conf of the gateway pod (dnsPolicy ClusterFirst, so kube-dns or NodeLocal
+  # DNSCache), which the first init container copies before a VPN container can rewrite the
+  # file. The pod fails to start if there is none or one is a loopback address. In vpn mode
+  # every address must lie inside cluster.localCIDRs, or its queries would enter the VPN, so
+  # the gateway refuses to start otherwise. NodeLocal DNSCache (169.254.20.10 by default)
+  # needs its address in cluster.localCIDRs.
   dnsServers: []
   # -- Networks of the API server for the built-in gateway NetworkPolicy, as the gateway
   # connects to it (after service load balancing). Empty renders no egress rule for it.

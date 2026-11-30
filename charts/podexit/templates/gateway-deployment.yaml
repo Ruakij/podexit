@@ -47,14 +47,22 @@ spec:
         # sysctl is in the Kubernetes safe set. This container sets both and exits, so
         # it is the only privileged one. privileged grants every capability and the API
         # server rejects allowPrivilegeEscalation: false together with it.
+        # Without cluster.dnsServers it also copies the nameservers of /etc/resolv.conf,
+        # which the whole pod shares, before a VPN container can rewrite the file. The
+        # container runs first, so the copy is the cluster DNS (kube-dns or NodeLocal
+        # DNSCache). It fails on none or a loopback one, so the pod does not start.
         - name: sysctl
           image: {{ include "podexit.image" . | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          args: [gateway-sysctl, -v={{ .Values.logLevel }}]
+          args: [gateway-sysctl, -v={{ .Values.logLevel }}{{ if not .Values.cluster.dnsServers }}, -nameservers-file=/run/podexit/nameservers{{ end }}]
           securityContext:
             privileged: true
             runAsUser: 0
             readOnlyRootFilesystem: true
+          {{- if not .Values.cluster.dnsServers }}
+          volumeMounts:
+            - {name: podexit-nameservers, mountPath: /run/podexit}
+          {{- end }}
         {{- with .Values.gateway.extraInitContainers }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -73,7 +81,11 @@ spec:
             - -vpn-ports={{ join "," .Values.exit.vpn.ports }}
             {{- end }}
             {{- end }}
+            {{- if .Values.cluster.dnsServers }}
             - -dns-kubernetes={{ join "," .Values.cluster.dnsServers }}
+            {{- else }}
+            - -dns-kubernetes-file=/run/podexit/nameservers
+            {{- end }}
             - -dns-local-domains={{ join "," (concat (list .Values.cluster.domain) .Values.dns.extraLocalDomains) }}
             {{- with .Values.dns.upstream }}
             - -dns-upstream={{ . }}
@@ -122,14 +134,24 @@ spec:
             capabilities:
               drop: [ALL]
               add: [NET_ADMIN]
+          {{- if not .Values.cluster.dnsServers }}
+          volumeMounts:
+            - {name: podexit-nameservers, mountPath: /run/podexit, readOnly: true}
+          {{- end }}
           resources:
             {{- toYaml .Values.gateway.resources | nindent 12 }}
         {{- with .Values.gateway.extraContainers }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
-      {{- with .Values.gateway.extraVolumes }}
+      {{- if or (not .Values.cluster.dnsServers) .Values.gateway.extraVolumes }}
       volumes:
+        {{- if not .Values.cluster.dnsServers }}
+        - name: podexit-nameservers
+          emptyDir: {medium: Memory, sizeLimit: 1Mi}
+        {{- end }}
+        {{- with .Values.gateway.extraVolumes }}
         {{- toYaml . | nindent 8 }}
+        {{- end }}
       {{- end }}
       {{- with .Values.gateway.nodeSelector }}
       nodeSelector:
