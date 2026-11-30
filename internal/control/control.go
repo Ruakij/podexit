@@ -96,9 +96,9 @@ func Fetch(ctx context.Context, target string, opts ...Option) (Config, error) {
 		return Config{}, fmt.Errorf("the gateway answers %s", resp.Status)
 	}
 	var c Config
-	dec := json.NewDecoder(io.LimitReader(resp.Body, maxResponse))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&c); err != nil {
+	// Unknown fields are accepted: a gateway of a newer release can add fields, and
+	// the wire digest decides whether the client still works with it.
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxResponse)).Decode(&c); err != nil {
 		return Config{}, fmt.Errorf("decode the config: %w", err)
 	}
 	if err := c.Validate(); err != nil {

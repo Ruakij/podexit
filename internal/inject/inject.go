@@ -124,17 +124,41 @@ func (c Config) PodDigest(clusterIPs []netip.Addr) string {
 	return PodDigest(PodDigestInput{ConfigDigest: c.ConfigDigest(), ClusterIPs: clusterIPs})
 }
 
-// ClientArgs are the arguments of the client container, subcommand first: the
-// shared client flags, the cluster IPs of the gateway Service and what the pod
-// annotations ask for.
-func (c Config) ClientArgs(clusterIPs []netip.Addr, ann annot.Annotations) []string {
+// GatewayIPsArg is the value of the -gateway-ips flag of the client for clusterIPs,
+// in any order of them.
+func GatewayIPsArg(clusterIPs []netip.Addr) string {
 	ips := make([]string, 0, len(clusterIPs))
 	for _, a := range clusterIPs {
 		ips = append(ips, a.Unmap().String())
 	}
 	sort.Strings(ips)
+	return strings.Join(ips, ",")
+}
+
+// ClientFlag reads the value of the flag name from the arguments the webhook
+// rendered into the client container of p. It reports false for a pod without that
+// container or flag.
+func ClientFlag(p *corev1.Pod, name string) (string, bool) {
+	for _, c := range p.Spec.InitContainers {
+		if c.Name != ContainerName {
+			continue
+		}
+		prefix := "-" + name + "="
+		for _, a := range c.Args {
+			if v, ok := strings.CutPrefix(a, prefix); ok && v != "" {
+				return v, true
+			}
+		}
+	}
+	return "", false
+}
+
+// ClientArgs are the arguments of the client container, subcommand first: the
+// shared client flags, the cluster IPs of the gateway Service and what the pod
+// annotations ask for.
+func (c Config) ClientArgs(clusterIPs []netip.Addr, ann annot.Annotations) []string {
 	args := append([]string{"client"}, c.Shared.ClientArgs.Args()...)
-	args = append(args, "-"+config.GatewayIPsFlag+"="+strings.Join(ips, ","))
+	args = append(args, "-"+config.GatewayIPsFlag+"="+GatewayIPsArg(clusterIPs))
 	args = append(args, "-"+config.WireDigestFlag+"="+c.Shared.WireDigest())
 	if ann.Families != nil {
 		fams := make([]string, 0, len(ann.Families))

@@ -405,3 +405,134 @@ func TestEvictionRefusedKeepsGoing(t *testing.T) {
 		t.Errorf("evicted %v after a refusal", names(r.evicted))
 	}
 }
+
+// sidecar gives the pod the client container the webhook renders for ips, with the
+// shared flags of ic.
+func sidecar(ic inject.Config, ips []netip.Addr) func(*corev1.Pod) {
+	return func(p *corev1.Pod) {
+		p.Spec.InitContainers = []corev1.Container{inject.Container(ic, ips, annot.Annotations{})}
+	}
+}
+
+// withArgs replaces the arguments of the client container.
+func withArgs(args ...string) func(*corev1.Pod) {
+	return func(p *corev1.Pod) {
+		p.Spec.InitContainers = []corev1.Container{{Name: inject.ContainerName, Args: args}}
+	}
+}
+
+func TestCutOff(t *testing.T) {
+	r := newRig(t)
+	ic := r.ic
+	wire := "-wire-digest=" + ic.Shared.WireDigest()
+	ips := "-gateway-ips=" + inject.GatewayIPsArg(ipsA)
+	other := ic
+	other.Shared.TunnelDriver = "ipip"
+	older := ic
+	older.Version = "0.9.0"
+	older.Shared.Image = "img:0"
+	for name, tt := range map[string]struct {
+		mod  func(*corev1.Pod)
+		want bool
+	}{
+		"current sidecar":      {sidecar(ic, ipsA), false},
+		"other order of IPs":   {sidecar(ic, []netip.Addr{ipsA[1], ipsA[0]}), false},
+		"older release, image": {sidecar(older, ipsA), false},
+		"wire digest differs":  {sidecar(other, ipsA), true},
+		"gateway IPs differ":   {sidecar(ic, ipsB), true},
+		"no wire digest":       {withArgs("client", ips), true},
+		"no gateway IPs":       {withArgs("client", wire), true},
+		"empty wire digest":    {withArgs("client", ips, "-wire-digest="), true},
+		"no sidecar":           {nil, true},
+		"both match":           {withArgs("client", wire, ips), false},
+	} {
+		if got := r.e.cutOff(mkPod("vpn", pod{name: "p", digest: "stale", mod: tt.mod}), ipsA); got != tt.want {
+			t.Errorf("%s: cutOff = %v, want %v", name, got, tt.want)
+		}
+	}
+	if other.Shared.WireDigest() == ic.Shared.WireDigest() {
+		t.Fatal("the test config does not change the wire digest")
+	}
+	if older.Shared.WireDigest() != ic.Shared.WireDigest() || older.PodDigest(ipsA) == ic.PodDigest(ipsA) {
+		t.Fatal("the older config must keep the wire digest and change the pod digest")
+	}
+}
+
+func TestEvictionWindow(t *testing.T) {
+	win, err := config.ParseWindow("22:00-04:00")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := newRig(t)
+	r.e.window = win
+	r.e.now = func() time.Time { return r.now }
+	older := r.ic
+	older.Version = "0.9.0"
+	broken := r.ic
+	broken.Shared.TunnelDriver = "ipip"
+	r.pods = []*corev1.Pod{
+		mkPod("vpn", pod{name: "compat-old", digest: "stale", created: t0, owned: true, mod: sidecar(older, ipsA)}),
+		mkPod("vpn", pod{name: "compat-new", digest: "stale", created: t0.Add(time.Minute), owned: true, mod: sidecar(older, ipsA)}),
+	}
+	pass := func(at string) []string {
+		r.evicted = nil
+		v, _ := time.Parse("15:04", at)
+		r.now = time.Date(2026, 1, 2, v.Hour(), v.Minute(), 0, 0, time.UTC)
+		r.e.pass(context.Background())
+		return names(r.evicted)
+	}
+	if got := pass("12:00"); len(got) != 0 {
+		t.Fatalf("evicted %v outside the window", got)
+	}
+	if r.e.waiting != 2 {
+		t.Errorf("waiting = %d, want 2", r.e.waiting)
+	}
+	if got := pass("04:00"); len(got) != 0 {
+		t.Fatalf("evicted %v at the end of the window", got)
+	}
+	if got, want := pass("23:30"), []string{"vpn/compat-old"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("evicted %v inside the window, want %v", got, want)
+	}
+	if r.e.waiting != 0 {
+		t.Errorf("waiting = %d inside the window", r.e.waiting)
+	}
+	if got, want := pass("01:00"), []string{"vpn/compat-old"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("evicted %v after midnight, want %v", got, want)
+	}
+
+	// Pods that are cut off go first and at any time, a younger one before an older
+	// compatible one.
+	r.pods = append(r.pods,
+		mkPod("vpn", pod{name: "wire", digest: "stale", created: t0.Add(time.Hour), owned: true, mod: sidecar(broken, ipsA)}),
+		mkPod("vpn", pod{name: "ips", digest: "stale", created: t0.Add(2 * time.Hour), owned: true, mod: sidecar(r.ic, ipsB)}),
+	)
+	if got, want := pass("12:00"), []string{"vpn/wire"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("evicted %v outside the window, want %v", got, want)
+	}
+	if r.e.waiting != 2 {
+		t.Errorf("waiting = %d, want the 2 compatible pods", r.e.waiting)
+	}
+	r.pods = append(r.pods[:2:2], r.pods[3])
+	if got, want := pass("12:00"), []string{"vpn/ips"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("evicted %v, want %v", got, want)
+	}
+	r.pods = r.pods[:2]
+	if got := pass("12:00"); len(got) != 0 {
+		t.Errorf("evicted %v while only compatible pods are left", got)
+	}
+	if got, want := pass("22:00"), []string{"vpn/compat-old"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("evicted %v at the start of the window, want %v", got, want)
+	}
+}
+
+// Without a window the compatible pods go at any time, one per pass.
+func TestNoWindowEvictsCompatiblePods(t *testing.T) {
+	r := newRig(t)
+	older := r.ic
+	older.Version = "0.9.0"
+	r.pods = []*corev1.Pod{mkPod("vpn", pod{name: "a", digest: "stale", created: t0, owned: true, mod: sidecar(older, ipsA)})}
+	r.e.pass(context.Background())
+	if want := []string{"vpn/a"}; !reflect.DeepEqual(names(r.evicted), want) {
+		t.Errorf("evicted %v, want %v", names(r.evicted), want)
+	}
+}

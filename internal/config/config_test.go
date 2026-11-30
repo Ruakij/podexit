@@ -440,10 +440,15 @@ func TestController(t *testing.T) {
 		"tunnel v6 size":    {extra("-tunnel-ipv6=fd00::/48"), "must be a /64"},
 		"both off":          {extra("-tunnel-ipv4=", "-tunnel-ipv6="), "both tunnel families are off"},
 		"no gateway":        {extra("-gateway-service="), "-gateway-service is required"},
+		"window malformed":  {extra("-evict-window=25:00-01:00"), "-evict-window"},
+		"window empty span": {extra("-evict-window=03:00-03:00"), "-evict-window"},
 	} {
 		if err := parseController(t, tt.args...).Validate(); err == nil || !strings.Contains(err.Error(), tt.want) {
 			t.Errorf("%s: error = %v, want it to contain %q", name, err, tt.want)
 		}
+	}
+	if r, err := parseController(t, extra("-evict-window=22:00-04:00")...).Resolve(); err != nil || r.EvictWindow.String() != "22:00-04:00" {
+		t.Errorf("-evict-window: %+v, %v", r, err)
 	}
 	if err := parseController(t, extra("-listen=127.0.0.1:8443")...).Validate(); err != nil {
 		t.Errorf("host:port listen rejected: %v", err)

@@ -101,7 +101,7 @@ func Run(ctx context.Context, cfg *config.ResolvedController) error {
 		}
 		pods := newPodWatch(cs, cfg.Namespaces)
 		pods.start(ctx)
-		e := &evictor{inject: ic, gw: g, tracker: tr, pods: pods.list, evict: evictFunc(cs), bypassed: map[string]bool{}, reported: map[string]bool{}}
+		e := &evictor{inject: ic, gw: g, tracker: tr, pods: pods.list, evict: evictFunc(cs), window: cfg.EvictWindow, bypassed: map[string]bool{}, reported: map[string]bool{}}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()

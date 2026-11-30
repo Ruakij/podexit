@@ -160,10 +160,19 @@ forwardAllow: []
 evict:
   # -- The controller evicts pods whose sidecar differs from the one it renders now, one at
   # a time, so they come back with the current sidecar. It needs the pods and pods/eviction
-  # permissions in the routed namespaces. Off keeps the pods and logs nothing about them.
+  # permissions in the routed namespaces. Pods whose sidecar cannot work with the gateway
+  # any more go at once, the others wait for evict.window. Off keeps the pods and logs
+  # nothing about them.
   enabled: true
   # -- Minimum time between two evictions
   interval: 30s
+  # -- Daily window in UTC, HH:MM-HH:MM, in which stale pods whose sidecar still works with
+  # the gateway are evicted, for example 02:00-04:00. It may cross midnight (22:00-04:00).
+  # Empty is any time. A sidecar is incompatible when its wire digest or gateway IPs differ
+  # from the current ones. Such a pod is already cut off, so it is replaced at once, outside
+  # the window too. The other stale pods (an older release or image, other shared flags)
+  # wait for the window. `kubectl rollout restart` replaces pods by hand.
+  window: ""
 
 # -- klog verbosity of all components, 4 logs DNS queries
 logLevel: 2
