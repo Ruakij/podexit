@@ -6,6 +6,10 @@ metadata:
   labels:
     {{- include "podexit.labels" . | nindent 4 }}
     app.kubernetes.io/component: gateway
+  {{- with (include "podexit.annotations" (list . .Values.gateway.annotations)) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
 spec:
   # One gateway per release, the clients follow it when it is replaced. Recreate
   # keeps two gateways from owning the pod addresses at once.

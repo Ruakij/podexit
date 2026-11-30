@@ -8,6 +8,7 @@ package webhook
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -50,6 +51,9 @@ type Hooks struct {
 	// Observe, if set, gets the pod digest of every admission that renders a
 	// sidecar.
 	Observe func(podDigest string)
+	// Certificate, if set, returns the serving certificate, nil while there is none.
+	// Unset, the server serves the pair in -tls-dir and reloads it on change.
+	Certificate func() *tls.Certificate
 }
 
 type server struct {
@@ -81,6 +85,7 @@ func newServer(cfg *config.ResolvedController, hooks Hooks) (*server, error) {
 			certFile: filepath.Join(cfg.Flags.TLSDir, certFile),
 			keyFile:  filepath.Join(cfg.Flags.TLSDir, keyFile),
 			interval: certPollInterval,
+			source:   hooks.Certificate,
 		},
 	}
 	for _, ns := range cfg.Namespaces {
@@ -111,7 +116,9 @@ func Run(ctx context.Context, cfg *config.ResolvedController, hooks Hooks) error
 // serve runs the HTTPS and the probe server on the given listeners until ctx ends
 // or one of them fails.
 func (s *server) serve(ctx context.Context, httpsLn, healthLn net.Listener) error {
-	s.certs.poll()
+	if s.certs.source == nil {
+		s.certs.poll()
+	}
 
 	https := newHTTPServer(s.handler())
 	https.TLSConfig = s.tlsConfig()
@@ -121,7 +128,9 @@ func (s *server) serve(ctx context.Context, httpsLn, healthLn net.Listener) erro
 	watched := make(chan struct{})
 	go func() {
 		defer close(watched)
-		s.certs.watch(watchCtx)
+		if s.certs.source == nil {
+			s.certs.watch(watchCtx)
+		}
 	}()
 
 	errc := make(chan error, 2)

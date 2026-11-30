@@ -1,0 +1,68 @@
+{{- if eq .Values.tls.mode "self" }}
+{{- /*
+RBAC cannot say which fields of its MutatingWebhookConfiguration the controller may
+change. This policy limits its service account to the CA bundle, so a compromised
+controller cannot repoint its webhook.
+*/ -}}
+{{- $sa := printf "system:serviceaccount:%s:%s" .Release.Namespace (include "podexit.controllerName" .) }}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ include "podexit.webhookName" . }}-webhook
+  labels:
+    {{- include "podexit.labels" . | nindent 4 }}
+  {{- with (include "podexit.annotations" (list .)) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [admissionregistration.k8s.io]
+        apiVersions: [v1]
+        operations: [UPDATE]
+        resources: [mutatingwebhookconfigurations]
+        resourceNames: [{{ include "podexit.webhookName" . }}]
+        scope: Cluster
+  matchConditions:
+    - name: controller
+      expression: request.userInfo.username == {{ $sa | quote }}
+  validations:
+    - expression: >-
+        object.metadata.?labels == oldObject.metadata.?labels &&
+        object.metadata.?annotations == oldObject.metadata.?annotations &&
+        object.metadata.?finalizers == oldObject.metadata.?finalizers &&
+        object.metadata.?ownerReferences == oldObject.metadata.?ownerReferences &&
+        object.webhooks.size() == oldObject.webhooks.size() &&
+        object.webhooks.all(w, oldObject.webhooks.exists(o,
+          o.name == w.name &&
+          o.clientConfig.?service == w.clientConfig.?service &&
+          o.clientConfig.?url == w.clientConfig.?url &&
+          o.?rules == w.?rules &&
+          o.?failurePolicy == w.?failurePolicy &&
+          o.?matchPolicy == w.?matchPolicy &&
+          o.?namespaceSelector == w.?namespaceSelector &&
+          o.?objectSelector == w.?objectSelector &&
+          o.?sideEffects == w.?sideEffects &&
+          o.?timeoutSeconds == w.?timeoutSeconds &&
+          o.?admissionReviewVersions == w.?admissionReviewVersions &&
+          o.?reinvocationPolicy == w.?reinvocationPolicy &&
+          o.?matchConditions == w.?matchConditions))
+      message: the controller can change only the CA bundle of its webhooks
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ include "podexit.webhookName" . }}-webhook
+  labels:
+    {{- include "podexit.labels" . | nindent 4 }}
+  {{- with (include "podexit.annotations" (list .)) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+spec:
+  policyName: {{ include "podexit.webhookName" . }}-webhook
+  validationActions: [Deny]
+{{- end }}

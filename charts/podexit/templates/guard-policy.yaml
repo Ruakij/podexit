@@ -5,6 +5,10 @@ metadata:
   name: {{ include "podexit.fullname" . }}-guard-{{ .Release.Namespace }}
   labels:
     {{- include "podexit.labels" . | nindent 4 }}
+  {{- with (include "podexit.annotations" (list .)) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
 spec:
   failurePolicy: Fail
   matchConstraints:
@@ -46,6 +50,10 @@ metadata:
   name: {{ include "podexit.fullname" . }}-guard-{{ .Release.Namespace }}
   labels:
     {{- include "podexit.labels" . | nindent 4 }}
+  {{- with (include "podexit.annotations" (list .)) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
 spec:
   policyName: {{ include "podexit.fullname" . }}-guard-{{ .Release.Namespace }}
   validationActions: [Deny]

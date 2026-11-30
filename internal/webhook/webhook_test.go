@@ -407,6 +407,44 @@ func TestTLS13Only(t *testing.T) {
 	}
 }
 
+// A Certificate hook replaces the files: the server serves what it returns, follows a
+// change without a reload tick and is not ready while it returns nil.
+func TestCertificateHook(t *testing.T) {
+	dir := t.TempDir()
+	writeCert(t, dir, 7)
+	pair, err := tls.LoadX509KeyPair(filepath.Join(dir, "tls.crt"), filepath.Join(dir, "tls.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeCert(t, dir, 8)
+	pair2, err := tls.LoadX509KeyPair(filepath.Join(dir, "tls.crt"), filepath.Join(dir, "tls.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cur atomic.Pointer[tls.Certificate]
+	hooks := testHooks()
+	hooks.Certificate = cur.Load
+	s, err := newServer(testResolved(t), hooks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := start(t, s)
+	if code, _ := get(t, tlsClient(0), r.healthURL+"/readyz"); code != http.StatusServiceUnavailable {
+		t.Fatalf("readyz without a certificate: %d", code)
+	}
+	cur.Store(&pair)
+	if got := peerSerial(t, r.httpsAddr); got != 7 {
+		t.Fatalf("serial %d, want 7", got)
+	}
+	if code, _ := get(t, tlsClient(0), r.healthURL+"/readyz"); code != http.StatusOK {
+		t.Fatalf("readyz with a certificate: %d", code)
+	}
+	cur.Store(&pair2)
+	if got := peerSerial(t, r.httpsAddr); got != 8 {
+		t.Fatalf("serial %d, want 8", got)
+	}
+}
+
 func TestCertReload(t *testing.T) {
 	s := testServer(t)
 	dir := filepath.Dir(s.certs.certFile)

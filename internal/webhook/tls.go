@@ -22,14 +22,16 @@ func (s *server) tlsConfig() *tls.Config {
 	}
 }
 
-// certReloader serves the certificate of two files and picks up a change by
-// polling their metadata. The kubelet replaces a mounted Secret by swapping a
+// certReloader serves the certificate of source if it is set. Otherwise it serves
+// the certificate of two files and picks up a change by polling their metadata. The kubelet replaces a mounted Secret by swapping a
 // symlink, so a stat that follows links sees a new file. A pair that does not
 // load, as when only one of the two files is replaced yet, leaves the previous
 // certificate in place and is retried at the next tick.
 type certReloader struct {
 	certFile, keyFile string
 	interval          time.Duration
+	// source, if set, owns the certificate and the files are not read.
+	source func() *tls.Certificate
 
 	cert atomic.Pointer[tls.Certificate]
 
@@ -38,10 +40,17 @@ type certReloader struct {
 	lastErr string
 }
 
-func (r *certReloader) loaded() bool { return r.cert.Load() != nil }
+func (r *certReloader) current() *tls.Certificate {
+	if r.source != nil {
+		return r.source()
+	}
+	return r.cert.Load()
+}
+
+func (r *certReloader) loaded() bool { return r.current() != nil }
 
 func (r *certReloader) getCertificate(*tls.ClientHelloInfo) (*tls.Certificate, error) {
-	c := r.cert.Load()
+	c := r.current()
 	if c == nil {
 		return nil, errors.New("no certificate loaded")
 	}

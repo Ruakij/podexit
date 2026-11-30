@@ -31,15 +31,68 @@ for f in "$chart"/ci/*-values.yaml; do
 	"$kubeconform" -strict -summary -kubernetes-version 1.33.0 \
 		-schema-location default -schema-location "$schemas" "$out"
 
-	if grep -q '^kind: ClusterRole' "$out"; then
-		echo "$f: renders a ClusterRole, the gateway RBAC is namespaced" >&2
+	# The default tls.mode is self: the controller keeps its own certificate, so the
+	# release has no cert-manager object, no rendered caBundle and no mounted
+	# certificate, and the RBAC for it is limited by name.
+	if grep -q 'cert-manager.io' "$out"; then
+		echo "$f: the default mode renders a cert-manager object or annotation" >&2
 		fail=1
 	fi
-	# The controller mounts its token only while it evicts.
-	want=false
-	awk -v RS='---' '/kind: Role/ && /pods\/eviction/ { ok = 1 } END { exit !ok }' "$out" && want=true
-	if ! awk -v RS='---' -v want="$want" '/kind: ServiceAccount/ && /podexit-controller/ && index($0, "automountServiceAccountToken: " want) { ok = 1 } END { exit !ok }' "$out"; then
-		echo "$f: the controller ServiceAccount token mount does not follow evict.enabled ($want)" >&2
+	if grep -q 'caBundle' "$out"; then
+		echo "$f: the chart renders a caBundle, the controller writes it" >&2
+		fail=1
+	fi
+	if grep -q 'secretName:' "$out"; then
+		echo "$f: the controller mounts a Secret in the default mode" >&2
+		fail=1
+	fi
+	if ! grep -q -- '- -tls-mode=self' "$out"; then
+		echo "$f: the controller does not run with -tls-mode=self" >&2
+		fail=1
+	fi
+	if [ "$(grep -c '^kind: ClusterRole$' "$out")" != 1 ] || [ "$(grep -c '^kind: ClusterRoleBinding$' "$out")" != 1 ]; then
+		echo "$f: want exactly one ClusterRole and one ClusterRoleBinding, for the webhook configuration" >&2
+		fail=1
+	fi
+	if ! awk -v RS='---' '/\nkind: ClusterRole\n/ { n++; if (gsub(/verbs:/, "&") == 1 && /resources: \[mutatingwebhookconfigurations\]/ && /resourceNames: \[ci-podexit-controller-podexit\]/ && /verbs: \[get, patch\]/) ok++ } END { exit !(n == 1 && ok == 1) }' "$out"; then
+		echo "$f: the ClusterRole is not get and patch on the one MutatingWebhookConfiguration by name" >&2
+		fail=1
+	fi
+	# The controller gets and updates the one Secret by name and cannot create it: the chart
+	# renders it empty, so an upgrade and a GitOps diff leave the controller data alone.
+	if ! awk -v RS='---' '/\nkind: Role\n/ && /name: ci-podexit-controller-tls/ && /namespace: podexit/ { n++; if (gsub(/verbs:/, "&") == 1 && /resources: \[secrets\]\n    resourceNames: \[ci-podexit-controller-self-tls\]\n    verbs: \[get, update\]/) ok++ } END { exit !(n == 1 && ok == 1) }' "$out"; then
+		echo "$f: the Secret Role is not get and update by resourceNames only" >&2
+		fail=1
+	fi
+	if [ "$(awk -v RS='---' '/\nkind: (Cluster)?Role\n/' "$out" | grep -c 'resources: \[secrets\]')" != 1 ]; then
+		echo "$f: something besides the Secret Role touches secrets" >&2
+		fail=1
+	fi
+	if ! awk -v RS='---' '/\nkind: Secret\n/ && /name: ci-podexit-controller-self-tls\n/ && /namespace: podexit/ && /type: Opaque/ && /podexit.ruakij.github.io\/managed-by: podexit-controller\n/ && !/\ndata:/ && !/\nstringData:/ { ok++ } END { exit !(ok == 1) }' "$out" || [ "$(grep -c '^kind: Secret$' "$out")" != 1 ]; then
+		echo "$f: want one empty Opaque Secret ci-podexit-controller-self-tls with the label podexit.ruakij.github.io/managed-by: podexit-controller" >&2
+		fail=1
+	fi
+	# The Secret has a name of its own, so a Secret of cert-manager is never adopted. The
+	# controller can change only the CA bundle of its webhook.
+	if ! grep -q -- '- -tls-secret=ci-podexit-controller-self-tls$' "$out" || grep -q 'resourceNames: \[ci-podexit-controller-tls\]' "$out"; then
+		echo "$f: the self mode does not use a Secret name of its own" >&2
+		fail=1
+	fi
+	for want in 'name: ci-podexit-controller-podexit-webhook' \
+		'request.userInfo.username == "system:serviceaccount:podexit:ci-podexit-controller"' \
+		'resourceNames: \[ci-podexit-controller-podexit\]'; do
+		if ! grep -q -- "$want" "$out"; then
+			echo "$f: the TLS policy does not render: $want" >&2
+			fail=1
+		fi
+	done
+	if [ "$(grep -c '^kind: ValidatingAdmissionPolicyBinding$' "$out")" != 2 ]; then
+		echo "$f: want the guard binding and the webhook configuration binding" >&2
+		fail=1
+	fi
+	# The controller mounts its token while it evicts or keeps its certificate.
+	if ! awk -v RS='---' '/kind: ServiceAccount/ && /podexit-controller/ && index($0, "automountServiceAccountToken: true") { ok = 1 } END { exit !ok }' "$out"; then
+		echo "$f: the controller ServiceAccount does not mount its token in tls.mode self" >&2
 		fail=1
 	fi
 	if ! grep -q 'failurePolicy: Fail' "$out" || ! grep -q 'reinvocationPolicy: IfNeeded' "$out"; then
@@ -62,7 +115,7 @@ for f in "$chart"/ci/*-values.yaml; do
 		echo "$f: the control Service is not a ClusterIP Service on TCP" >&2
 		fail=1
 	fi
-	if grep -q -- ' - -\(gateway\|webhook-url\|webhook-ca\|keepalive-misses\|vpn-mtu\)=' "$out"; then
+	if grep -q -E -- ' - -(gateway|webhook-url|webhook-ca|keepalive-misses|vpn-mtu)=' "$out"; then
 		echo "$f: a removed flag is rendered" >&2
 		fail=1
 	fi
@@ -79,6 +132,76 @@ for f in "$chart"/ci/*-values.yaml; do
 		fail=1
 	fi
 	rm -rf "$dir"
+done
+
+# tls.mode certManager renders the cert-manager objects and injection, no rendered caBundle,
+# no ClusterRole and no Secret RBAC, and the controller mounts its token only while it evicts.
+for evict in true false; do
+	cmdir=$(mktemp -d)
+	cm=$cmdir/out.yaml
+	helm template ci "$chart" -n "$release_ns" -f "$chart/ci/fou-vpn-values.yaml" --set tls.mode=certManager --set evict.enabled=$evict >"$cm"
+	"$kubeconform" -strict -summary -kubernetes-version 1.33.0 \
+		-schema-location default -schema-location "$schemas" "$cm"
+	for want in 'kind: Certificate' 'kind: Issuer' 'cert-manager.io/inject-ca-from: podexit/ci-podexit-controller' 'secretName: ci-podexit-controller-tls'; do
+		if ! grep -q -- "$want" "$cm"; then
+			echo "tls.mode certManager (evict $evict) does not render: $want" >&2
+			fail=1
+		fi
+	done
+	if grep -q -E 'caBundle|^kind: (ClusterRole|Secret)$|resources: \[secrets\]|-tls-mode=self|userInfo.username' "$cm"; then
+		echo "tls.mode certManager (evict $evict) renders a caBundle, a ClusterRole, a Secret, Secret RBAC, a TLS policy or the self mode flag" >&2
+		fail=1
+	fi
+	if ! awk -v RS='---' -v want="$evict" '/kind: ServiceAccount/ && /podexit-controller/ && index($0, "automountServiceAccountToken: " want) { ok = 1 } END { exit !ok }' "$cm"; then
+		echo "tls.mode certManager: the controller token mount does not follow evict.enabled ($evict)" >&2
+		fail=1
+	fi
+	rm -rf "$cmdir"
+done
+# An own issuer replaces the chart CA chain.
+own=$(helm template ci "$chart" -n "$release_ns" -f "$chart/ci/fou-vpn-values.yaml" --set tls.mode=certManager --set tls.certManager.issuerRef.name=mine --set tls.certManager.issuerRef.kind=ClusterIssuer)
+if ! printf '%s\n' "$own" | grep -q 'name: mine' || printf '%s\n' "$own" | grep -q 'kind: Issuer'; then
+	echo "tls.certManager.issuerRef does not replace the CA chain of the chart" >&2
+	fail=1
+fi
+
+# globalAnnotations and globalLabels reach every resource but no pod template, and the
+# annotations of one resource win.
+common=$(helm template ci "$chart" -n "$release_ns" -f "$chart/ci/fou-vpn-values.yaml" \
+	--set-string globalAnnotations.example\\.com/a=common --set-string globalLabels.team=blue \
+	--set-string controller.annotations.example\\.com/a=own)
+bad=$(printf '%s\n' "$common" | awk -v RS='---' '
+	/\nkind: / {
+		match($0, /\nkind: [A-Za-z]+/)
+		k = substr($0, RSTART + 1, RLENGTH - 1)
+		if (gsub(/example.com\/a: /, "&") != 1) print k ": annotation"
+		if (gsub(/team: blue/, "&") != 1) print k ": label"
+	}')
+if [ -n "$bad" ]; then
+	echo "globalAnnotations or globalLabels are not on every resource exactly once (pod templates stay out):" >&2
+	echo "$bad" >&2
+	fail=1
+fi
+if ! printf '%s\n' "$common" | awk -v RS='---' '/\nkind: Deployment\n/ && /name: ci-podexit-controller\n/ && /example.com\/a: own/ { ok = 1 } END { exit !ok }'; then
+	echo "controller.annotations does not override globalAnnotations" >&2
+	fail=1
+fi
+# A number (whole or fractional) or boolean in a label or annotation map renders as a string, and a null map
+# is an empty one.
+nums=$(helm template ci "$chart" -n "$release_ns" -f "$chart/ci/fou-vpn-values.yaml" \
+	--set globalLabels.num=1 --set globalAnnotations.flag=true --set-json 'globalLabels.frac=1.5' \
+	--set controller.webhookAnnotations=null \
+	--set controller.annotations=null --set gateway.serviceAnnotations=null) || nums=
+if [ -z "$nums" ] || ! printf '%s\n' "$nums" | grep -q '^    num: "1"$' || ! printf '%s\n' "$nums" | grep -q '^    flag: "true"$' \
+	|| ! printf '%s\n' "$nums" | grep -q '^    frac: "1.5"$'; then
+	echo "a number or boolean in globalLabels or globalAnnotations is not rendered as a string, or a null annotation map fails" >&2
+	fail=1
+fi
+for bad in tls.mode=other 'globalLabels.app\.kubernetes\.io/component=x'; do
+	if helm template ci "$chart" -n "$release_ns" -f "$chart/ci/fou-vpn-values.yaml" --set "$bad" >/dev/null 2>&1; then
+		echo "the chart accepts $bad" >&2
+		fail=1
+	fi
 done
 
 # denyPrivileged=false drops the ephemeral container rule and sets the controller flag.

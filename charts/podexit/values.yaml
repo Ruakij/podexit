@@ -3,6 +3,16 @@ nameOverride: ""
 # -- Overrides the full resource name prefix
 fullnameOverride: ""
 
+# -- Labels added to every resource the chart renders, not to pods (see controller.podLabels
+# and gateway.podLabels). The chart labels win on a clash, and app.kubernetes.io/component
+# is not allowed.
+globalLabels: {}
+# -- Annotations added to every resource the chart renders, not to pods (see
+# controller.podAnnotations and gateway.podAnnotations). The annotations of a single
+# resource (controller.annotations and its siblings) merge with them, and their value
+# wins on the same key.
+globalAnnotations: {}
+
 image:
   # -- Image of the controller, the gateway and the injected client sidecar
   repository: ghcr.io/ruakij/podexit
@@ -149,10 +159,27 @@ guardPolicy:
   enabled: true
 
 tls:
+  # -- Who provides the serving certificate of the webhook.
+  #
+  # self (default): the chart renders an empty Secret in the release namespace, and the
+  # controller fills it with a self-signed CA (10 years) and a serving certificate
+  # (1 year) for its Service. It renews each after two thirds of its lifetime, serves
+  # the certificate without a restart and writes the CA into the caBundle of the
+  # MutatingWebhookConfiguration. The chart renders no caBundle and no Secret data, so
+  # a GitOps tool that diffs the desired fields shows no difference. The controller
+  # reads the API for this, so networkPolicy needs cluster.apiServerCIDRs.
+  #   + needs no other component
+  #   + the Secret goes with the release (helm uninstall, a prune)
+  #   - a ClusterRole grants get and patch on the one MutatingWebhookConfiguration, and
+  #     a ValidatingAdmissionPolicy limits its update to the caBundle
+  # certManager: cert-manager issues the certificate, from tls.certManager.issuerRef or
+  # from a self-signed CA chain of its own, and injects the CA. It needs cert-manager.
+  mode: self
   certManager:
-    # -- Issuer of the webhook certificate, for example {name: ca, kind: ClusterIssuer}.
-    # Empty creates a self-signed CA chain of its own. The issuer has to put the CA into
-    # ca.crt of the Secret, which the API server verifies the webhook with.
+    # -- Issuer of the webhook certificate with tls.mode certManager, for example
+    # {name: ca, kind: ClusterIssuer}. Empty creates a self-signed CA chain of its own.
+    # The issuer has to put the CA into ca.crt of the Secret, which the API server
+    # verifies the webhook with.
     issuerRef: {}
 
 controller:
@@ -180,6 +207,15 @@ controller:
       memory: 32Mi
     limits:
       memory: 128Mi
+  # -- Annotations of the controller Deployment
+  annotations: {}
+  # -- Annotations of the controller Service
+  serviceAnnotations: {}
+  # -- Annotations of the controller ServiceAccount
+  serviceAccountAnnotations: {}
+  # -- Annotations of the MutatingWebhookConfiguration. With tls.mode certManager the chart
+  # sets cert-manager.io/inject-ca-from.
+  webhookAnnotations: {}
   # -- Annotations of the controller pods
   podAnnotations: {}
   # -- Extra labels of the controller pods
@@ -220,6 +256,12 @@ gateway:
   extraInitContainers: []
   # -- Volumes for extraContainers and extraInitContainers
   extraVolumes: []
+  # -- Annotations of the gateway Deployment
+  annotations: {}
+  # -- Annotations of the gateway Service
+  serviceAnnotations: {}
+  # -- Annotations of the gateway ServiceAccount
+  serviceAccountAnnotations: {}
   # -- Annotations of the gateway pod
   podAnnotations: {}
   # -- Extra labels of the gateway pod
@@ -305,8 +347,8 @@ networkPolicy:
   # Empty renders the built-in spec, a non-empty spec replaces it.
   gateway: {}
   # -- NetworkPolicy spec for the controller pods: egress to the gateway on the control port,
-  # kube-dns and the API server (cluster.apiServerCIDRs, for the pod watch, the eviction
-  # and the leader lease). The chart fails without cluster.apiServerCIDRs while evict is
-  # enabled. Ingress stays open, since the API server calls the webhook from the node network.
+  # kube-dns and the API server (cluster.apiServerCIDRs, for the pod watch, the eviction,
+  # the leader lease and the certificate Secret). The chart fails without
+  # cluster.apiServerCIDRs while evict is enabled or tls.mode is self. Ingress stays open, since the API server calls the webhook from the node network.
   # Empty renders the built-in spec, a non-empty spec replaces it.
   controller: {}

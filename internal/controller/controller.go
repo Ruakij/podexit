@@ -23,6 +23,7 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 	"k8s.io/klog/v2"
 
+	"github.com/Ruakij/podexit/internal/certs"
 	"github.com/Ruakij/podexit/internal/config"
 	"github.com/Ruakij/podexit/internal/control"
 	"github.com/Ruakij/podexit/internal/inject"
@@ -55,7 +56,8 @@ func Run(ctx context.Context, cfg *config.ResolvedController) error {
 	tr := &tracker{now: time.Now}
 	hooks := webhook.Hooks{Resolve: g.clusterIPs, Ready: g.ready, Observe: func(d string) { tr.observe(d) }}
 
-	if !cfg.Flags.EvictStale {
+	self := cfg.Flags.TLSMode == config.TLSModeSelf
+	if !cfg.Flags.EvictStale && !self {
 		return webhook.Run(ctx, cfg, hooks)
 	}
 	rc, err := restConfig(cfg.Flags.Kubeconfig)
@@ -66,28 +68,53 @@ func Run(ctx context.Context, cfg *config.ResolvedController) error {
 	if err != nil {
 		return fmt.Errorf("controller: kubernetes client: %w", err)
 	}
-	lc, err := newLeaseConfig(cfg.Flags.LeaseNamespace, cfg.Flags.LeaseName)
-	if err != nil {
-		return fmt.Errorf("controller: %w", err)
-	}
-	pods := newPodWatch(cs, cfg.Namespaces)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	pods.start(ctx)
-	e := &evictor{inject: ic, gw: g, tracker: tr, pods: pods.list, evict: evictFunc(cs), bypassed: map[string]bool{}, reported: map[string]bool{}}
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		if !pods.waitSynced(ctx, cacheSyncTimeout) {
-			return
+
+	if self {
+		// Every replica keeps the certificate, leader or not: each one serves it, and
+		// the Secret and the webhook configurations are written idempotently.
+		ns, err := orPodNamespace(cfg.Flags.TLSNamespace)
+		if err != nil {
+			return fmt.Errorf("controller: secret namespace: %w (set -tls-namespace)", err)
 		}
-		// Only the replica that holds the Lease evicts, so the pace of one eviction
-		// per interval holds for the cluster.
-		if err := lead(ctx, cs, lc, func(ctx context.Context) { e.loop(ctx, cfg.Flags.EvictInterval) }); err != nil {
-			klog.ErrorS(err, "eviction stops")
+		m := &certs.Manager{
+			Client:         cs,
+			Namespace:      ns,
+			SecretName:     cfg.Flags.TLSSecret,
+			DNSNames:       cfg.Flags.TLSDNSNames,
+			WebhookConfigs: cfg.Flags.WebhookConfigs,
 		}
-	}()
+		hooks.Certificate = m.Certificate
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			m.Run(ctx)
+		}()
+	}
+
+	if cfg.Flags.EvictStale {
+		lc, err := newLeaseConfig(cfg.Flags.LeaseNamespace, cfg.Flags.LeaseName)
+		if err != nil {
+			return fmt.Errorf("controller: %w", err)
+		}
+		pods := newPodWatch(cs, cfg.Namespaces)
+		pods.start(ctx)
+		e := &evictor{inject: ic, gw: g, tracker: tr, pods: pods.list, evict: evictFunc(cs), bypassed: map[string]bool{}, reported: map[string]bool{}}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if !pods.waitSynced(ctx, cacheSyncTimeout) {
+				return
+			}
+			// Only the replica that holds the Lease evicts, so the pace of one eviction
+			// per interval holds for the cluster.
+			if err := lead(ctx, cs, lc, func(ctx context.Context) { e.loop(ctx, cfg.Flags.EvictInterval) }); err != nil {
+				klog.ErrorS(err, "eviction stops")
+			}
+		}()
+	}
 	err = webhook.Run(ctx, cfg, hooks)
 	cancel()
 	wg.Wait()

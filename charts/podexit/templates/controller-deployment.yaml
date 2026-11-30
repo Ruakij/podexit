@@ -6,6 +6,10 @@ metadata:
   labels:
     {{- include "podexit.labels" . | nindent 4 }}
     app.kubernetes.io/component: controller
+  {{- with (include "podexit.annotations" (list . .Values.controller.annotations)) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
 spec:
   replicas: {{ .Values.controller.replicas }}
   selector:
@@ -24,8 +28,8 @@ spec:
       {{- end }}
     spec:
       serviceAccountName: {{ include "podexit.controllerName" . }}
-      {{- /* The token serves the eviction and its leader Lease, nothing else needs the API. */}}
-      automountServiceAccountToken: {{ .Values.evict.enabled }}
+      {{- /* The token serves the eviction with its leader Lease and the self-managed certificate, nothing else needs the API. */}}
+      automountServiceAccountToken: {{ include "podexit.controllerAPI" . }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -50,6 +54,13 @@ spec:
             - -evict-interval={{ .Values.evict.interval }}
             - -lease-name={{ include "podexit.controllerName" . }}
             - -lease-namespace={{ .Release.Namespace }}
+            {{- if eq .Values.tls.mode "self" }}
+            - -tls-mode=self
+            - -tls-secret={{ include "podexit.tlsSecret" . }}
+            - -tls-namespace={{ .Release.Namespace }}
+            - -tls-dns-names={{ include "podexit.webhookDNSNames" . | fromJsonArray | join "," }}
+            - -webhook-configs={{ include "podexit.webhookName" . }}
+            {{- end }}
             - -listen=:{{ .Values.controller.port }}
             - -health-listen=:{{ .Values.controller.healthPort }}
             {{- if not .Values.controller.denyPrivileged }}
@@ -83,14 +94,18 @@ spec:
               drop: [ALL]
           resources:
             {{- toYaml .Values.controller.resources | nindent 12 }}
+          {{- if eq .Values.tls.mode "certManager" }}
           volumeMounts:
             - name: tls
               mountPath: /etc/podexit/tls
               readOnly: true
+          {{- end }}
+      {{- if eq .Values.tls.mode "certManager" }}
       volumes:
         - name: tls
           secret:
             secretName: {{ include "podexit.tlsSecret" . }}
+      {{- end }}
       {{- with .Values.controller.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

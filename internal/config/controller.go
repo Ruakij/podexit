@@ -19,6 +19,11 @@ const (
 	DefaultHealthListen = ":8081"
 	// DefaultTLSDir holds tls.crt and tls.key of the cert-manager Certificate.
 	DefaultTLSDir = "/etc/podexit/tls"
+
+	// TLSModeFiles serves the pair in TLSDir. TLSModeSelf keeps a Secret with a
+	// self-signed CA and a serving certificate, see package certs.
+	TLSModeFiles = "files"
+	TLSModeSelf  = "self"
 )
 
 // Controller is the flag set of `podexit controller`.
@@ -26,8 +31,17 @@ type Controller struct {
 	Shared
 
 	RoutedNamespaces List
+	TLSMode          string
 	TLSDir           string
-	Listen           string
+	// TLSSecret, TLSNamespace, TLSDNSNames and WebhookConfigs apply to TLSModeSelf: the
+	// Secret that holds the CA and the serving certificate (the namespace of the service
+	// account if TLSNamespace is empty), the names the certificate covers, and the
+	// MutatingWebhookConfigurations that get the CA bundle.
+	TLSSecret      string
+	TLSNamespace   string
+	TLSDNSNames    List
+	WebhookConfigs List
+	Listen         string
 	// HealthListen serves /healthz and /readyz over plain HTTP for the kubelet.
 	HealthListen string
 	// DenyPrivileged rejects pods of routed namespaces that hold a container able to
@@ -50,7 +64,12 @@ type Controller struct {
 func (w *Controller) Register(fs *flag.FlagSet) {
 	w.Shared.Register(fs)
 	fs.Var(&w.RoutedNamespaces, "routed-namespaces", "comma separated namespaces whose pods are routed, the same list as the gateway, required")
-	fs.StringVar(&w.TLSDir, "tls-dir", DefaultTLSDir, "directory with tls.crt and tls.key, reloaded on change")
+	fs.StringVar(&w.TLSMode, "tls-mode", TLSModeFiles, "files serves tls.crt and tls.key of -tls-dir, reloaded on change. self fills a Secret with a self-signed CA and the serving certificate, renews them and writes the CA into the -webhook-configs")
+	fs.StringVar(&w.TLSDir, "tls-dir", DefaultTLSDir, "directory with tls.crt and tls.key, reloaded on change (-tls-mode files)")
+	fs.StringVar(&w.TLSSecret, "tls-secret", "podexit-controller-self-tls", "Secret of the CA and the serving certificate (-tls-mode self), created by the chart and filled by the controller")
+	fs.StringVar(&w.TLSNamespace, "tls-namespace", "", "namespace of the Secret, the namespace of the service account if empty (-tls-mode self)")
+	fs.Var(&w.TLSDNSNames, "tls-dns-names", "comma separated DNS names of the webhook Service the serving certificate covers, required with -tls-mode self")
+	fs.Var(&w.WebhookConfigs, "webhook-configs", "comma separated MutatingWebhookConfigurations that get the CA bundle, required with -tls-mode self")
 	fs.StringVar(&w.Listen, "listen", DefaultControllerListen, "address to serve HTTPS on")
 	fs.BoolVar(&w.DenyPrivileged, "deny-privileged", true, "reject pods of routed namespaces with a privileged container or one that adds NET_ADMIN, SYS_ADMIN, ALL or (with a shared process namespace) SYS_PTRACE, which can lift the leak lock. Off leaves the NetworkPolicy as the only guard")
 	fs.BoolVar(&w.EvictStale, "evict-stale", true, "evict pods with a stale sidecar, one at a time")
@@ -110,8 +129,15 @@ func (w Controller) Resolve() (*ResolvedController, error) {
 			errs.addf("-lease-namespace %q is not a namespace name: %s", w.LeaseNamespace, strings.Join(msgs, ", "))
 		}
 	}
-	if w.TLSDir == "" {
-		errs.addf("-tls-dir must not be empty")
+	switch w.TLSMode {
+	case TLSModeFiles:
+		if w.TLSDir == "" {
+			errs.addf("-tls-dir must not be empty")
+		}
+	case TLSModeSelf:
+		w.validateSelfTLS(&errs)
+	default:
+		errs.addf("-tls-mode %q: want %s or %s", w.TLSMode, TLSModeFiles, TLSModeSelf)
 	}
 	checkListen := func(flag, v string) {
 		if _, port, err := net.SplitHostPort(v); err != nil {
@@ -129,4 +155,31 @@ func (w Controller) Resolve() (*ResolvedController, error) {
 		return nil, err
 	}
 	return r, nil
+}
+
+func (w Controller) validateSelfTLS(errs *errList) {
+	if msgs := validation.IsDNS1123Subdomain(w.TLSSecret); len(msgs) > 0 {
+		errs.addf("-tls-secret %q is not a name: %s", w.TLSSecret, strings.Join(msgs, ", "))
+	}
+	if w.TLSNamespace != "" {
+		if msgs := validation.IsDNS1123Label(w.TLSNamespace); len(msgs) > 0 {
+			errs.addf("-tls-namespace %q is not a namespace name: %s", w.TLSNamespace, strings.Join(msgs, ", "))
+		}
+	}
+	if len(w.TLSDNSNames) == 0 {
+		errs.addf("-tls-dns-names is required with -tls-mode %s", TLSModeSelf)
+	}
+	for _, n := range w.TLSDNSNames {
+		if msgs := validation.IsDNS1123Subdomain(n); len(msgs) > 0 {
+			errs.addf("-tls-dns-names entry %q is not a DNS name: %s", n, strings.Join(msgs, ", "))
+		}
+	}
+	if len(w.WebhookConfigs) == 0 {
+		errs.addf("-webhook-configs is required with -tls-mode %s", TLSModeSelf)
+	}
+	for _, n := range w.WebhookConfigs {
+		if msgs := validation.IsDNS1123Subdomain(n); len(msgs) > 0 {
+			errs.addf("-webhook-configs entry %q is not a name: %s", n, strings.Join(msgs, ", "))
+		}
+	}
 }

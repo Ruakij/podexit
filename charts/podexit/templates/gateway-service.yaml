@@ -13,6 +13,10 @@ metadata:
   labels:
     {{- include "podexit.labels" . | nindent 4 }}
     app.kubernetes.io/component: gateway
+  {{- with (include "podexit.annotations" (list . .Values.gateway.serviceAnnotations)) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
 spec:
   type: ClusterIP
   ipFamilyPolicy: {{ ternary "PreferDualStack" "SingleStack" (not (empty .Values.tunnel.ipv6)) }}
