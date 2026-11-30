@@ -249,6 +249,9 @@ func (a *Agent) start(ctx context.Context, wg *sync.WaitGroup) error {
 	if err := a.deps.Tunnel.Check(cfg.Tunnel); err != nil {
 		return fmt.Errorf("tunnel driver %s: %w", cfg.Flags.TunnelDriver, err)
 	}
+	if err := a.applyBase(); err != nil {
+		return err
+	}
 
 	ctrl := control.NewServer(func() (control.Config, bool) {
 		c := a.published.Load()
@@ -314,6 +317,27 @@ func (a *Agent) start(ctx context.Context, wg *sync.WaitGroup) error {
 	}
 	if err := a.preflight(); err != nil {
 		return err
+	}
+	return nil
+}
+
+// applyBase loads the gateway table without peers before the first connection to
+// the API server exists. The input chain drops what it does not accept. A
+// connection that began before the table is unknown to conntrack and its replies
+// arrive as ct state new, so the informer would stay deaf until the http2 ping
+// timeout. The first reconcile replaces the table with the full one.
+func (a *Agent) applyBase() error {
+	carried := a.cfg.Addr.Active()
+	spec, err := a.spec(carried, nil, nil, nil, nil, nft.PeerTraffic{})
+	if err != nil {
+		return err
+	}
+	// The driver reports no ports before SetupGateway.
+	tcfg := a.cfg.Tunnel
+	tcfg.Families = carried
+	spec.TunnelPorts = tunnel.PortsFor(a.cfg.Flags.TunnelDriver, tcfg)
+	if err := a.deps.Firewall.Apply(spec); err != nil {
+		return fmt.Errorf("nft: %w", err)
 	}
 	return nil
 }

@@ -183,8 +183,18 @@ func (f *fakeTunnel) Peers() ([]tunnel.Peer, error) {
 
 func (f *fakeTunnel) SetupClient(tunnel.ClientConfig, tunnel.Peer) error { return nil }
 func (f *fakeTunnel) Overhead(tunnel.Family) int                         { return 0 }
-func (f *fakeTunnel) Ports() []tunnel.Port                               { return f.ports }
-func (f *fakeTunnel) Check(tunnel.Config) error                          { return nil }
+
+// Ports is empty until SetupGateway ran, like the real drivers.
+func (f *fakeTunnel) Ports() []tunnel.Port {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.setups) == 0 {
+		return nil
+	}
+	return f.ports
+}
+
+func (f *fakeTunnel) Check(tunnel.Config) error { return nil }
 func (f *fakeTunnel) PeerDevices(p tunnel.Peer) (string, string) {
 	d := "pe-" + p.PodIP.String()
 	return d, d
