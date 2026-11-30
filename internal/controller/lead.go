@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -62,6 +63,8 @@ func lead(ctx context.Context, cs kubernetes.Interface, lc leaseConfig, run func
 		Client:     cs.CoordinationV1(),
 		LockConfig: resourcelock.ResourceLockConfig{Identity: lc.identity},
 	}
+	ref := klog.KRef(lc.namespace, lc.name)
+	var leading atomic.Bool
 	le, err := leaderelection.NewLeaderElector(leaderelection.LeaderElectionConfig{
 		Lock:            lock,
 		LeaseDuration:   lc.duration,
@@ -71,13 +74,20 @@ func lead(ctx context.Context, cs kubernetes.Interface, lc leaseConfig, run func
 		Name:            lc.name,
 		Callbacks: leaderelection.LeaderCallbacks{
 			OnStartedLeading: func(ctx context.Context) {
-				klog.InfoS("this replica evicts now", "lease", klog.KRef(lc.namespace, lc.name), "identity", lc.identity)
+				leading.Store(true)
+				klog.InfoS("holding the evict lease, this replica evicts", "lease", ref, "identity", lc.identity)
 				run(ctx)
 			},
-			OnStoppedLeading: func() { klog.InfoS("this replica does not evict any more", "lease", klog.KRef(lc.namespace, lc.name)) },
+			// client-go calls it whenever Run returns, also for a replica that never held
+			// the lease.
+			OnStoppedLeading: func() {
+				if leading.Swap(false) {
+					klog.InfoS("lost the evict lease", "lease", ref, "identity", lc.identity)
+				}
+			},
 			OnNewLeader: func(id string) {
 				if id != lc.identity {
-					klog.InfoS("another replica evicts", "leader", id)
+					klog.InfoS("another replica holds the evict lease", "lease", ref, "identity", lc.identity, "holder", id)
 				}
 			},
 		},
@@ -86,6 +96,7 @@ func lead(ctx context.Context, cs kubernetes.Interface, lc leaseConfig, run func
 		return fmt.Errorf("leader election: %w", err)
 	}
 	for ctx.Err() == nil {
+		klog.InfoS("waiting for the evict lease", "lease", ref, "identity", lc.identity)
 		le.Run(ctx)
 	}
 	return nil
