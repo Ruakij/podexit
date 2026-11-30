@@ -6,8 +6,8 @@ metadata:
     {{- include "podexit.labels" . | nindent 4 }}
     app.kubernetes.io/component: controller
   {{- /*
-  With tls.mode self the controller writes the caBundle, so the chart renders none. With
-  secret the chart renders tls.caBundle, or none while something else injects it.
+  Without tls.existingSecret the controller writes the caBundle, so the chart renders none.
+  With it the chart renders tls.caBundle, or none while something else injects it.
   */}}
   {{- with (include "podexit.annotations" (list . (default (dict) .Values.controller.webhookAnnotations))) }}
   annotations:
@@ -29,7 +29,7 @@ webhooks:
         namespace: {{ .Release.Namespace }}
         path: /mutate
         port: 443
-      {{- if and (eq .Values.tls.mode "secret") .Values.tls.caBundle }}
+      {{- if .Values.tls.caBundle }}
       caBundle: {{ .Values.tls.caBundle | b64enc }}
       {{- end }}
     rules:

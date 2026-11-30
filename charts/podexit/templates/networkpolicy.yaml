@@ -156,7 +156,7 @@ spec:
     {{- if eq (include "podexit.controllerAPI" .) "true" }}
     {{- /* Without this rule the pod watch, the eviction and the certificate Secret time out. */}}
     {{- if not .Values.cluster.apiServerCIDRs }}
-    {{- fail "networkPolicy.enabled with evict.enabled or tls.mode self needs cluster.apiServerCIDRs: the built-in controller policy has no egress to the API server without it. Set the value, set networkPolicy.controller, or turn evict.enabled off and use tls.mode secret" }}
+    {{- fail "networkPolicy.enabled with evict.enabled or without tls.existingSecret needs cluster.apiServerCIDRs: the built-in controller policy has no egress to the API server without it. Set the value, set networkPolicy.controller, or turn evict.enabled off and set tls.existingSecret" }}
     {{- end }}
     - to:
         {{- range .Values.cluster.apiServerCIDRs }}

@@ -31,7 +31,7 @@ for f in "$chart"/ci/*-values.yaml; do
 	"$kubeconform" -strict -summary -kubernetes-version 1.33.0 \
 		-schema-location default -schema-location "$schemas" "$out"
 
-	# The default tls.mode is self: the controller keeps its own certificate, so the
+	# Without tls.existingSecret the controller keeps its own certificate, so the
 	# release has no cert-manager object, no rendered caBundle and no mounted
 	# certificate, and the RBAC for it is limited by name.
 	if grep -q 'cert-manager.io' "$out"; then
@@ -72,7 +72,7 @@ for f in "$chart"/ci/*-values.yaml; do
 		echo "$f: want one empty Opaque Secret ci-podexit-controller-self-tls with the label podexit.ruakij.github.io/managed-by: podexit-controller" >&2
 		fail=1
 	fi
-	# The Secret has a name of its own, so a Secret of tls.secretName is never adopted. The
+	# The Secret has a name of its own, so a Secret of tls.existingSecret is never adopted. The
 	# controller can change only the CA bundle of its webhook.
 	if ! grep -q -- '- -tls-secret=ci-podexit-controller-self-tls$' "$out" || grep -q 'resourceNames: \[ci-podexit-controller-tls\]' "$out"; then
 		echo "$f: the self mode does not use a Secret name of its own" >&2
@@ -92,7 +92,7 @@ for f in "$chart"/ci/*-values.yaml; do
 	fi
 	# The controller mounts its token while it evicts or keeps its certificate.
 	if ! awk -v RS='---' '/kind: ServiceAccount/ && /podexit-controller/ && index($0, "automountServiceAccountToken: true") { ok = 1 } END { exit !ok }' "$out"; then
-		echo "$f: the controller ServiceAccount does not mount its token in tls.mode self" >&2
+		echo "$f: the controller ServiceAccount does not mount its token without tls.existingSecret" >&2
 		fail=1
 	fi
 	if ! grep -q 'failurePolicy: Fail' "$out" || ! grep -q 'reinvocationPolicy: IfNeeded' "$out"; then
@@ -134,39 +134,39 @@ for f in "$chart"/ci/*-values.yaml; do
 	rm -rf "$dir"
 done
 
-# tls.mode secret mounts the Secret of tls.secretName and runs the controller with
+# tls.existingSecret mounts that Secret and runs the controller with
 # -tls-mode=files. The chart renders no Secret, no cert-manager object or annotation, no
 # ClusterRole and no Secret RBAC, and the controller mounts its token only while it evicts.
 for evict in true false; do
 	sdir=$(mktemp -d)
 	sec=$sdir/out.yaml
-	helm template ci "$chart" -n "$release_ns" -f "$chart/ci/fou-vpn-values.yaml" --set tls.mode=secret --set tls.secretName=my-tls --set evict.enabled=$evict >"$sec"
+	helm template ci "$chart" -n "$release_ns" -f "$chart/ci/fou-vpn-values.yaml" --set tls.existingSecret=my-tls --set evict.enabled=$evict >"$sec"
 	"$kubeconform" -strict -summary -kubernetes-version 1.33.0 \
 		-schema-location default -schema-location "$schemas" "$sec"
 	for want in '- -tls-mode=files' 'secretName: my-tls' 'mountPath: /etc/podexit/tls'; do
 		if ! grep -q -- "$want" "$sec"; then
-			echo "tls.mode secret (evict $evict) does not render: $want" >&2
+			echo "tls.existingSecret (evict $evict) does not render: $want" >&2
 			fail=1
 		fi
 	done
 	if grep -q -E 'cert-manager|^kind: (Certificate|Issuer|ClusterRole|Secret)$|resources: \[secrets\]|-tls-mode=self|-tls-secret=|caBundle|userInfo.username' "$sec"; then
-		echo "tls.mode secret (evict $evict) renders a cert-manager object or annotation, a caBundle, a ClusterRole, a Secret, Secret RBAC, a TLS policy or a self mode flag" >&2
+		echo "tls.existingSecret (evict $evict) renders a cert-manager object or annotation, a caBundle, a ClusterRole, a Secret, Secret RBAC, a TLS policy or a self mode flag" >&2
 		fail=1
 	fi
 	if ! awk -v RS='---' -v want="$evict" '/kind: ServiceAccount/ && /podexit-controller/ && index($0, "automountServiceAccountToken: " want) { ok = 1 } END { exit !ok }' "$sec"; then
-		echo "tls.mode secret: the controller token mount does not follow evict.enabled ($evict)" >&2
+		echo "tls.existingSecret: the controller token mount does not follow evict.enabled ($evict)" >&2
 		fail=1
 	fi
 	rm -rf "$sdir"
 done
-# tls.caBundle is rendered base64 encoded, only with tls.mode secret.
-cab=$(helm template ci "$chart" -n "$release_ns" -f "$chart/ci/fou-vpn-values.yaml" --set tls.mode=secret --set tls.secretName=my-tls --set-string tls.caBundle=PEM)
+# tls.caBundle is rendered base64 encoded, with tls.existingSecret only.
+cab=$(helm template ci "$chart" -n "$release_ns" -f "$chart/ci/fou-vpn-values.yaml" --set tls.existingSecret=my-tls --set-string tls.caBundle=PEM)
 if [ "$(printf '%s\n' "$cab" | grep -c '^      caBundle: UEVN$')" != 1 ] || [ "$(printf '%s\n' "$cab" | grep -c 'caBundle')" != 1 ]; then
-	echo "tls.caBundle is not rendered once, base64 encoded, with tls.mode secret" >&2
+	echo "tls.caBundle is not rendered once, base64 encoded, with tls.existingSecret" >&2
 	fail=1
 fi
 # The inject annotation comes from controller.webhookAnnotations, the chart sets none.
-inj=$(helm template ci "$chart" -n "$release_ns" -f "$chart/ci/fou-vpn-values.yaml" --set tls.mode=secret --set tls.secretName=my-tls \
+inj=$(helm template ci "$chart" -n "$release_ns" -f "$chart/ci/fou-vpn-values.yaml" --set tls.existingSecret=my-tls \
 	--set-string controller.webhookAnnotations.example\\.com/inject=podexit/ci)
 if ! printf '%s\n' "$inj" | awk -v RS='---' '/\nkind: MutatingWebhookConfiguration\n/ && /example.com\/inject: podexit\/ci/ { ok = 1 } END { exit !ok }'; then
 	echo "controller.webhookAnnotations does not reach the MutatingWebhookConfiguration" >&2
@@ -205,7 +205,7 @@ if [ -z "$nums" ] || ! printf '%s\n' "$nums" | grep -q '^    num: "1"$' || ! pri
 	echo "a number or boolean in globalLabels or globalAnnotations is not rendered as a string, or a null annotation map fails" >&2
 	fail=1
 fi
-for bad in tls.mode=other tls.mode=certManager tls.mode=secret 'tls.caBundle=PEM' 'globalLabels.app\.kubernetes\.io/component=x'; do
+for bad in tls.mode=self tls.mode=secret tls.secretName=x 'tls.caBundle=PEM' 'globalLabels.app\.kubernetes\.io/component=x'; do
 	if helm template ci "$chart" -n "$release_ns" -f "$chart/ci/fou-vpn-values.yaml" --set "$bad" >/dev/null 2>&1; then
 		echo "the chart accepts $bad" >&2
 		fail=1

@@ -54,7 +54,7 @@ spec:
             - -evict-interval={{ .Values.evict.interval }}
             - -lease-name={{ include "podexit.controllerName" . }}
             - -lease-namespace={{ .Release.Namespace }}
-            {{- if eq .Values.tls.mode "self" }}
+            {{- if not .Values.tls.existingSecret }}
             - -tls-mode=self
             - -tls-secret={{ include "podexit.tlsSecret" . }}
             - -tls-namespace={{ .Release.Namespace }}
@@ -96,13 +96,13 @@ spec:
               drop: [ALL]
           resources:
             {{- toYaml .Values.controller.resources | nindent 12 }}
-          {{- if eq .Values.tls.mode "secret" }}
+          {{- if .Values.tls.existingSecret }}
           volumeMounts:
             - name: tls
               mountPath: /etc/podexit/tls
               readOnly: true
           {{- end }}
-      {{- if eq .Values.tls.mode "secret" }}
+      {{- if .Values.tls.existingSecret }}
       volumes:
         - name: tls
           secret:
