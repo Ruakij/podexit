@@ -69,8 +69,10 @@ func NewAt(ns netns.NsHandle, cfg Config) (*Watcher, error) {
 		cfg: cfg, ns: ns, h: h,
 		Settle: DefaultSettle, Resync: DefaultResync,
 		events: make(chan Event, 8),
-		warn:   func(s string) { klog.Warning(s) },
-		info:   func(s string) { klog.Info(s) },
+		// The gateway logs every change of the families once. These lines add detail
+		// for debugging.
+		warn: func(s string) { klog.V(2).Info(s) },
+		info: func(s string) { klog.V(2).Info(s) },
 	}
 	st, idx, err := w.snapshot()
 	if err != nil {

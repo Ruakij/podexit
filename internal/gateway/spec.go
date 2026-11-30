@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"slices"
 	"sort"
+	"strings"
 
 	"github.com/Ruakij/podexit/internal/addr"
 	"github.com/Ruakij/podexit/internal/annot"
@@ -242,4 +243,56 @@ func peerDevices(namer tunnel.PeerDeviceNamer, driver string, p *Peer) (nft.Peer
 	}
 	np.Device4, np.Device6 = namer.PeerDevices(tunnel.Peer{PodIP: p.PodIP, IPv4: p.IPv4, IPv6: p.IPv6})
 	return np, nil
+}
+
+// forwardState is what the log says about the port forwards of one pod.
+type forwardState struct {
+	pod, ports, families string
+}
+
+// forwardStates groups the forwards by pod. The key is the namespace, name and UID
+// of the pod, so a recreated pod counts as a new one.
+func forwardStates(peers []*Peer, forwards []nft.Forward) map[string]forwardState {
+	byTarget := make(map[netip.Addr]*Peer, 2*len(peers))
+	for _, p := range peers {
+		for _, f := range p.Families() {
+			byTarget[p.Addr(f)] = p
+		}
+	}
+	type group struct {
+		ports map[string]bool
+		fams  map[addr.Family]bool
+	}
+	groups := map[*Peer]*group{}
+	for _, fw := range forwards {
+		p, ok := byTarget[fw.Target]
+		if !ok {
+			continue
+		}
+		g := groups[p]
+		if g == nil {
+			g = &group{ports: map[string]bool{}, fams: map[addr.Family]bool{}}
+			groups[p] = g
+		}
+		g.ports[fmt.Sprintf("%s/%d", fw.Proto, fw.Port)] = true
+		g.fams[fw.Family] = true
+	}
+	out := make(map[string]forwardState, len(groups))
+	for p, g := range groups {
+		ports := make([]string, 0, len(g.ports))
+		for k := range g.ports {
+			ports = append(ports, k)
+		}
+		sort.Strings(ports)
+		var fams []string
+		for _, f := range addr.Families {
+			if g.fams[f] {
+				fams = append(fams, f.String())
+			}
+		}
+		out[podKey(p.Pod)+"/"+string(p.Pod.UID)] = forwardState{
+			pod: podKey(p.Pod), ports: strings.Join(ports, ","), families: strings.Join(fams, ","),
+		}
+	}
+	return out
 }

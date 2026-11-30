@@ -14,10 +14,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
 	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -198,6 +200,10 @@ type Agent struct {
 	exitMTU    int
 	reported   map[problemKey]string
 	prevAvail  map[addr.Family]string
+	// everAvail holds the families that were available in the tunnel once.
+	everAvail map[addr.Family]bool
+	// forwarded is the port forwards logged per pod.
+	forwarded map[string]forwardState
 }
 
 // setupKey is what SetupGateway depends on. A change runs it again and re-adds
@@ -206,6 +212,22 @@ type setupKey struct {
 	mtu      int
 	families string
 	own      netip.Addr
+}
+
+// changes returns the keys and values of the fields that differ from next, as
+// "old -> new".
+func (k setupKey) changes(next setupKey) []any {
+	var kv []any
+	if k.mtu != next.mtu {
+		kv = append(kv, "mtu", fmt.Sprintf("%d -> %d", k.mtu, next.mtu))
+	}
+	if k.families != next.families {
+		kv = append(kv, "families", k.families+" -> "+next.families)
+	}
+	if k.own != next.own {
+		kv = append(kv, "podIP", fmt.Sprintf("%s -> %s", k.own, next.own))
+	}
+	return kv
 }
 
 func newAgent(cfg *config.ResolvedGateway, deps Deps, opts Options) (*Agent, error) {
@@ -222,6 +244,8 @@ func newAgent(cfg *config.ResolvedGateway, deps Deps, opts Options) (*Agent, err
 		trigger:      make(chan struct{}, 1),
 		reported:     map[problemKey]string{},
 		prevAvail:    map[addr.Family]string{},
+		everAvail:    map[addr.Family]bool{},
+		forwarded:    map[string]forwardState{},
 	}
 	if n, ok := deps.Tunnel.(tunnel.PeerDeviceNamer); ok {
 		a.namer = n
@@ -475,7 +499,7 @@ func (a *Agent) tunnelMTU(linkMTU int, st exit.State) (int, error) {
 func (a *Agent) families(mtu int, st exit.State) (carried, avail []addr.Family) {
 	for _, f := range a.cfg.Addr.Active() {
 		if f == addr.IPv6 && mtu < tunnel.MinIPv6MTU {
-			a.note(f, fmt.Sprintf("the tunnel MTU %d is below %d", mtu, tunnel.MinIPv6MTU))
+			a.note(f, fmt.Sprintf("the tunnel MTU %d is below %d", mtu, tunnel.MinIPv6MTU), false)
 			continue
 		}
 		carried = append(carried, f)
@@ -487,27 +511,35 @@ func (a *Agent) families(mtu int, st exit.State) (carried, avail []addr.Family) 
 	}
 	for _, f := range carried {
 		if slices.Contains(avail, f) {
-			a.note(f, "")
+			a.note(f, "", false)
 		} else {
-			a.note(f, st.Reason(f))
+			a.note(f, st.Reason(f), true)
 		}
 	}
 	return carried, avail
 }
 
 // note logs the change of the availability of family f. reason is empty while f is
-// carried and available.
-func (a *Agent) note(f addr.Family, reason string) {
+// carried and available. exit tells that reason comes from the exit. A family that
+// was never available waits for the exit, it is not withdrawn.
+func (a *Agent) note(f addr.Family, reason string, exit bool) {
 	prev, seen := a.prevAvail[f]
 	if seen && prev == reason {
 		return
 	}
 	a.prevAvail[f] = reason
 	switch {
-	case reason != "":
-		klog.Warningf("%s is withdrawn from the tunnel: %s", f, reason)
-	case seen:
+	case reason == "" && a.everAvail[f]:
 		klog.InfoS("family is available in the tunnel again", "family", f.String())
+	case reason == "":
+		klog.InfoS("family is available in the tunnel", "family", f.String())
+	case exit && !a.everAvail[f]:
+		klog.InfoS("family waits for the exit", "family", f.String(), "reason", reason)
+	default:
+		warnS("family is withdrawn from the tunnel", "family", f.String(), "reason", reason)
+	}
+	if reason == "" {
+		a.everAvail[f] = true
 	}
 }
 
@@ -624,8 +656,13 @@ func (a *Agent) apply() (soft []error, err error) {
 		if err := a.deps.Tunnel.SetupGateway(gc); err != nil {
 			return nil, errors.Join(append(errs, fmt.Errorf("set up the %s tunnel: %w", cfg.Flags.TunnelDriver, err))...)
 		}
+		old := a.setup
 		a.setup = &key
-		klog.InfoS("tunnel set up", "driver", cfg.Flags.TunnelDriver, "mtu", mtu, "families", fmt.Sprintf("%v", carried), "podIP", own)
+		if old == nil {
+			klog.InfoS("tunnel set up", "driver", cfg.Flags.TunnelDriver, "mtu", mtu, "families", fmt.Sprintf("%v", carried), "podIP", own)
+		} else {
+			klog.InfoS("tunnel updated", append([]any{"driver", cfg.Flags.TunnelDriver}, old.changes(key)...)...)
+		}
 	}
 
 	wanted := trim(table.Peers, carried)
@@ -659,6 +696,7 @@ func (a *Agent) apply() (soft []error, err error) {
 
 	soft = append(soft, a.removePeers(changes)...)
 
+	a.reportForwards(ready, forwards)
 	a.report(problems)
 	return soft, errors.Join(errs...)
 }
@@ -817,6 +855,41 @@ func (a *Agent) spec(carried, avail []addr.Family, _ *Table, peers []*Peer, forw
 	return s, nil
 }
 
+// reportForwards logs the port forwards of the pods once per change: set up,
+// updated and removed. A pod that is gone or has no forward any more counts as
+// removed.
+func (a *Agent) reportForwards(peers []*Peer, forwards []nft.Forward) {
+	now := forwardStates(peers, forwards)
+	for _, k := range slices.Sorted(maps.Keys(a.forwarded)) {
+		if _, ok := now[k]; !ok {
+			old := a.forwarded[k]
+			klog.InfoS("port forward removed", "pod", old.pod, "ports", old.ports, "families", old.families)
+		}
+	}
+	for _, k := range slices.Sorted(maps.Keys(now)) {
+		st := now[k]
+		old, had := a.forwarded[k]
+		switch {
+		case !had:
+			klog.InfoS("port forward set up", "pod", st.pod, "ports", st.ports, "families", st.families)
+		case old != st:
+			klog.InfoS("port forward updated", "pod", st.pod, "ports", st.ports, "families", st.families, "before", old.ports)
+		}
+	}
+	a.forwarded = now
+}
+
+// warnS logs msg and the key and value pairs kv as a warning, in the format of the
+// structured lines. klog has no structured call for the warning severity.
+func warnS(msg string, kv ...any) {
+	var b strings.Builder
+	b.WriteString(strconv.Quote(msg))
+	for i := 0; i+1 < len(kv); i += 2 {
+		fmt.Fprintf(&b, " %v=%s", kv[i], strconv.Quote(fmt.Sprint(kv[i+1])))
+	}
+	klog.WarningDepth(1, b.String())
+}
+
 // report logs the findings about pods. A finding is
 // reported once while it stays the same, and again if it returns after it was gone.
 func (a *Agent) report(problems []Problem) {
@@ -827,7 +900,14 @@ func (a *Agent) report(problems []Problem) {
 		if a.reported[k] == p.Message {
 			continue
 		}
-		klog.InfoS("pod finding", "pod", klog.KObj(p.Pod), "reason", p.Reason, "message", p.Message)
+		switch p.Reason {
+		case "PortNotGranted", "PortCollision", "PortsIgnored":
+			warnS("port forward refused", "pod", klog.KObj(p.Pod), "reason", p.Reason, "message", p.Message)
+		case "InvalidAnnotation":
+			warnS("pod finding", "pod", klog.KObj(p.Pod), "reason", p.Reason, "message", p.Message)
+		default:
+			klog.InfoS("pod finding", "pod", klog.KObj(p.Pod), "reason", p.Reason, "message", p.Message)
+		}
 	}
 	a.reported = seen
 }
