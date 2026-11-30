@@ -17,7 +17,8 @@ const (
 	DefaultControllerListen = ":8443"
 	// DefaultHealthListen is the address of the plain HTTP probe port.
 	DefaultHealthListen = ":8081"
-	// DefaultTLSDir holds tls.crt and tls.key of the cert-manager Certificate.
+	// DefaultTLSDir holds tls.crt and tls.key of the serving certificate, for example the
+	// mounted kubernetes.io/tls Secret.
 	DefaultTLSDir = "/etc/podexit/tls"
 
 	// TLSModeFiles serves the pair in TLSDir. TLSModeSelf keeps a Secret with a

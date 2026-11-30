@@ -180,15 +180,20 @@ tls:
   #   + the Secret goes with the release (helm uninstall, a prune)
   #   - a ClusterRole grants get and patch on the one MutatingWebhookConfiguration, and
   #     a ValidatingAdmissionPolicy limits its update to the caBundle
-  # certManager: cert-manager issues the certificate, from tls.certManager.issuerRef or
-  # from a self-signed CA chain of its own, and injects the CA. It needs cert-manager.
+  # secret: an existing kubernetes.io/tls Secret, named by tls.secretName, holds the
+  # serving certificate. The chart mounts it, creates no Secret and runs the controller with
+  # -tls-mode=files, which reloads the certificate on change. Something else fills the
+  # Secret, e.g. cert-manager or an external secret operator. The certificate has to cover
+  # the DNS names of the controller Service.
   mode: self
-  certManager:
-    # -- Issuer of the webhook certificate with tls.mode certManager, for example
-    # {name: ca, kind: ClusterIssuer}. Empty creates a self-signed CA chain of its own.
-    # The issuer has to put the CA into ca.crt of the Secret, which the API server
-    # verifies the webhook with.
-    issuerRef: {}
+  # -- Name of the kubernetes.io/tls Secret in the release namespace with tls.mode secret.
+  # Required in that mode.
+  secretName: ""
+  # -- PEM CA certificate that verifies the serving certificate, rendered as the caBundle of
+  # the MutatingWebhookConfiguration with tls.mode secret. Empty renders none, for a CA that
+  # something else injects, e.g. the cert-manager cainjector through
+  # controller.webhookAnnotations.
+  caBundle: ""
 
 controller:
   # -- Replicas. Two keep pod creation in the routed namespaces working while one restarts.
@@ -221,8 +226,8 @@ controller:
   serviceAnnotations: {}
   # -- Annotations of the controller ServiceAccount
   serviceAccountAnnotations: {}
-  # -- Annotations of the MutatingWebhookConfiguration. With tls.mode certManager the chart
-  # sets cert-manager.io/inject-ca-from.
+  # -- Annotations of the MutatingWebhookConfiguration, e.g. a CA injection annotation of
+  # the component that fills the Secret of tls.mode secret.
   webhookAnnotations: {}
   # -- Annotations of the controller pods
   podAnnotations: {}

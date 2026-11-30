@@ -37,7 +37,7 @@ const (
 	// fresh certificate.
 	backdate = time.Hour
 
-	// The keys of the Secret. They are the names cert-manager and kubernetes.io/tls use.
+	// The keys of the Secret. They are the names kubernetes.io/tls uses, e.g. cert-manager writes them.
 	keyCert   = "tls.crt"
 	keyKey    = "tls.key"
 	keyCA     = "ca.crt"
