@@ -26,7 +26,7 @@ image:
 # client sidecar uses the pull secrets of the routed pod itself.
 imagePullSecrets: []
 
-# -- Namespaces whose pods are routed through the gateway, required. They must exist at
+# -- REQUIRED. Namespaces whose pods are routed through the gateway. They must exist at
 # install time (the chart renders a Role and a NetworkPolicy into each) and must not
 # include the release namespace.
 routedNamespaces: []
@@ -34,7 +34,8 @@ routedNamespaces: []
 cluster:
   # -- Cluster DNS domain, for the FQDN of the gateway Service that the controller resolves
   domain: cluster.local
-  # -- Pod CIDR of IPv4. The IPv4 tunnel mirrors it, required while tunnel.ipv4 is set.
+  # -- REQUIRED while tunnel.ipv4 is set (the default). Pod CIDR of IPv4, which the IPv4
+  # tunnel mirrors.
   podCIDRIPv4: ""
   # -- Pod CIDR of IPv6. Only the reverse DNS names of the pod IPs depend on it, optional.
   podCIDRIPv6: ""
