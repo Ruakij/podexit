@@ -88,7 +88,7 @@ func TestGatewayProd(t *testing.T) {
 func TestGatewayDefaults(t *testing.T) {
 	g := parseGateway(t)
 	if g.Exit != "vpn" || g.TunnelDriver != "fou" || g.TunnelOuterFamily != "ipv4" || g.TunnelIPv4 != "198.18.0.0/15" ||
-		g.TunnelIPv6 != "fdc5:1a3e:9b07::/64" || g.FOUPortIPv4 != 5555 || g.FOUPortIPv6 != 5556 || g.GUEPort != 5557 ||
+		g.TunnelIPv6 != "2001:2::/64" || g.FOUPortIPv4 != 5555 || g.FOUPortIPv6 != 5556 || g.GUEPort != 5557 ||
 		g.VXLANID != 42 || g.VXLANPort != 4789 || g.PeerTraffic != "none" || g.NAT != "masquerade" ||
 		g.DNSZone != "podexit.internal" ||
 		g.DNSLocalDomains.String() != "cluster.local" || g.TunnelMTU != 0 || g.TunnelTimeout != 30*time.Second {
@@ -577,5 +577,17 @@ func TestGatewayDNSFromFile(t *testing.T) {
 	}
 	if _, err := parseGateway(t, withArgs("-dns-kubernetes=", "-dns-kubernetes-file=/nonexistent/nameservers")...).Resolve(); err == nil {
 		t.Error("a missing file was accepted")
+	}
+}
+
+// The chart default of cluster.localCIDRs must not overlap the default tunnel prefixes.
+func TestDefaultTunnelOutsideDefaultLocalCIDRs(t *testing.T) {
+	args := []string{
+		"-gateway-service=gw.vpn.svc.cluster.local", "-image=example.com/podexit:1", "-routed-namespaces=vpn",
+		"-pod-cidr-ipv4=10.244.0.0/16", "-dns-kubernetes=10.96.0.10",
+		"-local-cidrs=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7",
+	}
+	if err := parseGateway(t, args...).Validate(); err != nil {
+		t.Errorf("default tunnel prefixes with the default local CIDRs: %v", err)
 	}
 }

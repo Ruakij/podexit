@@ -129,7 +129,7 @@ overwritten.
 {{- fail (printf "tunnel.driver must be fou, gue, ipip or vxlan, got %q" .Values.tunnel.driver) -}}
 {{- end -}}
 {{- if not .Values.cluster.localCIDRs -}}
-{{- fail "cluster.localCIDRs is required: the cluster networks that stay outside the exit, including the pod, service and node networks" -}}
+{{- fail "cluster.localCIDRs must not be empty: it lists the cluster networks that stay outside the exit, including the pod, service and node networks. Remove the value for the private ranges" -}}
 {{- end -}}
 {{- if and .Values.tunnel.ipv4 (not .Values.cluster.podCIDRIPv4) -}}
 {{- fail "cluster.podCIDRIPv4 is required while tunnel.ipv4 is set" -}}

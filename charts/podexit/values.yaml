@@ -40,11 +40,16 @@ cluster:
   podCIDRIPv6: ""
   # -- Service CIDRs, optional. Their reverse DNS names go to the Kubernetes DNS servers.
   serviceCIDRs: []
-  # -- Networks that stay on the pod network and never enter the exit, required. They must
-  # cover the pod, service and node networks of both families, and the API server address
-  # the gateway reaches (with Cilium socket load balancing the node address of the API
-  # server, which is 100.64.0.0/10 with NetBird).
-  localCIDRs: []
+  # -- Networks that stay on the pod network and never enter the exit. They must cover the
+  # pod, service and node networks of both families, and the API server address the gateway
+  # reaches (with Cilium socket load balancing the node address of the API server, which is
+  # 100.64.0.0/10 with NetBird). Must not be empty. The default is the private ranges of
+  # RFC 1918 and the unique local addresses of IPv6. It also covers the in-tunnel resolvers
+  # of VPN providers (Mullvad 10.64.0.1, ProtonVPN 10.2.0.1, IVPN 172.16.0.1) and LAN hosts,
+  # which then bypass the VPN. Set a narrower list (the pod, service and node ranges) when
+  # that matters. Add 100.64.0.0/10 (CGNAT, NetBird, Tailscale), a public pod or node range
+  # or a routed network the pods must reach. The tunnel prefixes must not overlap any entry.
+  localCIDRs: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, fc00::/7]
   # -- Addresses of kube-dns of both families, optional. Empty takes the nameservers of the
   # /etc/resolv.conf of the gateway pod (dnsPolicy ClusterFirst, so kube-dns or NodeLocal
   # DNSCache), which the first init container copies before a VPN container can rewrite the
@@ -101,8 +106,11 @@ tunnel:
   # -- IPv4 tunnel prefix, exactly one bit shorter than cluster.podCIDRIPv4. Empty switches
   # IPv4 off.
   ipv4: 198.18.0.0/15
-  # -- IPv6 tunnel prefix, a /64. Empty switches IPv6 off.
-  ipv6: fdc5:1a3e:9b07::/64
+  # -- IPv6 tunnel prefix, a /64 that overlaps no cluster.localCIDRs entry. The default is
+  # from the benchmarking range 2001:2::/48 (RFC 5180), as the IPv4 one is from RFC 2544,
+  # since the default cluster.localCIDRs contain the unique local range fc00::/7. Empty
+  # switches IPv6 off.
+  ipv6: 2001:2::/64
   fou:
     # -- UDP port for inner IPv4
     portIPv4: 5555
