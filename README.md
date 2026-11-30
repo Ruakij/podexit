@@ -43,8 +43,9 @@ gateway computes its peers from the pod watch alone.
 - Two exit modes: `vpn` (a VPN client container in the gateway pod owns the exit
   interface) and `direct` (the gateway pod eth0 is the exit).
 - Leak lock in the pod netns, a default NetworkPolicy for the routed pods and an
-  admission policy that keeps the podexit annotations of running pods fixed and
-  denies ephemeral containers with NET_ADMIN, SYS_ADMIN, SYS_PTRACE or privileges.
+  admission policy that keeps the podexit annotations of running pods fixed, denies
+  ephemeral containers with NET_ADMIN, SYS_ADMIN, SYS_PTRACE or privileges and denies
+  routed pods without the sidecar.
 - Inbound port forwards, static tunnel addresses and peer traffic between pods by
   [annotation](#annotations).
 - DNS for `<pod>.<namespace>.podexit.internal` and its reverse lookup, served by the
@@ -151,6 +152,7 @@ format. The main ones:
 | `tls.mode` | `self` | `self`: the controller manages the webhook certificate. `certManager`: cert-manager issues it, from `tls.certManager.issuerRef` or a self-signed CA chain of the chart |
 | `globalLabels`, `globalAnnotations` | `{}` | added to every resource the chart renders, not to pods. `controller.annotations`, `controller.serviceAnnotations`, `controller.serviceAccountAnnotations`, `controller.webhookAnnotations` and the `gateway.*` equivalents merge with `globalAnnotations` for one resource, and their value wins on the same key. The chart labels win over `globalLabels` |
 | `guardPolicy.enabled` | `true` | deny changes of the podexit annotations and privileged ephemeral containers on pods of routed namespaces |
+| `guardPolicy.requireSidecar` | `true` | deny the creation of a pod in a routed namespace without the injected sidecar and annotations, with the webhook configuration deleted or bypassed. Needs `guardPolicy.enabled` |
 
 ### Webhook certificate
 
@@ -265,6 +267,15 @@ admission.
    configDigest and the ClusterIPs. The controller recomputes it from one DNS lookup
    per pass and evicts the pods with another one, one at a time, and their
    controller recreates them.
+
+The ValidatingAdmissionPolicy `<release>-require-sidecar-<namespace>` keeps routed pods
+closed even when the MutatingWebhookConfiguration is deleted or bypassed: the API server
+denies the creation of a pod in a routed namespace unless it carries the `podexit-client`
+native sidecar as its first init container, the client image, `dnsPolicy: None` and the
+`injected` and `admitted` annotations. The webhook skips no pod of a routed namespace, so
+the policy has no exception either. It cannot verify the digests, so it stops a pod that
+the webhook never saw, not an author who writes these fields by hand. The emergency off
+switch is to delete the policy binding or to set `guardPolicy.requireSidecar=false`.
 
 ## Development
 

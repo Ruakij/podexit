@@ -157,6 +157,14 @@ guardPolicy:
   # namespace and could remove the leak lock. Needs the ValidatingAdmissionPolicy API (GA
   # since Kubernetes 1.30).
   enabled: true
+  # -- Render a second ValidatingAdmissionPolicy that denies the CREATE of a pod in a routed
+  # namespace without what the webhook injects: the podexit-client init container first, with
+  # an image of image.repository, restartPolicy Always, no command and the client subcommand,
+  # dnsPolicy None, no hostNetwork, and the injected and admitted annotations. The API server
+  # then keeps routed pods closed when the MutatingWebhookConfiguration is deleted or
+  # bypassed. Needs guardPolicy.enabled. Deleting the binding, or setting false, switches it
+  # off.
+  requireSidecar: true
 
 tls:
   # -- Who provides the serving certificate of the webhook.
