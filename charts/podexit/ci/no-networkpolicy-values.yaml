@@ -5,6 +5,3 @@ cluster:
   dnsServers: [10.43.0.10]
 networkPolicy:
   enabled: false
-tls:
-  certManager:
-    issuerRef: {name: ca, kind: ClusterIssuer, group: cert-manager.io}

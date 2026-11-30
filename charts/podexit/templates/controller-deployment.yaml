@@ -60,6 +60,8 @@ spec:
             - -tls-namespace={{ .Release.Namespace }}
             - -tls-dns-names={{ include "podexit.webhookDNSNames" . | fromJsonArray | join "," }}
             - -webhook-configs={{ include "podexit.webhookName" . }}
+            {{- else }}
+            - -tls-mode=files
             {{- end }}
             - -listen=:{{ .Values.controller.port }}
             - -health-listen=:{{ .Values.controller.healthPort }}
@@ -94,13 +96,13 @@ spec:
               drop: [ALL]
           resources:
             {{- toYaml .Values.controller.resources | nindent 12 }}
-          {{- if eq .Values.tls.mode "certManager" }}
+          {{- if eq .Values.tls.mode "secret" }}
           volumeMounts:
             - name: tls
               mountPath: /etc/podexit/tls
               readOnly: true
           {{- end }}
-      {{- if eq .Values.tls.mode "certManager" }}
+      {{- if eq .Values.tls.mode "secret" }}
       volumes:
         - name: tls
           secret:

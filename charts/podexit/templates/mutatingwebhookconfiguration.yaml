@@ -6,14 +6,10 @@ metadata:
     {{- include "podexit.labels" . | nindent 4 }}
     app.kubernetes.io/component: controller
   {{- /*
-  The chart renders no caBundle. With tls.mode self the controller writes it, and with
-  certManager the cainjector does.
+  With tls.mode self the controller writes the caBundle, so the chart renders none. With
+  secret the chart renders tls.caBundle, or none while something else injects it.
   */}}
-  {{- $extra := mergeOverwrite (dict) (default (dict) .Values.controller.webhookAnnotations) }}
-  {{- if eq .Values.tls.mode "certManager" }}
-  {{- $_ := set $extra "cert-manager.io/inject-ca-from" (printf "%s/%s" .Release.Namespace (include "podexit.controllerName" .)) }}
-  {{- end }}
-  {{- with (include "podexit.annotations" (list . $extra)) }}
+  {{- with (include "podexit.annotations" (list . (default (dict) .Values.controller.webhookAnnotations))) }}
   annotations:
     {{- . | nindent 4 }}
   {{- end }}
@@ -33,6 +29,9 @@ webhooks:
         namespace: {{ .Release.Namespace }}
         path: /mutate
         port: 443
+      {{- if and (eq .Values.tls.mode "secret") .Values.tls.caBundle }}
+      caBundle: {{ .Values.tls.caBundle | b64enc }}
+      {{- end }}
     rules:
       - apiGroups: [""]
         apiVersions: [v1]
