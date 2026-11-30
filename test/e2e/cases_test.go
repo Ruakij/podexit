@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"os/exec"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -61,9 +63,17 @@ spec:
 `, name, ns, appNode, hostNetwork, toolsImg)
 }
 
+// readyTimedOut is set once a routed pod did not become Ready in time. The routed pods
+// that follow would fail the same way and each would wait the full time, so they fail
+// at once.
+var readyTimedOut atomic.Bool
+
 // startPod creates a pod and removes it at the end of the test.
 func startPod(t *testing.T, ns, name string) {
 	t.Helper()
+	if ns == routedNS && readyTimedOut.Load() {
+		t.Fatal("an earlier routed pod did not become Ready, so this test does not wait for another one")
+	}
 	// A run that was killed can leave its pod behind.
 	_, _ = kubectl("-n", ns, "delete", "pod", name, "--now", "--ignore-not-found")
 	// The controller pods can still be settling after a chart upgrade.
@@ -77,7 +87,13 @@ func startPod(t *testing.T, ns, name string) {
 	t.Cleanup(func() {
 		_, _ = kubectl("-n", ns, "delete", "pod", name, "--now", "--wait=false")
 	})
-	mustKubectl(t, "-n", ns, "wait", "--for=condition=Ready", "pod/"+name, "--timeout=180s")
+	diagnoseOnFailure(t, ns, name)
+	if _, err := kubectl("-n", ns, "wait", "--for=condition=Ready", "pod/"+name, "--timeout=180s"); err != nil {
+		if ns == routedNS && strings.Contains(err.Error(), "timed out") {
+			readyTimedOut.Store(true)
+		}
+		t.Fatal(err)
+	}
 }
 
 func exe(ns, name, cmd string) (string, error) {
@@ -272,9 +288,93 @@ exec nsenter -t "$pid" -n sh -s`, ns, pod)
 	return strings.TrimSpace(string(out)), nil
 }
 
+var (
+	npOnce     sync.Once
+	npChecked  bool
+	npEnforced bool
+)
+
+// requireNetworkPolicy skips the test when the CNI does not enforce NetworkPolicy. The
+// skip names the CNI, so a run shows which CNI has no second layer. The check runs once.
+func requireNetworkPolicy(t *testing.T) {
+	t.Helper()
+	npOnce.Do(func() { npEnforced = probeNetworkPolicy(t) })
+	if !npChecked {
+		t.Fatal("the NetworkPolicy check of an earlier test did not finish")
+	}
+	if !npEnforced {
+		t.Skipf("the CNI %s does not enforce NetworkPolicy, the second layer of the leak lock cannot be tested", cni)
+	}
+}
+
+// probeNetworkPolicy denies all ingress to a plain pod and reports whether a request
+// from another pod fails.
+func probeNetworkPolicy(t *testing.T) bool {
+	t.Helper()
+	const policy = `apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: np-check
+  namespace: ` + worldNS + `
+spec:
+  podSelector: {matchLabels: {e2e: np-server}}
+  policyTypes: [Ingress]
+`
+	const server = `apiVersion: v1
+kind: Pod
+metadata:
+  name: np-server
+  namespace: ` + worldNS + `
+  labels: {e2e: np-server}
+spec:
+  nodeName: %s
+  terminationGracePeriodSeconds: 0
+  containers:
+    - name: app
+      image: ` + toolsImg + `:e2e
+      imagePullPolicy: Never
+      command: [httpd, -f, -p, "8080", -h, /tmp]
+`
+	_, _ = kubectl("-n", worldNS, "delete", "pod", "np-server", "np-client", "--now", "--ignore-not-found")
+	for _, manifest := range []string{fmt.Sprintf(server, appNode), podYAML(worldNS, "np-client", false)} {
+		if _, err := create(manifest); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() {
+		_, _ = kubectl("-n", worldNS, "delete", "pod", "np-server", "np-client", "--now", "--wait=false")
+		_, _ = kubectl("-n", worldNS, "delete", "networkpolicy", "np-check", "--ignore-not-found")
+	})
+	mustKubectl(t, "-n", worldNS, "wait", "--for=condition=Ready", "pod/np-server", "pod/np-client", "--timeout=2m")
+	ip := mustKubectl(t, "-n", worldNS, "get", "pod", "np-server", "-o", "jsonpath={.status.podIP}")
+	probe := func() error {
+		_, err := exe(worldNS, "np-client", "curl -s -m 3 -o /dev/null http://"+ip+":8080/")
+		return err
+	}
+	if err := probe(); err != nil {
+		t.Fatalf("the check pod is not reachable before the policy: %v", err)
+	}
+	if _, err := create(policy); err != nil {
+		t.Fatal(err)
+	}
+	// A CNI programs the policy asynchronously.
+	deadline := time.Now().Add(30 * time.Second)
+	for probe() == nil {
+		if time.Now().After(deadline) {
+			npChecked = true
+			return false
+		}
+		time.Sleep(2 * time.Second)
+	}
+	npChecked = true
+	t.Logf("the CNI %s enforces NetworkPolicy", cni)
+	return true
+}
+
 // Without a gateway and with the client rules removed, the default NetworkPolicy still
 // keeps the pod from reaching anything but the gateway.
 func TestLeakLock(t *testing.T) {
+	requireNetworkPolicy(t)
 	startPod(t, routedNS, "leak")
 	if _, err := seenBy(routedNS, "leak"); err != nil {
 		t.Fatalf("the echo server is not reachable through the gateway: %v", err)
@@ -318,6 +418,9 @@ func TestLeakLock(t *testing.T) {
 // The default client policy has no kube-dns rule, so a routed pod cannot ask kube-dns
 // directly, and cluster names still resolve through the gateway.
 func TestKubeDNSOnlyThroughGateway(t *testing.T) {
+	// The leak lock lets a routed pod reach every cluster address, the NetworkPolicy
+	// limits it to the gateway.
+	requireNetworkPolicy(t)
 	startPod(t, routedNS, "dns-c")
 
 	if out, err := exe(routedNS, "dns-c", "dig +short +time=3 +tries=1 @"+kubeDNS+" A kubernetes.default.svc.cluster.local"); err == nil {
@@ -447,11 +550,15 @@ func TestClientFollowsTheGatewayPod(t *testing.T) {
 // A sidecar rendered by an older configuration is evicted by the controller, and its
 // Deployment creates a pod with the new render. It runs last, as it changes the chart values.
 func TestStaleSidecarEvicted(t *testing.T) {
+	if readyTimedOut.Load() {
+		t.Fatal("an earlier routed pod did not become Ready, so this test does not wait for another one")
+	}
 	_, _ = kubectl("-n", routedNS, "delete", "deploy", "stale", "--now", "--ignore-not-found")
 	if _, err := create(fmt.Sprintf(staleDeployment, appNode)); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _, _ = kubectl("-n", routedNS, "delete", "deploy", "stale", "--now", "--wait=false") })
+	diagnoseOnFailure(t, routedNS, "-l", "app=stale")
 	mustKubectl(t, "-n", routedNS, "rollout", "status", "deploy/stale", "--timeout=3m")
 	oldName, oldDigest := stalePod(t)
 	if oldDigest == "" {

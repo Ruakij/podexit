@@ -426,4 +426,18 @@ if printf '%s\n' "$min" | grep -q -- '- -dns-upstream='; then
 	fail=1
 fi
 
+# The tested versions in README.md are the ones that test/e2e and the CI pin.
+e2e=test/e2e/e2e_test.go
+pin() { sed -n "s/^[[:space:]]*$1 *= *\"v\{0,1\}\(.*\)\"/\1/p" "$e2e"; }
+node=$(pin kindNode)
+k8s=${node##*:v}
+kind=$(sed -n 's/^ *version: v\(0\.[0-9.]*\)$/\1/p' .github/workflows/ci.yaml)
+for v in "Kubernetes ${k8s%.*}" "kind $kind" "Cilium $(pin ciliumVer)" "Calico $(pin calicoVer)" \
+	"flannel $(pin flannelVer)" "kube-router $(pin kubeRouterVer)"; do
+	if ! tr '\n' ' ' <README.md | grep -qF -- "$v"; then
+		echo "README.md does not name $v, the pins are in $e2e and ci.yaml" >&2
+		fail=1
+	fi
+done
+
 exit $fail

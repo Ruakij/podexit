@@ -30,8 +30,13 @@ helm-check:
 # E2E_DRIVER is fou, gue, vxlan or ipip. The kind nodes share the kernel of the
 # Docker host, so it needs the fou and fou6 modules for fou and gue:
 #   modprobe -a fou fou6
+# E2E_CNI is cilium, kindnet, calico, flannel or kube-router. Flannel needs the
+# br_netfilter module on the Docker host too. E2E_CLUSTER names the kind cluster.
+# E2E_VXLAN_PORT sets tunnel.vxlan.port, the chart default if empty.
 E2E_DRIVER ?= fou
+E2E_CNI ?= cilium
+E2E_VXLAN_PORT ?=
 
 .PHONY: e2e
 e2e:
-	E2E_DRIVER=$(E2E_DRIVER) go test -tags e2e -count=1 -timeout 40m -v ./test/e2e
+	E2E_DRIVER=$(E2E_DRIVER) E2E_CNI=$(E2E_CNI) E2E_VXLAN_PORT=$(E2E_VXLAN_PORT) go test -tags e2e -count=1 -timeout 40m -v ./test/e2e
