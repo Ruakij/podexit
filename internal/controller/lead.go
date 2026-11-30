@@ -19,6 +19,18 @@ import (
 // serviceAccountNamespaceFile holds the namespace of the pod.
 const serviceAccountNamespaceFile = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
 
+// orPodNamespace returns ns, or the namespace of the service account if ns is empty.
+func orPodNamespace(ns string) (string, error) {
+	if ns != "" {
+		return ns, nil
+	}
+	b, err := os.ReadFile(serviceAccountNamespaceFile)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(b)), nil
+}
+
 // leaseConfig names the Lease and sets its timing.
 type leaseConfig struct {
 	namespace, name, identity string
@@ -30,12 +42,9 @@ type leaseConfig struct {
 // newLeaseConfig returns the production timing: a replica that dies hands over after
 // 15 s.
 func newLeaseConfig(namespace, name string) (leaseConfig, error) {
-	if namespace == "" {
-		b, err := os.ReadFile(serviceAccountNamespaceFile)
-		if err != nil {
-			return leaseConfig{}, fmt.Errorf("lease namespace: %w (set -lease-namespace)", err)
-		}
-		namespace = strings.TrimSpace(string(b))
+	namespace, err := orPodNamespace(namespace)
+	if err != nil {
+		return leaseConfig{}, fmt.Errorf("lease namespace: %w (set -lease-namespace)", err)
 	}
 	id, err := os.Hostname()
 	if err != nil || id == "" {

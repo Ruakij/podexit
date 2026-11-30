@@ -442,6 +442,26 @@ func TestController(t *testing.T) {
 	if err := parseController(t, extra("-listen=127.0.0.1:8443")...).Validate(); err != nil {
 		t.Errorf("host:port listen rejected: %v", err)
 	}
+
+	self := extra("-tls-mode=self", "-tls-dns-names=svc,svc.ns.svc", "-webhook-configs=podexit-ns", "-tls-dir=")
+	if r, err := parseController(t, self...).Resolve(); err != nil || r.Flags.TLSSecret != "podexit-controller-self-tls" || len(r.Flags.TLSDNSNames) != 2 {
+		t.Errorf("self mode: %+v, %v", r, err)
+	}
+	for name, tt := range map[string]struct {
+		args []string
+		want string
+	}{
+		"unknown mode":       {extra("-tls-mode=cert"), "-tls-mode"},
+		"self without names": {extra("-tls-mode=self", "-webhook-configs=a"), "-tls-dns-names is required"},
+		"self without hooks": {extra("-tls-mode=self", "-tls-dns-names=a"), "-webhook-configs is required"},
+		"bad name":           {extra("-tls-mode=self", "-tls-dns-names=A_b", "-webhook-configs=a"), "not a DNS name"},
+		"bad secret":         {extra("-tls-mode=self", "-tls-dns-names=a", "-webhook-configs=a", "-tls-secret=A"), "-tls-secret"},
+		"bad namespace":      {extra("-tls-mode=self", "-tls-dns-names=a", "-webhook-configs=a", "-tls-namespace=A"), "-tls-namespace"},
+	} {
+		if err := parseController(t, tt.args...).Validate(); err == nil || !strings.Contains(err.Error(), tt.want) {
+			t.Errorf("%s: error = %v, want it to contain %q", name, err, tt.want)
+		}
+	}
 }
 
 func TestControllerAndGatewayAgreeOnSharedConfig(t *testing.T) {
