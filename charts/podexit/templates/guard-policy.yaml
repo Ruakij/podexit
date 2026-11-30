@@ -64,4 +64,73 @@ spec:
           operator: In
           values:
             {{- toYaml .Values.routedNamespaces | nindent 12 }}
+{{- if .Values.guardPolicy.requireSidecar }}
+---
+{{- /*
+The API server enforces the injection itself: with the MutatingWebhookConfiguration deleted
+or its selector changed, a pod created without the sidecar is still denied. The policy runs
+after all mutating webhooks, so the sidecar is in place when the webhook works. It checks
+the fields the webhook sets, not a digest, since CEL cannot compute one. The image has to
+come from the chart repository whatever the tag, so a rollout that changes the tag does not
+deny pods between the policy and the webhook. A pod author can
+write these fields as well, but a pod that passes them runs the client image in client
+mode as the first native sidecar. The webhook skips no pod of a routed namespace: it denies
+hostNetwork, and the release namespace cannot be routed, so this policy has no exception.
+*/ -}}
+{{- $sidecar := "object.spec.initContainers[0]" }}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ include "podexit.fullname" . }}-require-sidecar-{{ .Release.Namespace }}
+  labels:
+    {{- include "podexit.labels" . | nindent 4 }}
+  {{- with (include "podexit.annotations" (list .)) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE]
+        resources: [pods]
+        scope: Namespaced
+  validations:
+    - expression: >-
+        object.spec.?initContainers.orValue([]).size() > 0 &&
+        {{ $sidecar }}.name == 'podexit-client' &&
+        {{ $sidecar }}.image.startsWith({{ printf "%s:" .Values.image.repository | squote }}) &&
+        {{ $sidecar }}.?restartPolicy.orValue('') == 'Always' &&
+        !has({{ $sidecar }}.command) &&
+        {{ $sidecar }}.?args.orValue([]).size() > 0 && {{ $sidecar }}.args[0] == 'client' &&
+        object.spec.?dnsPolicy.orValue('') == 'None' &&
+        !object.spec.?hostNetwork.orValue(false) &&
+        object.metadata.?annotations.orValue({})[?'podexit.ruakij.github.io/injected'].orValue('') != '' &&
+        object.metadata.?annotations.orValue({})[?'podexit.ruakij.github.io/admitted'].orValue('') != ''
+      message: a pod in a routed namespace needs the podexit-client native sidecar as its first init container and the podexit injected and admitted annotations, which the podexit webhook adds
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ include "podexit.fullname" . }}-require-sidecar-{{ .Release.Namespace }}
+  labels:
+    {{- include "podexit.labels" . | nindent 4 }}
+  {{- with (include "podexit.annotations" (list .)) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+spec:
+  policyName: {{ include "podexit.fullname" . }}-require-sidecar-{{ .Release.Namespace }}
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: In
+          values:
+            {{- toYaml .Values.routedNamespaces | nindent 12 }}
+{{- end }}
 {{- end }}

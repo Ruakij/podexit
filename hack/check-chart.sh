@@ -86,8 +86,8 @@ for f in "$chart"/ci/*-values.yaml; do
 			fail=1
 		fi
 	done
-	if [ "$(grep -c '^kind: ValidatingAdmissionPolicyBinding$' "$out")" != 2 ]; then
-		echo "$f: want the guard binding and the webhook configuration binding" >&2
+	if [ "$(grep -c '^kind: ValidatingAdmissionPolicyBinding$' "$out")" != 3 ]; then
+		echo "$f: want the guard binding, the require-sidecar binding and the webhook configuration binding" >&2
 		fail=1
 	fi
 	# The controller mounts its token while it evicts or keeps its certificate.
@@ -200,6 +200,25 @@ fi
 for bad in tls.mode=other 'globalLabels.app\.kubernetes\.io/component=x'; do
 	if helm template ci "$chart" -n "$release_ns" -f "$chart/ci/fou-vpn-values.yaml" --set "$bad" >/dev/null 2>&1; then
 		echo "the chart accepts $bad" >&2
+		fail=1
+	fi
+done
+
+# The require-sidecar policy denies the CREATE of a pod without the injection in the routed
+# namespaces, and is absent with requireSidecar=false or guardPolicy.enabled=false.
+rs=$(helm template ci "$chart" -n "$release_ns" -f "$chart/ci/fou-vpn-values.yaml" --set 'routedNamespaces={a,b}')
+if ! printf '%s\n' "$rs" | awk -v RS='---' '
+	/\nkind: ValidatingAdmissionPolicy\n/ && /name: ci-podexit-require-sidecar-podexit\n/ && /operations: \[CREATE\]/ && /resources: \[pods\]/ \
+		&& /failurePolicy: Fail/ && /initContainers\[0\]\.name == .podexit-client./ && /restartPolicy/ && /podexit.ruakij.github.io\/injected/ { p++ }
+	/\nkind: ValidatingAdmissionPolicyBinding\n/ && /policyName: ci-podexit-require-sidecar-podexit\n/ && /validationActions: \[Deny\]/ \
+		&& /key: kubernetes.io\/metadata.name\n *operator: In\n *values:\n *- a\n *- b\n/ { b++ }
+	END { exit !(p == 1 && b == 1) }'; then
+	echo "the require-sidecar policy does not render for the routed namespaces by default" >&2
+	fail=1
+fi
+for off in guardPolicy.requireSidecar=false guardPolicy.enabled=false; do
+	if helm template ci "$chart" -n "$release_ns" -f "$chart/ci/fou-vpn-values.yaml" --set "$off" | grep -q 'require-sidecar'; then
+		echo "the require-sidecar policy renders with $off" >&2
 		fail=1
 	fi
 done

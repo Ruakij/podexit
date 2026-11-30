@@ -5,6 +5,7 @@
 package e2e
 
 import (
+	"encoding/json"
 	"fmt"
 	"os/exec"
 	"strings"
@@ -182,6 +183,59 @@ func TestAnnotationsImmutable(t *testing.T) {
 		t.Fatal("the injected annotation was changed on a running pod")
 	}
 	mustKubectl(t, "-n", routedNS, "annotate", "pod", "ann", "--overwrite", "example.com/other=ok")
+}
+
+// Without the MutatingWebhookConfiguration a plain pod reaches the API server. The
+// require-sidecar policy denies it, so the pod never starts unrouted. The configuration
+// comes back at the end, and the next test finds the webhook working.
+func TestPlainPodDeniedWithoutWebhook(t *testing.T) {
+	name := mustKubectl(t, "get", "mutatingwebhookconfiguration", "-l", "app.kubernetes.io/instance=podexit", "-o", "name")
+	saved := mustKubectl(t, "get", name, "-o", "json")
+	var cfg map[string]any
+	if err := json.Unmarshal([]byte(saved), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	meta := cfg["metadata"].(map[string]any)
+	for _, k := range []string{"resourceVersion", "uid", "creationTimestamp", "generation", "managedFields"} {
+		delete(meta, k)
+	}
+	manifest, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		_, _ = kubectl("-n", routedNS, "delete", "pod", "nohook", "--now", "--ignore-not-found")
+		if _, err := kubectl("get", name); err != nil {
+			if _, err := create(string(manifest)); err != nil {
+				t.Errorf("restoring the webhook configuration: %v", err)
+				return
+			}
+		}
+		// The API server takes a moment to use the restored webhook. A pod created before
+		// then is denied by the policy.
+		pollUntil(t, time.Minute, "the restored webhook to inject", func() error {
+			_, err := create(podYAML(routedNS, "nohook", false))
+			return err
+		})
+		_, _ = kubectl("-n", routedNS, "delete", "pod", "nohook", "--now", "--ignore-not-found")
+	})
+
+	mustKubectl(t, "delete", name)
+	// The API server takes a moment to drop the webhook. Until then the pod is injected
+	// and admitted, so it is removed and tried again.
+	policy := "podexit-require-sidecar-" + releaseNS
+	pollUntil(t, time.Minute, "the policy to deny the plain pod", func() error {
+		_, err := create(podYAML(routedNS, "nohook", false))
+		if err == nil {
+			_, _ = kubectl("-n", routedNS, "delete", "pod", "nohook", "--now")
+			return fmt.Errorf("the plain pod was admitted")
+		}
+		if !strings.Contains(err.Error(), policy) {
+			t.Fatalf("the plain pod was refused, but not by %s: %v", policy, err)
+		}
+		return nil
+	})
 }
 
 // An ephemeral container with NET_ADMIN could remove the leak lock, the guard policy
