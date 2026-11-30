@@ -155,6 +155,10 @@ type client struct {
 	proven bool
 	// lastOK is the time of the last successful poll.
 	lastOK time.Time
+	// pollFailing and proveFailing are set while the failure of the poll, or of the proof
+	// through the tunnel, is already logged, so a failure repeated every poll stays
+	// out of the default verbosity.
+	pollFailing, proveFailing bool
 }
 
 func run(ctx context.Context, cfg *config.ResolvedClient, d deps) error {
@@ -215,24 +219,32 @@ func (c *client) tick(ctx context.Context) error {
 			return nil //nolint:nilerr // shutdown, not a failed poll
 		}
 		silent := time.Since(c.lastOK)
+		v := logLevel(!c.pollFailing)
+		c.pollFailing = true
 		if c.current == nil {
-			klog.InfoS("the tunnel is closed, the gateway config is not refreshed", "err", err.Error(), "since", silent.Round(time.Second))
+			v.InfoS("the tunnel is closed, the gateway config is not refreshed", "err", err.Error(), "since", silent.Round(time.Second))
 			return nil
 		}
-		klog.InfoS("the gateway config is not refreshed, the tunnel stays as it is", "err", err.Error(), "since", silent.Round(time.Second), "closeAfter", c.d.timeout)
+		v.InfoS("the gateway config is not refreshed, the tunnel stays as it is", "err", err.Error(), "since", silent.Round(time.Second), "closeAfter", c.d.timeout)
 		if silent >= c.d.timeout {
 			return c.closeTunnel()
 		}
 		return nil
+	}
+	if c.pollFailing {
+		c.pollFailing = false
+		klog.InfoS("the gateway config is refreshed again", "after", time.Since(c.lastOK).Round(time.Second))
 	}
 	c.lastOK = time.Now()
 	if c.proven {
 		return nil
 	}
 	if err := c.prove(ctx); err != nil {
-		klog.InfoS("the gateway does not answer through the tunnel yet", "err", err.Error())
+		logLevel(!c.proveFailing).InfoS("the gateway does not answer through the tunnel yet", "err", err.Error())
+		c.proveFailing = true
 		return nil
 	}
+	c.proveFailing = false
 	klog.InfoS("the gateway answers through the tunnel, ready")
 	return markReady(c.d.readyFile)
 }
@@ -309,7 +321,7 @@ func (c *client) refresh(ctx context.Context) error {
 		return err
 	}
 	if c.current != nil && slices.Equal(c.current.gatewayIPs, gc.GatewayIPs) {
-		klog.V(2).InfoS("gateway unchanged", "wireDigest", gc.WireDigest)
+		klog.V(4).InfoS("gateway unchanged", "wireDigest", gc.WireDigest)
 		return nil
 	}
 	s, err := c.configure(gc)
@@ -318,7 +330,7 @@ func (c *client) refresh(ctx context.Context) error {
 	}
 	c.log(s, gc)
 	old := c.current
-	c.current, c.proven = s, false
+	c.current, c.proven, c.proveFailing = s, false, false
 	if old != nil {
 		c.flushGateways(old.gatewayIPs, s.gatewayIPs)
 	}
@@ -541,6 +553,15 @@ func (c *client) configure(gc control.Config) (*session, error) {
 		Gateway: [2]netip.Addr{gwPeer.IPv4, gwPeer.IPv6},
 	}
 	return s, nil
+}
+
+// logLevel is the verbosity of a line that is logged on the first occurrence and
+// quieter on its repetitions.
+func logLevel(first bool) klog.Verbose {
+	if first {
+		return klog.V(0)
+	}
+	return klog.V(2)
 }
 
 func (c *client) log(s *session, gc control.Config) {
