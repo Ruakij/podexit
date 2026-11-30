@@ -21,6 +21,7 @@ import (
 	"github.com/Ruakij/podexit/internal/config"
 	"github.com/Ruakij/podexit/internal/controller"
 	"github.com/Ruakij/podexit/internal/gateway"
+	"github.com/Ruakij/podexit/internal/resolv"
 	"github.com/Ruakij/podexit/internal/sysctl"
 )
 
@@ -38,6 +39,9 @@ const (
 
 // defaultVerbosity is the klog level when -v is not given.
 const defaultVerbosity = "2"
+
+// defaultResolvConf is the resolv.conf that gateway-sysctl copies the nameservers from.
+const defaultResolvConf = "/etc/resolv.conf"
 
 // procRoot is where gateway-sysctl finds /proc. Tests point it at a temporary tree.
 var procRoot = "/"
@@ -62,7 +66,7 @@ func subcommands() []subcommand {
 	return []subcommand{
 		{"controller", "controller: admission webhook that injects the client sidecar", runController},
 		{"gateway", "gateway agent: tunnel, forwarding, firewall, DNS", runGateway},
-		{"gateway-sysctl", "init container: enable packet forwarding in the gateway pod", runGatewaySysctl},
+		{"gateway-sysctl", "init container: enable packet forwarding in the gateway pod, keep its nameservers", runGatewaySysctl},
 		{"client", "native sidecar of a routed pod: leak lock and tunnel", runClient},
 		{"version", "print the version", runVersion},
 	}
@@ -211,8 +215,17 @@ func runClient(ctx context.Context, e env, args []string) error {
 
 func runGatewaySysctl(_ context.Context, e env, args []string) error {
 	fs := newFlagSet("gateway-sysctl", e)
+	var nameserversFile, resolvConf string
+	fs.StringVar(&nameserversFile, "nameservers-file", "", "copy the nameservers of -resolv-conf to this file, one per line; fails on none or a loopback one. Run before any VPN client container rewrites resolv.conf.")
+	fs.StringVar(&resolvConf, "resolv-conf", defaultResolvConf, "resolv.conf to copy the nameservers from")
 	if err := parse(fs, e, args); err != nil {
 		return err
+	}
+	if nameserversFile != "" {
+		if err := resolv.Capture(resolvConf, nameserversFile); err != nil {
+			return fmt.Errorf("capture nameservers: %w", err)
+		}
+		klog.V(2).InfoS("nameservers captured", "file", nameserversFile)
 	}
 	warnings, err := sysctl.EnableForwarding(procRoot)
 	for _, w := range warnings {

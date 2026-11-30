@@ -1,8 +1,6 @@
 routedNamespaces: [vpn]
 cluster:
   podCIDRIPv4: 10.42.0.0/16
-  localCIDRs: [10.0.0.0/8, fd42::/55]
-  dnsServers: [10.43.0.10, fd43::a]
   apiServerCIDRs: [10.43.0.1/32]
 tunnel:
   driver: vxlan
@@ -11,5 +9,12 @@ exit:
   vpn:
     endpoints: [2001:db8::1]
     ports: [51820]
+gateway:
+  extraContainers:
+    - name: gluetun
+      image: ghcr.io/qdm12/gluetun:v3
+      securityContext:
+        capabilities:
+          add: [NET_ADMIN]
 evict:
   enabled: false

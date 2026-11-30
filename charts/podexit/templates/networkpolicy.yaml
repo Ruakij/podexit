@@ -1,4 +1,6 @@
 {{- if .Values.networkPolicy.enabled }}
+{{- /* ipBlock rules match the endpoint of the API server, so without apiServerCIDRs it is local. */ -}}
+{{- $apiServer := default .Values.cluster.localCIDRs .Values.cluster.apiServerCIDRs }}
 {{- /*
 The routed pods: one policy per routed namespace from networkPolicy.clients.
 */ -}}
@@ -79,11 +81,8 @@ spec:
         - {protocol: UDP, port: 53}
         - {protocol: TCP, port: 53}
     {{- /* The pod watch of the gateway needs the API server in every mode. */}}
-    {{- if not .Values.cluster.apiServerCIDRs }}
-    {{- fail "networkPolicy.enabled needs cluster.apiServerCIDRs: the built-in gateway policy has no egress to the API server without it, so the pod watch times out. Set the value or set networkPolicy.gateway" }}
-    {{- end }}
     - to:
-        {{- range .Values.cluster.apiServerCIDRs }}
+        {{- range $apiServer }}
         - ipBlock: {cidr: {{ . | quote }}}
         {{- end }}
       ports:
@@ -98,7 +97,7 @@ spec:
         - {protocol: {{ .protocol }}, port: {{ int .port }}}
         {{- end }}
       {{- end }}
-    {{- if eq .Values.exit.mode "direct" }}
+    {{- if eq (include "podexit.exitMode" .) "direct" }}
     # eth0 is the exit.
     - {}
     {{- else if .Values.exit.vpn.endpoints }}
@@ -155,11 +154,8 @@ spec:
         - {protocol: TCP, port: 53}
     {{- if eq (include "podexit.controllerAPI" .) "true" }}
     {{- /* Without this rule the pod watch, the eviction and the certificate Secret time out. */}}
-    {{- if not .Values.cluster.apiServerCIDRs }}
-    {{- fail "networkPolicy.enabled with evict.enabled or without tls.existingSecret needs cluster.apiServerCIDRs: the built-in controller policy has no egress to the API server without it. Set the value, set networkPolicy.controller, or turn evict.enabled off and set tls.existingSecret" }}
-    {{- end }}
     - to:
-        {{- range .Values.cluster.apiServerCIDRs }}
+        {{- range $apiServer }}
         - ipBlock: {cidr: {{ . | quote }}}
         {{- end }}
       ports:

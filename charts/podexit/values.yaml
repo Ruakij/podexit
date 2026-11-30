@@ -40,22 +40,38 @@ cluster:
   podCIDRIPv6: ""
   # -- Service CIDRs, optional. Their reverse DNS names go to the Kubernetes DNS servers.
   serviceCIDRs: []
-  # -- Networks that stay on the pod network and never enter the exit, required. They must
-  # cover the pod, service and node networks of both families, and the API server address
-  # the gateway reaches (with Cilium socket load balancing the node address of the API
-  # server, which is 100.64.0.0/10 with NetBird).
-  localCIDRs: []
-  # -- Addresses of kube-dns of both families, required
+  # -- Networks that stay on the pod network and never enter the exit. They must cover the
+  # pod, service and node networks of both families, and the API server address the gateway
+  # reaches (with Cilium socket load balancing the node address of the API server, which is
+  # 100.64.0.0/10 with NetBird). Must not be empty. The default is the private ranges of
+  # RFC 1918 and the unique local addresses of IPv6. It also covers the in-tunnel resolvers
+  # of VPN providers (Mullvad 10.64.0.1, ProtonVPN 10.2.0.1, IVPN 172.16.0.1) and LAN hosts,
+  # which then bypass the VPN. Set a narrower list (the pod, service and node ranges) when
+  # that matters. Add 100.64.0.0/10 (CGNAT, NetBird, Tailscale), a public pod or node range
+  # or a routed network the pods must reach. The tunnel prefixes must not overlap any entry.
+  localCIDRs: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, fc00::/7]
+  # -- Addresses of kube-dns of both families, optional. Empty takes the nameservers of the
+  # /etc/resolv.conf of the gateway pod (dnsPolicy ClusterFirst, so kube-dns or NodeLocal
+  # DNSCache), which the first init container copies before a VPN container can rewrite the
+  # file. The pod fails to start if there is none or one is a loopback address. In vpn mode
+  # every address must lie inside cluster.localCIDRs, or its queries would enter the VPN, so
+  # the gateway refuses to start otherwise. NodeLocal DNSCache (169.254.20.10 by default)
+  # needs its address in cluster.localCIDRs.
   dnsServers: []
-  # -- Networks of the API server for the built-in gateway NetworkPolicy, as the gateway
-  # connects to it (after service load balancing). Empty renders no egress rule for it.
+  # -- Networks of the API server for the built-in gateway and controller NetworkPolicies
+  # (egress on TCP 443 and 6443), optional. Empty allows both ports to cluster.localCIDRs.
+  # An ipBlock rule matches the address of the API server endpoint after the CNI has
+  # resolved the kubernetes Service (the node address of the control plane, not the
+  # ClusterIP), so list that. A narrower value is better, for example the control plane
+  # node addresses as /32 and /128 entries.
   apiServerCIDRs: []
 
+# The exit follows gateway.extraContainers. With a VPN client container in the gateway pod
+# (an entry in gateway.extraContainers, or a native sidecar, an init container with
+# restartPolicy Always, in gateway.extraInitContainers) the gateway runs in vpn mode: the
+# container owns the exit interface and the gateway sends the traffic into it. Without one it
+# runs in direct mode: the gateway eth0 is the exit, and the node masquerades as for any pod.
 exit:
-  # -- Where the gateway sends the traffic: vpn (a VPN client container in the gateway pod
-  # owns the exit interface, see gateway.extraContainers) or direct (the gateway eth0 is
-  # the exit, the node masquerades as for any pod)
-  mode: vpn
   vpn:
     # -- Interface of the VPN client container
     interface: tun0
@@ -95,8 +111,11 @@ tunnel:
   # -- IPv4 tunnel prefix, exactly one bit shorter than cluster.podCIDRIPv4. Empty switches
   # IPv4 off.
   ipv4: 198.18.0.0/15
-  # -- IPv6 tunnel prefix, a /64. Empty switches IPv6 off.
-  ipv6: fdc5:1a3e:9b07::/64
+  # -- IPv6 tunnel prefix, a /64 that overlaps no cluster.localCIDRs entry. The default is
+  # from the benchmarking range 2001:2::/48 (RFC 5180), as the IPv4 one is from RFC 2544,
+  # since the default cluster.localCIDRs contain the unique local range fc00::/7. Empty
+  # switches IPv6 off.
+  ipv6: 2001:2::/64
   fou:
     # -- UDP port for inner IPv4
     portIPv4: 5555
@@ -115,9 +134,10 @@ tunnel:
     id: 42
 
 dns:
-  # -- Resolver for all names outside the cluster domains, ip or ip:port. In vpn mode empty
-  # takes the resolver of the VPN client container (127.0.0.1:53), in direct mode it is
-  # required.
+  # -- Resolver for all names outside the cluster domains, ip or ip:port. Empty takes the
+  # resolver of the VPN client container (127.0.0.1:53) in vpn mode, and the first address of
+  # the cluster DNS (cluster.dnsServers, or the nameservers of the gateway pod) in direct
+  # mode, which forwards the names outside the cluster.
   upstream: ""
   # -- Zone of the names the gateway answers for routed pods: <pod>.<namespace>.<zone>
   zone: podexit.internal
@@ -172,7 +192,7 @@ guardPolicy:
 # certificate without a restart and writes the CA into the caBundle of the
 # MutatingWebhookConfiguration. The chart renders no caBundle and no Secret data, so a
 # GitOps tool that diffs the desired fields shows no difference. The controller reads the
-# API for this, so networkPolicy needs cluster.apiServerCIDRs.
+# API for this, so the controller NetworkPolicy allows the API server (cluster.apiServerCIDRs).
 #   + needs no other component
 #   + the Secret goes with the release (helm uninstall, a prune)
 #   - a ClusterRole grants get and patch on the one MutatingWebhookConfiguration, and
@@ -252,8 +272,8 @@ gateway:
     limits:
       memory: 256Mi
   # -- Containers next to the gateway in its pod, in the pod network namespace: the VPN
-  # client of exit.mode vpn, which owns exit.vpn.interface, and firewall or debug
-  # containers. Rendered as given, for example gluetun:
+  # client, which owns exit.vpn.interface (any entry here puts the gateway in vpn mode, see
+  # exit), and firewall or debug containers. Rendered as given, for example gluetun:
   #   - name: gluetun
   #     image: ghcr.io/qdm12/gluetun
   #     securityContext:
@@ -261,7 +281,8 @@ gateway:
   #     envFrom:
   #       - secretRef: {name: gluetun}
   extraContainers: []
-  # -- Init containers that run after the sysctl init container
+  # -- Init containers that run after the sysctl init container. One with restartPolicy
+  # Always is a native sidecar and counts as a VPN client container (see exit).
   extraInitContainers: []
   # -- Volumes for extraContainers and extraInitContainers
   extraVolumes: []
@@ -350,14 +371,15 @@ networkPolicy:
           - {protocol: UDP, port: '{{ include "podexit.clientPort" (list . 1) }}'}
   # -- NetworkPolicy spec for the gateway pod: ingress from the routed namespaces on the
   # control and tunnel ports, from the controller on the control port and the health port,
-  # egress to the API server (cluster.apiServerCIDRs, for the pod watch), kube-dns, the
-  # routed namespaces on the tunnel ports and the VPN endpoints (anywhere in direct mode).
-  # The chart fails without cluster.apiServerCIDRs.
+  # egress to the API server (cluster.apiServerCIDRs, cluster.localCIDRs if empty, for the
+  # pod watch), kube-dns, the routed namespaces on the tunnel ports and the VPN endpoints
+  # (anywhere in direct mode).
   # Empty renders the built-in spec, a non-empty spec replaces it.
   gateway: {}
   # -- NetworkPolicy spec for the controller pods: egress to the gateway on the control port,
-  # kube-dns and the API server (cluster.apiServerCIDRs, for the pod watch, the eviction,
-  # the leader lease and the certificate Secret). The chart fails without
-  # cluster.apiServerCIDRs while evict is enabled or tls.existingSecret is empty. Ingress stays open, since the API server calls the webhook from the node network.
+  # kube-dns and the API server (cluster.apiServerCIDRs, cluster.localCIDRs if empty, for the
+  # pod watch, the eviction, the leader lease and the certificate Secret). The API rule is
+  # absent while evict is off and tls.existingSecret is set. Ingress stays open, since the
+  # API server calls the webhook from the node network.
   # Empty renders the built-in spec, a non-empty spec replaces it.
   controller: {}

@@ -6,6 +6,8 @@ import (
 	"flag"
 	"io"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -86,7 +88,7 @@ func TestGatewayProd(t *testing.T) {
 func TestGatewayDefaults(t *testing.T) {
 	g := parseGateway(t)
 	if g.Exit != "vpn" || g.TunnelDriver != "fou" || g.TunnelOuterFamily != "ipv4" || g.TunnelIPv4 != "198.18.0.0/15" ||
-		g.TunnelIPv6 != "fdc5:1a3e:9b07::/64" || g.FOUPortIPv4 != 5555 || g.FOUPortIPv6 != 5556 || g.GUEPort != 5557 ||
+		g.TunnelIPv6 != "2001:2::/64" || g.FOUPortIPv4 != 5555 || g.FOUPortIPv6 != 5556 || g.GUEPort != 5557 ||
 		g.VXLANID != 42 || g.VXLANPort != 4789 || g.PeerTraffic != "none" || g.NAT != "masquerade" ||
 		g.DNSZone != "podexit.internal" ||
 		g.DNSLocalDomains.String() != "cluster.local" || g.TunnelMTU != 0 || g.TunnelTimeout != 30*time.Second {
@@ -123,6 +125,8 @@ func TestGatewayErrors(t *testing.T) {
 		{"namespace invalid", []string{"-routed-namespaces=vpn,Bad_NS"}, "not a namespace name"},
 		{"namespace twice", []string{"-routed-namespaces=vpn,vpn"}, "twice"},
 		{"local cidrs missing", []string{"-local-cidrs="}, "-local-cidrs is required"},
+		{"dns kubernetes outside local cidrs in vpn mode", []string{"-dns-kubernetes=10.43.0.10,169.254.20.10"}, "cluster DNS address 169.254.20.10 is outside -local-cidrs"},
+		{"dns kubernetes v6 outside local cidrs in vpn mode", []string{"-dns-kubernetes=10.43.0.10,fd99::a"}, "cluster DNS address fd99::a is outside -local-cidrs"},
 		{"dns kubernetes missing", []string{"-dns-kubernetes="}, "-dns-kubernetes is required while"},
 		// prefix syntax
 		{"tunnel v4 syntax", []string{"-tunnel-ipv4=198.18.0.0"}, `-tunnel-ipv4: invalid prefix "198.18.0.0"`},
@@ -173,7 +177,7 @@ func TestGatewayErrors(t *testing.T) {
 		{"direct with vpn interface", []string{"-exit=direct", "-dns-upstream=10.43.0.10", "-vpn-interface=wg0", "-vpn-endpoints=", "-vpn-ports="}, "-vpn-interface is set but -exit is direct"},
 		{"direct with vpn endpoints", []string{"-exit=direct", "-dns-upstream=10.43.0.10", "-vpn-interface=", "-vpn-ports="}, "-vpn-endpoints is set but -exit is direct"},
 		{"direct with vpn ports", []string{"-exit=direct", "-dns-upstream=10.43.0.10", "-vpn-interface=", "-vpn-endpoints="}, "-vpn-ports is set but -exit is direct"},
-		{"direct without dns upstream", []string{"-exit=direct", "-vpn-interface=", "-vpn-endpoints=", "-vpn-ports="}, "-dns-upstream is required with -exit direct"},
+		{"direct without dns upstream or kubernetes dns", []string{"-exit=direct", "-dns-kubernetes=", "-vpn-interface=", "-vpn-endpoints=", "-vpn-ports="}, "-dns-upstream is required with -exit direct"},
 		// dns
 		{"dns upstream is a name", []string{"-dns-upstream=dns.example.com:53"}, "must be an IP address"},
 		{"dns upstream syntax", []string{"-dns-upstream=::::"}, "-dns-upstream"},
@@ -234,12 +238,14 @@ func TestGatewayValid(t *testing.T) {
 		{"two forward-allow entries", []string{"-forward-allow=vpn/sonarr=tcp/8989@6+udp/53@4"}},
 		{"explicit upstream outside local cidrs", []string{"-dns-upstream=1.1.1.1"}},
 		{"upstream v6 with port", []string{"-dns-upstream=[2606:4700:4700::1111]:853"}},
-		{"upstream loopback inside local cidrs", []string{"-local-cidrs=10.0.0.0/8,127.0.0.0/8", "-dns-upstream=127.0.0.1:5353"}},
+		{"upstream loopback inside local cidrs", []string{"-local-cidrs=10.0.0.0/8,127.0.0.0/8,fd43::/108", "-dns-upstream=127.0.0.1:5353"}},
 		{"snat", []string{"-nat=snat:203.0.113.5,2001:db8::5"}},
 		{"snat v4 only", []string{"-tunnel-ipv6=", "-nat=snat:203.0.113.5"}},
 		{"nat none", []string{"-nat=none"}},
 		{"peer traffic cluster", []string{"-peer-traffic=cluster"}},
 		{"empty forward-allow", []string{"-forward-allow="}},
+		{"dns kubernetes outside local cidrs in direct mode", []string{"-exit=direct", "-dns-kubernetes=169.254.20.10", "-dns-upstream=1.1.1.1", "-vpn-interface=", "-vpn-endpoints=", "-vpn-ports="}},
+		{"node local dns in local cidrs in vpn mode", []string{"-dns-kubernetes=169.254.20.10", "-local-cidrs=10.0.0.0/8,169.254.20.10/32,fd42::/55,fd43::/108,100.64.0.0/10"}},
 		{"direct mode", []string{"-exit=direct", "-dns-upstream=1.1.1.1", "-vpn-interface=", "-vpn-endpoints=", "-vpn-ports="}},
 		{"dns upstream inside local cidrs in direct mode", []string{"-exit=direct", "-dns-upstream=10.43.0.10", "-vpn-interface=", "-vpn-endpoints=", "-vpn-ports="}},
 	}
@@ -516,5 +522,72 @@ func TestWireDigest(t *testing.T) {
 		if got := parseController(t, append(slices.Clone(shared), extra...)...).WireDigest(); got == base {
 			t.Errorf("%s leaves the wire digest alone", name)
 		}
+	}
+}
+
+func writeNameservers(t *testing.T, content string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "nameservers")
+	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestGatewayDNSFromFile(t *testing.T) {
+	file := writeNameservers(t, "10.43.0.10\nfd43::a\n")
+	direct := []string{"-exit=direct", "-vpn-interface=", "-vpn-endpoints=", "-vpn-ports="}
+
+	// The file is read while -dns-kubernetes is empty.
+	r, err := parseGateway(t, withArgs("-dns-kubernetes=", "-dns-kubernetes-file="+file)...).Resolve()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []netip.Addr{netip.MustParseAddr("10.43.0.10"), netip.MustParseAddr("fd43::a")}; !slices.Equal(r.DNSKubernetes, want) {
+		t.Errorf("DNSKubernetes = %v, want %v", r.DNSKubernetes, want)
+	}
+	if r.DNSUpstream != netip.MustParseAddrPort("127.0.0.1:53") {
+		t.Errorf("vpn mode upstream = %v", r.DNSUpstream)
+	}
+
+	// An explicit -dns-kubernetes wins over the file.
+	r, err = parseGateway(t, withArgs("-dns-kubernetes-file="+writeNameservers(t, "127.0.0.1\n"))...).Resolve()
+	if err != nil || len(r.DNSKubernetes) != 2 {
+		t.Errorf("explicit list: %v %v", r.DNSKubernetes, err)
+	}
+
+	// Direct mode without -dns-upstream takes the first address, a set value wins.
+	r, err = parseGateway(t, withArgs(append([]string{"-dns-kubernetes=", "-dns-kubernetes-file=" + file}, direct...)...)...).Resolve()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.DNSUpstream != netip.MustParseAddrPort("10.43.0.10:53") {
+		t.Errorf("direct mode upstream = %v", r.DNSUpstream)
+	}
+	r, err = parseGateway(t, withArgs(append([]string{"-dns-kubernetes=", "-dns-kubernetes-file=" + file, "-dns-upstream=1.1.1.1"}, direct...)...)...).Resolve()
+	if err != nil || r.DNSUpstream != netip.MustParseAddrPort("1.1.1.1:53") {
+		t.Errorf("explicit upstream: %v %v", r.DNSUpstream, err)
+	}
+
+	for name, content := range map[string]string{"empty": "\n", "loopback": "127.0.0.53\n", "loopback v6": "::1\n", "name": "kube-dns\n"} {
+		_, err := parseGateway(t, withArgs("-dns-kubernetes=", "-dns-kubernetes-file="+writeNameservers(t, content))...).Resolve()
+		if err == nil || !strings.Contains(err.Error(), "-dns-kubernetes-file") {
+			t.Errorf("%s: err = %v", name, err)
+		}
+	}
+	if _, err := parseGateway(t, withArgs("-dns-kubernetes=", "-dns-kubernetes-file=/nonexistent/nameservers")...).Resolve(); err == nil {
+		t.Error("a missing file was accepted")
+	}
+}
+
+// The chart default of cluster.localCIDRs must not overlap the default tunnel prefixes.
+func TestDefaultTunnelOutsideDefaultLocalCIDRs(t *testing.T) {
+	args := []string{
+		"-gateway-service=gw.vpn.svc.cluster.local", "-image=example.com/podexit:1", "-routed-namespaces=vpn",
+		"-pod-cidr-ipv4=10.244.0.0/16", "-dns-kubernetes=10.96.0.10",
+		"-local-cidrs=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7",
+	}
+	if err := parseGateway(t, args...).Validate(); err != nil {
+		t.Errorf("default tunnel prefixes with the default local CIDRs: %v", err)
 	}
 }
