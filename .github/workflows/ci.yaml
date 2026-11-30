@@ -118,19 +118,26 @@ jobs:
           ignore-unfixed: true
           severity: CRITICAL,HIGH
 
-  # The chart on a kind cluster with Cilium: a routed pod exits through the gateway,
-  # the leak lock holds, stale sidecars are evicted. One run per tunnel driver.
+  # The chart on a kind cluster: a routed pod exits through the gateway, the leak lock
+  # holds, stale sidecars are evicted. One run per CNI and tunnel driver that can work.
+  # Cilium and Calico drop IP protocol 4 from pods, so ipip runs on kindnet only. Calico
+  # drops pod traffic to UDP 4789, its vxlan run uses port 5558.
   e2e:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        driver: [fou, gue, vxlan]
         include:
-          # ipip passes IP protocols 4 and 41, which not every CNI forwards.
-          - driver: ipip
-            experimental: true
-    continue-on-error: ${{ matrix.experimental == true }}
+          - {cni: cilium, driver: fou}
+          - {cni: cilium, driver: gue}
+          - {cni: cilium, driver: vxlan}
+          - {cni: calico, driver: fou}
+          - {cni: calico, driver: gue}
+          - {cni: calico, driver: vxlan, vxlan_port: "5558"}
+          - {cni: kindnet, driver: fou}
+          - {cni: kindnet, driver: gue}
+          - {cni: kindnet, driver: vxlan}
+          - {cni: kindnet, driver: ipip}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -144,4 +151,4 @@ jobs:
       # The kind nodes share the kernel of the runner. Without the modules the
       # tunnel setup fails by design.
       - run: sudo modprobe -a fou fou6 vxlan ipip
-      - run: make e2e E2E_DRIVER=${{ matrix.driver }}
+      - run: make e2e E2E_CNI=${{ matrix.cni }} E2E_DRIVER=${{ matrix.driver }} E2E_VXLAN_PORT=${{ matrix.vxlan_port }}
