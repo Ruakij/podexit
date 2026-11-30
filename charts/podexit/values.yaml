@@ -127,8 +127,9 @@ tunnel:
     port: 5557
   vxlan:
     # -- 4789 is the IANA VXLAN port. The Linux default 8472 is the Cilium tunnel port, and
-    # Cilium drops pod traffic to it, which no policy can allow:
+    # Cilium in tunnel mode drops pod traffic to it, which no policy can allow:
     # https://github.com/cilium/cilium/issues/15991
+    # Calico drops pod traffic to 4789, so use another port there (5558 passes the e2e).
     port: 4789
     # -- VNI of the vxlan tunnel, the same for the gateway and the sidecars. Change only if
     # the network in between needs a specific VNI.
