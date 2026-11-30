@@ -22,7 +22,6 @@ const (
 	toolsImg  = "podexit-e2e-tools"
 	kindNode  = "kindest/node:v1.37.0"
 	ciliumVer = "1.20.5"
-	certMgr   = "v1.21.3"
 	repoRoot  = "../.."
 	podCIDR   = "10.244.0.0/16"
 	svcCIDR   = "10.96.0.0/16"
@@ -118,8 +117,9 @@ func buildImages() error {
 	return nil
 }
 
-// installCluster installs Cilium and cert-manager. Cilium gets policyCIDRMatchMode=nodes,
-// or an ipBlock egress rule to the API server node would not match a node address.
+// installCluster installs Cilium, the only prerequisite of the chart: the controller keeps
+// its own webhook certificate. Cilium gets policyCIDRMatchMode=nodes, or an ipBlock egress
+// rule to the API server node would not match a node address.
 func installCluster() error {
 	steps := [][]string{
 		{"upgrade", "--install", "cilium", "cilium", "--repo", "https://helm.cilium.io", "--version", ciliumVer,
@@ -131,9 +131,6 @@ func installCluster() error {
 			"--set", "autoDirectNodeRoutes=true",
 			"--set", "kubeProxyReplacement=false",
 			"--set", "operator.replicas=1"},
-		{"upgrade", "--install", "cert-manager", "cert-manager", "--repo", "https://charts.jetstack.io", "--version", certMgr,
-			"-n", "cert-manager", "--create-namespace", "--wait", "--timeout", "5m",
-			"--set", "crds.enabled=true"},
 	}
 	for _, s := range steps {
 		if err := stream(exec.Command("helm", append([]string{"--kube-context", kubeCtx}, s...)...)); err != nil {
