@@ -97,6 +97,22 @@ func TestServerHardening(t *testing.T) {
 	}
 }
 
+// A gateway of a newer release can add fields, the wire digest decides compatibility.
+func TestFetchAcceptsUnknownFields(t *testing.T) {
+	body := `{"configDigest":"0123456789abcdef","wireDigest":"fedcba9876543210","gatewayIPs":["10.42.0.9"],"extra":{"a":1}}`
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, body) })}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+	got, err := Fetch(context.Background(), ln.Addr().String())
+	if err != nil || got.WireDigest != "fedcba9876543210" {
+		t.Errorf("got %+v, %v, want the config without the extra field", got, err)
+	}
+}
+
 func TestFetchFollowsNoRedirect(t *testing.T) {
 	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "http://127.0.0.1:1/v1/config", http.StatusFound)
@@ -112,10 +128,9 @@ func TestFetchFollowsNoRedirect(t *testing.T) {
 	}
 }
 
-func TestFetchRefusesOversizedAndUnknownFields(t *testing.T) {
+func TestFetchRefusesOversized(t *testing.T) {
 	for name, body := range map[string]string{
-		"unknown field": `{"configDigest":"x","gatewayIPs":["10.42.0.9"],"extra":1}`,
-		"oversized":     `{"configDigest":"` + strings.Repeat("a", 8<<10) + `","gatewayIPs":["10.42.0.9"]}`,
+		"oversized": `{"configDigest":"` + strings.Repeat("a", 8<<10) + `","gatewayIPs":["10.42.0.9"]}`,
 	} {
 		srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, body) })}
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
