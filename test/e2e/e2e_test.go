@@ -22,8 +22,7 @@ const (
 	image     = "podexit"
 	toolsImg  = "podexit-e2e-tools"
 	kindNode  = "kindest/node:v1.37.0"
-	// ciliumVer, calicoVer and kindNode are the versions of the README badges, which
-	// hack/check-chart.sh compares.
+	// README.md names these versions, hack/check-chart.sh compares them.
 	ciliumVer = "1.20.5"
 	calicoVer = "v3.33.1"
 	repoRoot  = "../.."
