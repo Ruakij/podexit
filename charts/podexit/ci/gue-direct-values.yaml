@@ -4,7 +4,5 @@ cluster:
 tunnel:
   driver: gue
   ipv6: ""
-exit:
-  mode: direct
 dns:
   upstream: 1.1.1.1

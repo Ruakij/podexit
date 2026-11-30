@@ -73,8 +73,8 @@ spec:
           args:
             - gateway
             {{- include "podexit.sharedArgs" . | nindent 12 }}
-            - -exit={{ .Values.exit.mode }}
-            {{- if eq .Values.exit.mode "vpn" }}
+            - -exit={{ include "podexit.exitMode" . }}
+            {{- if eq (include "podexit.exitMode" .) "vpn" }}
             - -vpn-interface={{ .Values.exit.vpn.interface }}
             {{- if .Values.exit.vpn.endpoints }}
             - -vpn-endpoints={{ join "," .Values.exit.vpn.endpoints }}

@@ -175,12 +175,14 @@ func installPodexit() error {
 		return err
 	}
 	kubeDNS = dns
+	// The echo server is on the kind network 172.18.0.0/16, inside the default
+	// cluster.localCIDRs, so the local CIDRs and the API server are set. The cluster DNS,
+	// the exit and the DNS upstream take the chart defaults.
 	baseSets = []string{
 		"--set", "routedNamespaces={" + routedNS + "}",
 		"--set", "cluster.podCIDRIPv4=" + podCIDR,
 		"--set", "cluster.serviceCIDRs={" + svcCIDR + "}",
 		"--set", "cluster.localCIDRs={" + podCIDR + "," + svcCIDR + "}",
-		"--set", "cluster.dnsServers={" + dns + "}",
 		"--set", "cluster.apiServerCIDRs={" + cp + "/32}",
 	}
 	return helmPodexit()
@@ -193,7 +195,6 @@ func helmPodexit(extra ...string) error {
 	args := []string{"--kube-context", kubeCtx, "upgrade", "--install", "podexit", repoRoot + "/charts/podexit",
 		"-n", releaseNS, "--create-namespace", "--wait", "--timeout", "5m",
 		"--set", "image.repository=" + image, "--set", "image.tag=" + imageTag, "--set", "image.pullPolicy=Never",
-		"--set", "exit.mode=direct", "--set", "dns.upstream=1.1.1.1",
 		"--set", "tunnel.ipv6=", "--set", "tunnel.driver=" + driver,
 		"--set", "evict.interval=5s",
 		"--set", `gateway.nodeSelector.kubernetes\.io/hostname=` + gwNode,

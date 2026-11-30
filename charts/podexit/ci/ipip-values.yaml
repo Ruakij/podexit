@@ -3,7 +3,3 @@ cluster:
   podCIDRIPv4: 10.42.0.0/16
 tunnel:
   driver: ipip
-exit:
-  mode: direct
-dns:
-  upstream: 1.1.1.1

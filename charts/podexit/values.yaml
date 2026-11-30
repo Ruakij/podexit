@@ -66,11 +66,12 @@ cluster:
   # node addresses as /32 and /128 entries.
   apiServerCIDRs: []
 
+# The exit follows gateway.extraContainers. With a VPN client container in the gateway pod
+# (an entry in gateway.extraContainers, or a native sidecar, an init container with
+# restartPolicy Always, in gateway.extraInitContainers) the gateway runs in vpn mode: the
+# container owns the exit interface and the gateway sends the traffic into it. Without one it
+# runs in direct mode: the gateway eth0 is the exit, and the node masquerades as for any pod.
 exit:
-  # -- Where the gateway sends the traffic: vpn (a VPN client container in the gateway pod
-  # owns the exit interface, see gateway.extraContainers) or direct (the gateway eth0 is
-  # the exit, the node masquerades as for any pod)
-  mode: vpn
   vpn:
     # -- Interface of the VPN client container
     interface: tun0
@@ -133,9 +134,10 @@ tunnel:
     id: 42
 
 dns:
-  # -- Resolver for all names outside the cluster domains, ip or ip:port. In vpn mode empty
-  # takes the resolver of the VPN client container (127.0.0.1:53), in direct mode it is
-  # required.
+  # -- Resolver for all names outside the cluster domains, ip or ip:port. Empty takes the
+  # resolver of the VPN client container (127.0.0.1:53) in vpn mode, and the first address of
+  # the cluster DNS (cluster.dnsServers, or the nameservers of the gateway pod) in direct
+  # mode, which forwards the names outside the cluster.
   upstream: ""
   # -- Zone of the names the gateway answers for routed pods: <pod>.<namespace>.<zone>
   zone: podexit.internal
@@ -270,8 +272,8 @@ gateway:
     limits:
       memory: 256Mi
   # -- Containers next to the gateway in its pod, in the pod network namespace: the VPN
-  # client of exit.mode vpn, which owns exit.vpn.interface, and firewall or debug
-  # containers. Rendered as given, for example gluetun:
+  # client, which owns exit.vpn.interface (any entry here puts the gateway in vpn mode, see
+  # exit), and firewall or debug containers. Rendered as given, for example gluetun:
   #   - name: gluetun
   #     image: ghcr.io/qdm12/gluetun
   #     securityContext:
@@ -279,7 +281,8 @@ gateway:
   #     envFrom:
   #       - secretRef: {name: gluetun}
   extraContainers: []
-  # -- Init containers that run after the sysctl init container
+  # -- Init containers that run after the sysctl init container. One with restartPolicy
+  # Always is a native sidecar and counts as a VPN client container (see exit).
   extraInitContainers: []
   # -- Volumes for extraContainers and extraInitContainers
   extraVolumes: []

@@ -205,7 +205,7 @@ if [ -z "$nums" ] || ! printf '%s\n' "$nums" | grep -q '^    num: "1"$' || ! pri
 	echo "a number or boolean in globalLabels or globalAnnotations is not rendered as a string, or a null annotation map fails" >&2
 	fail=1
 fi
-for bad in tls.mode=self tls.mode=secret tls.secretName=x 'tls.caBundle=PEM' 'globalLabels.app\.kubernetes\.io/component=x'; do
+for bad in exit.mode=vpn exit.mode=direct tls.mode=self tls.mode=secret tls.secretName=x 'tls.caBundle=PEM' 'globalLabels.app\.kubernetes\.io/component=x'; do
 	if helm template ci "$chart" -n "$release_ns" -f "$chart/ci/fou-vpn-values.yaml" --set "$bad" >/dev/null 2>&1; then
 		echo "the chart accepts $bad" >&2
 		fail=1
@@ -339,6 +339,74 @@ if [ "$(printf '%s\n' "$defs" | grep -c -- '- -local-cidrs=10.0.0.0/8,172.16.0.0
 fi
 if ! printf '%s\n' "$defs" | grep -q -- '- -tunnel-ipv6=2001:2::/64$' || ! printf '%s\n' "$defs" | grep -q -- '- -tunnel-ipv4=198.18.0.0/15$'; then
 	echo "the default tunnel prefixes are not 198.18.0.0/15 and 2001:2::/64" >&2
+	fail=1
+fi
+
+# The exit mode follows the VPN containers of the gateway pod: extraContainers, or a native
+# sidecar (restartPolicy Always) in extraInitContainers. exit.mode is removed.
+exitmode() {
+	helm template ci "$chart" -n "$release_ns" "$@" | awk -v RS='---' '/\nkind: Deployment\n/ && /name: ci-podexit-gateway\n/' | grep -o -- '- -exit=[a-z]*'
+}
+if [ "$(exitmode -f "$chart/ci/fou-vpn-values.yaml")" != '- -exit=vpn' ] || [ "$(exitmode -f "$chart/ci/vxlan-values.yaml")" != '- -exit=vpn' ]; then
+	echo "a gateway with extraContainers is not in vpn mode" >&2
+	fail=1
+fi
+if [ "$(exitmode -f "$chart/ci/ipip-values.yaml")" != '- -exit=direct' ] || [ "$(exitmode -f "$chart/ci/gue-direct-values.yaml")" != '- -exit=direct' ]; then
+	echo "a gateway without a VPN container is not in direct mode" >&2
+	fail=1
+fi
+if [ "$(exitmode -f "$chart/ci/ipip-values.yaml" --set-json 'gateway.extraInitContainers=[{"name":"vpn","image":"x","restartPolicy":"Always"}]')" != '- -exit=vpn' ]; then
+	echo "a native sidecar in gateway.extraInitContainers does not put the gateway in vpn mode" >&2
+	fail=1
+fi
+if [ "$(exitmode -f "$chart/ci/ipip-values.yaml" --set-json 'gateway.extraInitContainers=[{"name":"setup","image":"x"}]')" != '- -exit=direct' ]; then
+	echo "a plain init container puts the gateway in vpn mode" >&2
+	fail=1
+fi
+# Direct mode: no VPN flags, the gateway egress is open (eth0 is the exit).
+dir=$(helm template ci "$chart" -n "$release_ns" -f "$chart/ci/ipip-values.yaml")
+if printf '%s\n' "$dir" | grep -q -E -- '- -vpn-(interface|endpoints|ports)='; then
+	echo "direct mode renders VPN flags" >&2
+	fail=1
+fi
+if ! printf '%s\n' "$dir" | awk -v RS='---' '/\nkind: NetworkPolicy\n/ && /name: ci-podexit-gateway\n/ && /\n    - \{\}\n/ { ok = 1 } END { exit !ok }'; then
+	echo "direct mode: the gateway NetworkPolicy has no open egress rule" >&2
+	fail=1
+fi
+vpn=$(helm template ci "$chart" -n "$release_ns" -f "$chart/ci/fou-vpn-values.yaml")
+if printf '%s\n' "$vpn" | awk -v RS='---' '/\nkind: NetworkPolicy\n/ && /name: ci-podexit-gateway\n/ && /\n    - \{\}\n/ { bad = 1 } END { exit !bad }' || ! printf '%s\n' "$vpn" | grep -q -- '- -vpn-interface=wg0'; then
+	echo "vpn mode: open gateway egress or no VPN flags" >&2
+	fail=1
+fi
+# VPN endpoints without a VPN container are an error, not a silent no-op.
+if helm template ci "$chart" -n "$release_ns" -f "$chart/ci/ipip-values.yaml" --set 'exit.vpn.endpoints={192.0.2.1}' --set 'exit.vpn.ports={1637}' >/dev/null 2>&1; then
+	echo "exit.vpn.endpoints is accepted without a VPN container" >&2
+	fail=1
+fi
+if helm template ci "$chart" -n "$release_ns" -f "$chart/ci/ipip-values.yaml" --set exit.vpn.interface=wg0 >/dev/null 2>&1; then
+	echo "exit.vpn.interface is accepted without a VPN container" >&2
+	fail=1
+fi
+if helm template ci "$chart" -n "$release_ns" -f "$chart/ci/ipip-values.yaml" --set 'forwardAllow={vpn/qbittorrent=tcp/6517}' >/dev/null 2>&1; then
+	echo "forwardAllow is accepted without a VPN container" >&2
+	fail=1
+fi
+if ! helm template ci "$chart" -n "$release_ns" -f "$chart/ci/fou-vpn-values.yaml" --set exit.vpn.interface=wg1 >/dev/null 2>&1; then
+	echo "exit.vpn.interface is refused with a VPN container" >&2
+	fail=1
+fi
+# The minimal install: routedNamespaces and cluster.podCIDRIPv4. Direct mode, the resolver of
+# the gateway pod for the cluster DNS and the upstream, and the API server egress to the
+# local networks.
+min=$(helm template ci "$chart" -n "$release_ns" --set 'routedNamespaces={vpn}' --set cluster.podCIDRIPv4=10.244.0.0/16) || min=
+for want in '- -exit=direct' '- -dns-kubernetes-file=/run/podexit/nameservers' '- -local-cidrs=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7$'; do
+	if ! printf '%s\n' "$min" | grep -q -- "$want"; then
+		echo "the minimal install does not render: $want" >&2
+		fail=1
+	fi
+done
+if printf '%s\n' "$min" | grep -q -- '- -dns-upstream='; then
+	echo "the minimal install renders -dns-upstream" >&2
 	fail=1
 fi
 

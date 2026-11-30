@@ -97,7 +97,7 @@ spec:
         - {protocol: {{ .protocol }}, port: {{ int .port }}}
         {{- end }}
       {{- end }}
-    {{- if eq .Values.exit.mode "direct" }}
+    {{- if eq (include "podexit.exitMode" .) "direct" }}
     # eth0 is the exit.
     - {}
     {{- else if .Values.exit.vpn.endpoints }}

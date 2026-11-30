@@ -105,6 +105,19 @@ overwritten.
 {{- or .Values.evict.enabled (not .Values.tls.existingSecret) -}}
 {{- end -}}
 
+{{- /*
+The exit mode of the gateway: vpn while a VPN client container runs in the gateway pod
+(gateway.extraContainers, or a native sidecar, an init container with restartPolicy
+Always, in gateway.extraInitContainers), direct otherwise.
+*/ -}}
+{{- define "podexit.exitMode" -}}
+{{- $vpn := not (empty .Values.gateway.extraContainers) -}}
+{{- range .Values.gateway.extraInitContainers -}}
+{{- if eq (toString (get . "restartPolicy")) "Always" -}}{{- $vpn = true -}}{{- end -}}
+{{- end -}}
+{{- ternary "vpn" "direct" $vpn -}}
+{{- end -}}
+
 {{- /* Checks that apply to the whole release. */ -}}
 {{- define "podexit.validate" -}}
 {{- if not .Values.routedNamespaces -}}
@@ -122,8 +135,19 @@ overwritten.
 {{- if hasKey (default (dict) .Values.globalLabels) "app.kubernetes.io/component" -}}
 {{- fail "globalLabels must not set app.kubernetes.io/component, the chart sets it per component" -}}
 {{- end -}}
-{{- if not (has .Values.exit.mode (list "vpn" "direct")) -}}
-{{- fail (printf "exit.mode must be vpn or direct, got %q" .Values.exit.mode) -}}
+{{- if hasKey .Values.exit "mode" -}}
+{{- fail "exit.mode is removed: the chart runs the gateway in vpn mode with gateway.extraContainers (or a native sidecar in gateway.extraInitContainers) and in direct mode without. Remove exit.mode" -}}
+{{- end -}}
+{{- if eq (include "podexit.exitMode" .) "direct" -}}
+{{- if or .Values.exit.vpn.endpoints .Values.exit.vpn.ports -}}
+{{- fail "exit.vpn.endpoints and exit.vpn.ports need a VPN container: add gateway.extraContainers, or remove them for the direct exit" -}}
+{{- end -}}
+{{- if ne (toString .Values.exit.vpn.interface) "tun0" -}}
+{{- fail "exit.vpn.interface needs a VPN container: add gateway.extraContainers, or remove it for the direct exit" -}}
+{{- end -}}
+{{- if .Values.forwardAllow -}}
+{{- fail "forwardAllow opens inbound forwards from the VPN interface and needs a VPN container: add gateway.extraContainers, or remove it for the direct exit" -}}
+{{- end -}}
 {{- end -}}
 {{- if not (has .Values.tunnel.driver (list "fou" "gue" "ipip" "vxlan")) -}}
 {{- fail (printf "tunnel.driver must be fou, gue, ipip or vxlan, got %q" .Values.tunnel.driver) -}}
@@ -133,9 +157,6 @@ overwritten.
 {{- end -}}
 {{- if and .Values.tunnel.ipv4 (not .Values.cluster.podCIDRIPv4) -}}
 {{- fail "cluster.podCIDRIPv4 is required while tunnel.ipv4 is set" -}}
-{{- end -}}
-{{- if and (eq .Values.exit.mode "direct") (not .Values.dns.upstream) -}}
-{{- fail "dns.upstream is required with exit.mode direct, there is no VPN resolver" -}}
 {{- end -}}
 {{- end -}}
 
