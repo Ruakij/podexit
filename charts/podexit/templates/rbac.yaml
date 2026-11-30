@@ -1,12 +1,18 @@
 {{- /*
 The gateway and the controller watch one namespace per informer, so each routed
-namespace gets a Role per component and nothing is cluster-wide. The gateway only
+namespace gets a Role per component and only the webhook rule at the end is cluster-wide.
+The gateway only
 reads pods. The controller evicts with create on pods/eviction, only while evict is
 enabled, and the Service of the gateway is found by DNS, so neither reads Services.
 The evicting controller replicas elect a leader through one Lease in the release
 namespace. get and update are limited to that Lease by name. create cannot be limited
 by name, because the name of an object is not known to the API server before it exists,
 so the Role allows create on any Lease of the release namespace.
+With tls.mode self the controller keeps the content of the Secret of its serving
+certificate, which the chart creates, and the caBundle of its MutatingWebhookConfiguration.
+get and update are limited to that Secret by name, and a Role of the release namespace
+grants them. The MutatingWebhookConfiguration is cluster-scoped, so get and patch on that
+one object by name are the only ClusterRole of the chart.
 */ -}}
 {{- range $ns := .Values.routedNamespaces }}
 ---
@@ -17,6 +23,10 @@ metadata:
   namespace: {{ $ns }}
   labels:
     {{- include "podexit.labels" $ | nindent 4 }}
+  {{- with (include "podexit.annotations" (list $)) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
 rules:
   - apiGroups: [""]
     resources: [pods]
@@ -29,6 +39,10 @@ metadata:
   namespace: {{ $ns }}
   labels:
     {{- include "podexit.labels" $ | nindent 4 }}
+  {{- with (include "podexit.annotations" (list $)) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
@@ -46,6 +60,10 @@ metadata:
   namespace: {{ $ns }}
   labels:
     {{- include "podexit.labels" $ | nindent 4 }}
+  {{- with (include "podexit.annotations" (list $)) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
 rules:
   - apiGroups: [""]
     resources: [pods]
@@ -61,6 +79,10 @@ metadata:
   namespace: {{ $ns }}
   labels:
     {{- include "podexit.labels" $ | nindent 4 }}
+  {{- with (include "podexit.annotations" (list $)) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
@@ -80,6 +102,10 @@ metadata:
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "podexit.labels" . | nindent 4 }}
+  {{- with (include "podexit.annotations" (list .)) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
 rules:
   - apiGroups: [coordination.k8s.io]
     resources: [leases]
@@ -96,10 +122,88 @@ metadata:
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "podexit.labels" . | nindent 4 }}
+  {{- with (include "podexit.annotations" (list .)) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: {{ include "podexit.controllerName" . }}-lease
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "podexit.controllerName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}
+{{- if eq .Values.tls.mode "self" }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "podexit.controllerName" . }}-tls
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "podexit.labels" . | nindent 4 }}
+  {{- with (include "podexit.annotations" (list .)) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [{{ include "podexit.tlsSecret" . }}]
+    verbs: [get, update]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "podexit.controllerName" . }}-tls
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "podexit.labels" . | nindent 4 }}
+  {{- with (include "podexit.annotations" (list .)) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "podexit.controllerName" . }}-tls
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "podexit.controllerName" . }}
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "podexit.webhookName" . }}
+  labels:
+    {{- include "podexit.labels" . | nindent 4 }}
+  {{- with (include "podexit.annotations" (list .)) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+rules:
+  - apiGroups: [admissionregistration.k8s.io]
+    resources: [mutatingwebhookconfigurations]
+    resourceNames: [{{ include "podexit.webhookName" . }}]
+    verbs: [get, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "podexit.webhookName" . }}
+  labels:
+    {{- include "podexit.labels" . | nindent 4 }}
+  {{- with (include "podexit.annotations" (list .)) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "podexit.webhookName" . }}
 subjects:
   - kind: ServiceAccount
     name: {{ include "podexit.controllerName" . }}

@@ -12,6 +12,10 @@ metadata:
   namespace: {{ $ns }}
   labels:
     {{- include "podexit.labels" $ | nindent 4 }}
+  {{- with (include "podexit.annotations" (list $)) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
 spec:
   {{- include "podexit.policySpec" (list $ $.Values.networkPolicy.clients) | nindent 2 }}
 {{- end }}
@@ -25,6 +29,10 @@ metadata:
   labels:
     {{- include "podexit.labels" . | nindent 4 }}
     app.kubernetes.io/component: gateway
+  {{- with (include "podexit.annotations" (list .)) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
 spec:
   {{- if .Values.networkPolicy.gateway }}
   {{- include "podexit.policySpec" (list . .Values.networkPolicy.gateway) | nindent 2 }}
@@ -114,6 +122,10 @@ metadata:
   labels:
     {{- include "podexit.labels" . | nindent 4 }}
     app.kubernetes.io/component: controller
+  {{- with (include "podexit.annotations" (list .)) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
 spec:
   {{- if .Values.networkPolicy.controller }}
   {{- include "podexit.policySpec" (list . .Values.networkPolicy.controller) | nindent 2 }}
@@ -141,10 +153,10 @@ spec:
       ports:
         - {protocol: UDP, port: 53}
         - {protocol: TCP, port: 53}
-    {{- if .Values.evict.enabled }}
-    {{- /* Without this rule the pod watch and the eviction time out, so the controller never evicts. */}}
+    {{- if eq (include "podexit.controllerAPI" .) "true" }}
+    {{- /* Without this rule the pod watch, the eviction and the certificate Secret time out. */}}
     {{- if not .Values.cluster.apiServerCIDRs }}
-    {{- fail "networkPolicy.enabled with evict.enabled needs cluster.apiServerCIDRs: the built-in controller policy has no egress to the API server without it. Set the value, set networkPolicy.controller, or turn evict.enabled off" }}
+    {{- fail "networkPolicy.enabled with evict.enabled or tls.mode self needs cluster.apiServerCIDRs: the built-in controller policy has no egress to the API server without it. Set the value, set networkPolicy.controller, or turn evict.enabled off and use tls.mode certManager" }}
     {{- end }}
     - to:
         {{- range .Values.cluster.apiServerCIDRs }}

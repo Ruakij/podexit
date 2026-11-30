@@ -1,12 +1,22 @@
 apiVersion: admissionregistration.k8s.io/v1
 kind: MutatingWebhookConfiguration
 metadata:
-  name: {{ include "podexit.controllerName" . }}-{{ .Release.Namespace }}
+  name: {{ include "podexit.webhookName" . }}
   labels:
     {{- include "podexit.labels" . | nindent 4 }}
     app.kubernetes.io/component: controller
+  {{- /*
+  The chart renders no caBundle. With tls.mode self the controller writes it, and with
+  certManager the cainjector does.
+  */}}
+  {{- $extra := mergeOverwrite (dict) (default (dict) .Values.controller.webhookAnnotations) }}
+  {{- if eq .Values.tls.mode "certManager" }}
+  {{- $_ := set $extra "cert-manager.io/inject-ca-from" (printf "%s/%s" .Release.Namespace (include "podexit.controllerName" .)) }}
+  {{- end }}
+  {{- with (include "podexit.annotations" (list . $extra)) }}
   annotations:
-    cert-manager.io/inject-ca-from: {{ .Release.Namespace }}/{{ include "podexit.controllerName" . }}
+    {{- . | nindent 4 }}
+  {{- end }}
 webhooks:
   - name: pods.podexit.ruakij.github.io
     admissionReviewVersions: [v1]

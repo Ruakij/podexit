@@ -6,6 +6,10 @@ metadata:
   labels:
     {{- include "podexit.labels" . | nindent 4 }}
     app.kubernetes.io/component: controller
+  {{- with (include "podexit.annotations" (list .)) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
 spec:
   minAvailable: {{ .Values.controller.minAvailable }}
   selector:

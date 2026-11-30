@@ -15,12 +15,40 @@
 {{- end -}}
 {{- end -}}
 
+{{- /* The labels of every resource: globalLabels, overridden by the chart labels. */ -}}
 {{- define "podexit.labels" -}}
-helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" }}
-app.kubernetes.io/name: {{ include "podexit.name" . }}
-app.kubernetes.io/instance: {{ .Release.Name }}
-app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
-app.kubernetes.io/managed-by: {{ .Release.Service }}
+{{- $own := dict
+  "helm.sh/chart" (printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-")
+  "app.kubernetes.io/name" (include "podexit.name" .)
+  "app.kubernetes.io/instance" .Release.Name
+  "app.kubernetes.io/version" .Chart.AppVersion
+  "app.kubernetes.io/managed-by" .Release.Service -}}
+{{- include "podexit.strings" (mergeOverwrite (dict) (default (dict) .Values.globalLabels) $own) -}}
+{{- end -}}
+
+{{- /*
+A map as YAML with every value a string, as labels and annotations need: a value
+written as 1 or true in values.yaml would otherwise render as a number or a boolean.
+*/ -}}
+{{- define "podexit.strings" -}}
+{{- $out := dict -}}
+{{- range $k, $v := . -}}
+{{- if and (kindIs "float64" $v) (eq $v (floor $v)) -}}{{- $v = printf "%.0f" $v -}}{{- end -}}
+{{- $_ := set $out $k (toString $v) -}}
+{{- end -}}
+{{- toYaml $out -}}
+{{- end -}}
+
+{{- /*
+The annotations of one resource: globalAnnotations, overridden by the annotations of
+the resource. Prints nothing if there are none. Call with (list $) or (list $ extra).
+*/ -}}
+{{- define "podexit.annotations" -}}
+{{- $root := index . 0 -}}
+{{- $extra := dict -}}
+{{- if gt (len .) 1 -}}{{- $extra = default (dict) (index . 1) -}}{{- end -}}
+{{- $all := mergeOverwrite (dict) (default (dict) $root.Values.globalAnnotations) $extra -}}
+{{- if $all -}}{{- include "podexit.strings" $all -}}{{- end -}}
 {{- end -}}
 
 {{- /* Selector labels of one component: gateway or controller. Call with (list $ "gateway"). */ -}}
@@ -47,9 +75,34 @@ app.kubernetes.io/component: {{ index . 1 }}
 {{- printf "%s-controller" (include "podexit.fullname" .) | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
 
-{{- /* The webhook serving certificate secret. */ -}}
+{{- /*
+The webhook serving certificate secret. With tls.mode self the controller owns it
+under a name of its own, so a Secret of cert-manager under the other name is never
+read or overwritten by a switch of the mode.
+*/ -}}
 {{- define "podexit.tlsSecret" -}}
+{{- if eq .Values.tls.mode "self" -}}
+{{- printf "%s-self-tls" (include "podexit.controllerName" .) -}}
+{{- else -}}
 {{- printf "%s-tls" (include "podexit.controllerName" .) -}}
+{{- end -}}
+{{- end -}}
+
+{{- /* The MutatingWebhookConfiguration is cluster-scoped, so its name carries the namespace. */ -}}
+{{- define "podexit.webhookName" -}}
+{{- printf "%s-%s" (include "podexit.controllerName" .) .Release.Namespace -}}
+{{- end -}}
+
+{{- /* The names of the controller Service that the serving certificate covers, as a JSON list. */ -}}
+{{- define "podexit.webhookDNSNames" -}}
+{{- $svc := include "podexit.controllerName" . -}}
+{{- $ns := .Release.Namespace -}}
+{{- toJson (list $svc (printf "%s.%s" $svc $ns) (printf "%s.%s.svc" $svc $ns) (printf "%s.%s.svc.%s" $svc $ns .Values.cluster.domain)) -}}
+{{- end -}}
+
+{{- /* "true" while the controller pods need the API: it keeps the certificate or evicts. */ -}}
+{{- define "podexit.controllerAPI" -}}
+{{- or .Values.evict.enabled (eq .Values.tls.mode "self") -}}
 {{- end -}}
 
 {{- /* Checks that apply to the whole release. */ -}}
@@ -59,6 +112,12 @@ app.kubernetes.io/component: {{ index . 1 }}
 {{- end -}}
 {{- if has .Release.Namespace .Values.routedNamespaces -}}
 {{- fail (printf "the release namespace %s must not be in routedNamespaces: the webhook runs there, and failurePolicy Fail would block its own pods" .Release.Namespace) -}}
+{{- end -}}
+{{- if not (has .Values.tls.mode (list "self" "certManager")) -}}
+{{- fail (printf "tls.mode must be self or certManager, got %q" .Values.tls.mode) -}}
+{{- end -}}
+{{- if hasKey (default (dict) .Values.globalLabels) "app.kubernetes.io/component" -}}
+{{- fail "globalLabels must not set app.kubernetes.io/component, the chart sets it per component" -}}
 {{- end -}}
 {{- if not (has .Values.exit.mode (list "vpn" "direct")) -}}
 {{- fail (printf "exit.mode must be vpn or direct, got %q" .Values.exit.mode) -}}
