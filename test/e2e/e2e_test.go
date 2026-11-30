@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"text/template"
 	"time"
 )
 
@@ -21,7 +22,10 @@ const (
 	image     = "podexit"
 	toolsImg  = "podexit-e2e-tools"
 	kindNode  = "kindest/node:v1.37.0"
+	// ciliumVer, calicoVer and kindNode are the versions of the README badges, which
+	// hack/check-chart.sh compares.
 	ciliumVer = "1.20.5"
+	calicoVer = "v3.33.1"
 	repoRoot  = "../.."
 	podCIDR   = "10.244.0.0/16"
 	svcCIDR   = "10.96.0.0/16"
@@ -30,7 +34,11 @@ const (
 var (
 	cluster = envOr("E2E_CLUSTER", "podexit-e2e")
 	driver  = envOr("E2E_DRIVER", "fou")
-	kubeCtx = "kind-" + cluster
+	// cni is cilium, kindnet (the default CNI of kind) or calico.
+	cni = envOr("E2E_CNI", "cilium")
+	// vxlanPort is the UDP port of the vxlan driver, the chart default if empty.
+	vxlanPort = envOr("E2E_VXLAN_PORT", "")
+	kubeCtx   = "kind-" + cluster
 
 	// gwNode runs the gateway, appNode runs the routed pods.
 	gwNode  = cluster + "-worker"
@@ -72,10 +80,12 @@ func TestMain(m *testing.M) {
 }
 
 func setup() error {
-	fmt.Fprintf(os.Stderr, "e2e: driver %s, cluster %s\n", driver, cluster)
+	fmt.Fprintf(os.Stderr, "e2e: driver %s, cni %s, vxlan port %q, cluster %s\n", driver, cni, vxlanPort, cluster)
+	if !slices.Contains([]string{"cilium", "kindnet", "calico"}, cni) {
+		return fmt.Errorf("E2E_CNI %q is not cilium, kindnet or calico", cni)
+	}
 	if out, _ := run("kind", "get", "clusters"); !slices.Contains(strings.Fields(out), cluster) {
-		if err := stream(exec.Command("kind", "create", "cluster", "--name", cluster, "--image", kindNode,
-			"--config", "kind.yaml")); err != nil {
+		if err := createCluster(); err != nil {
 			return err
 		}
 	}
@@ -89,6 +99,22 @@ func setup() error {
 		return err
 	}
 	return installPodexit()
+}
+
+// createCluster renders kind.yaml, which leaves the default CNI (kindnet) in place
+// only for E2E_CNI=kindnet.
+func createCluster() error {
+	tmpl, err := template.ParseFiles("kind.yaml")
+	if err != nil {
+		return err
+	}
+	var conf strings.Builder
+	if err := tmpl.Execute(&conf, map[string]bool{"DisableDefaultCNI": cni != "kindnet"}); err != nil {
+		return err
+	}
+	cmd := exec.Command("kind", "create", "cluster", "--name", cluster, "--image", kindNode, "--config", "-")
+	cmd.Stdin = strings.NewReader(conf.String())
+	return stream(cmd)
 }
 
 func buildImages() error {
@@ -117,25 +143,80 @@ func buildImages() error {
 	return nil
 }
 
-// installCluster installs Cilium, the only prerequisite of the chart: the controller keeps
-// its own webhook certificate. Cilium gets policyCIDRMatchMode=nodes, or an ipBlock egress
-// rule to the API server node would not match a node address.
-func installCluster() error {
-	steps := [][]string{
-		{"upgrade", "--install", "cilium", "cilium", "--repo", "https://helm.cilium.io", "--version", ciliumVer,
-			"-n", "kube-system", "--wait", "--timeout", "8m",
+// step is a helm or kubectl command of the cluster setup.
+type step struct {
+	cmd   []string
+	stdin string
+}
+
+// calicoInstallation installs Calico with the pod CIDR of kind.yaml. The kind nodes
+// share a layer 2 segment, so BGP routes the pod CIDR without encapsulation.
+const calicoInstallation = `apiVersion: operator.tigera.io/v1
+kind: Installation
+metadata:
+  name: default
+spec:
+  calicoNetwork:
+    bgp: Enabled
+    ipPools:
+      - cidr: ` + podCIDR + `
+        encapsulation: None
+        natOutgoing: Enabled
+        nodeSelector: all()
+`
+
+// cniSteps installs the CNI. Kindnet comes with kind. Routing between the nodes is
+// native, so no encapsulation runs under the tunnel, and kube-proxy stays.
+func cniSteps() []step {
+	switch cni {
+	case "cilium":
+		// policyCIDRMatchMode=nodes, or an ipBlock egress rule to the API server node
+		// would not match a node address.
+		return []step{{cmd: []string{"helm", "upgrade", "--install", "cilium", "cilium", "--repo", "https://helm.cilium.io",
+			"--version", ciliumVer, "-n", "kube-system", "--wait", "--timeout", "8m",
 			"--set", "ipam.mode=kubernetes",
 			"--set", "policyCIDRMatchMode=nodes",
 			"--set", "routingMode=native",
 			"--set", "ipv4NativeRoutingCIDR=" + podCIDR,
 			"--set", "autoDirectNodeRoutes=true",
 			"--set", "kubeProxyReplacement=false",
-			"--set", "operator.replicas=1"},
+			"--set", "operator.replicas=1"}}}
+	case "calico":
+		// The chart cannot create the Installation in the same release, the operator
+		// registers its CRDs when it starts.
+		return []step{
+			{cmd: []string{"helm", "upgrade", "--install", "calico", "tigera-operator", "--repo", "https://docs.tigera.io/calico/charts",
+				"--version", calicoVer, "-n", "tigera-operator", "--create-namespace", "--wait", "--timeout", "5m",
+				"--set", "installation.enabled=false", "--set", "apiServer.enabled=false",
+				"--set", "goldmane.enabled=false", "--set", "whisker.enabled=false"}},
+			{cmd: []string{"kubectl", "wait", "--for=create", "crd/installations.operator.tigera.io", "--timeout=2m"}},
+			{cmd: []string{"kubectl", "wait", "--for=condition=Established", "crd/installations.operator.tigera.io", "--timeout=2m"}},
+			{cmd: []string{"kubectl", "create", "-f", "-"}, stdin: calicoInstallation},
+			{cmd: []string{"kubectl", "wait", "--for=create", "tigerastatus/calico", "--timeout=2m"}},
+			{cmd: []string{"kubectl", "wait", "--for=condition=Available", "tigerastatus/calico", "--timeout=8m"}},
+		}
 	}
-	for _, s := range steps {
-		if err := stream(exec.Command("helm", append([]string{"--kube-context", kubeCtx}, s...)...)); err != nil {
+	return nil
+}
+
+// installCluster installs the CNI, the only prerequisite of the chart: the controller
+// keeps its own webhook certificate.
+func installCluster() error {
+	for _, s := range cniSteps() {
+		ctxFlag := "--context"
+		if s.cmd[0] == "helm" {
+			ctxFlag = "--kube-context"
+		}
+		cmd := exec.Command(s.cmd[0], append([]string{ctxFlag, kubeCtx}, s.cmd[1:]...)...)
+		if s.stdin != "" {
+			cmd.Stdin = strings.NewReader(s.stdin)
+		}
+		if err := stream(cmd); err != nil {
 			return err
 		}
+	}
+	if err := stream(exec.Command("kubectl", "--context", kubeCtx, "wait", "--for=condition=Ready", "node", "--all", "--timeout=5m")); err != nil {
+		return err
 	}
 	for _, n := range []string{routedNS, worldNS} {
 		if _, err := run("kubectl", "--context", kubeCtx, "create", "namespace", n); err != nil &&
@@ -198,6 +279,9 @@ func helmPodexit(extra ...string) error {
 		"--set", "tunnel.ipv6=", "--set", "tunnel.driver=" + driver,
 		"--set", "evict.interval=5s",
 		"--set", `gateway.nodeSelector.kubernetes\.io/hostname=` + gwNode,
+	}
+	if vxlanPort != "" {
+		args = append(args, "--set", "tunnel.vxlan.port="+vxlanPort)
 	}
 	args = append(append(args, baseSets...), extra...)
 	return stream(exec.Command("helm", args...))

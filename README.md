@@ -285,7 +285,7 @@ make test         # unit tests with -race
 make lint         # golangci-lint at the pinned version
 make test-netns   # nftables, routes and tunnels in network namespaces, in a privileged container
 make helm-check   # helm lint, render and kubeconform of every values file in charts/podexit/ci
-make e2e          # kind with Cilium, E2E_DRIVER=fou|gue|vxlan|ipip
+make e2e          # kind, E2E_DRIVER=fou|gue|vxlan|ipip, E2E_CNI=cilium|kindnet|calico
 ```
 
 `make e2e` needs `kind`, `helm`, `kubectl` and Docker. The kind nodes share the
