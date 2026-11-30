@@ -86,10 +86,13 @@ gateway:
       securityContext:
         capabilities: {add: [NET_ADMIN]}
       env:
-        - {name: FIREWALL_OUTBOUND_SUBNETS, value: "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"}
+        - {name: FIREWALL_ENABLED_DISABLING_IT_SHOOTS_YOU_IN_YOUR_FOOT, value: "off"}
       envFrom:
         - secretRef: {name: gluetun}
 ```
+
+The gluetun firewall drops the tunnel and the forwarded traffic, so it stays off. The
+nftables table of the gateway and the NetworkPolicies keep the traffic on the VPN.
 
 The routed namespaces must exist before the install. The release namespace cannot be
 routed.

@@ -329,7 +329,8 @@ networkPolicy:
   # Ingress on the tunnel ports comes only from the gateway, so no other pod can inject
   # packets into the tunnel. All other ingress stays open: rule A allows TCP, SCTP and the
   # UDP ranges around the tunnel ports from everywhere, rule B allows the tunnel ports
-  # from the gateway.
+  # from the gateway. Policies add up, so rule A also opens the pods past any ingress policy
+  # of the routed namespaces. Such namespaces need a replacing spec without rule A.
   # The tunnel ports follow tunnel.driver: a port that renders empty is dropped, and "any"
   # (ipip) removes the ports of the rule, since NetworkPolicy matches only TCP, UDP and SCTP.
   # All-digit port and endPort strings become integers after tpl.
