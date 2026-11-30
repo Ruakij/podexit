@@ -723,10 +723,11 @@ func TestGatewayPeerTrafficLeavesNoMark(t *testing.T) {
 	}
 }
 
-// linkLocal returns the link-local address of dev.
+// linkLocal returns the link-local address of dev. Duplicate address detection keeps it
+// tentative for a second or more, longer on a loaded CI runner, so it waits up to 10s.
 func (n *netns) linkLocal(dev string) string {
 	n.t.Helper()
-	for range 20 {
+	for range 100 {
 		f := strings.Fields(n.run("ip", "-6", "-o", "addr", "show", "dev", dev, "scope", "link"))
 		for i, w := range f {
 			if w == "inet6" && i+1 < len(f) && !strings.Contains(n.run("ip", "-6", "-o", "addr", "show", "dev", dev, "tentative"), "inet6") {
