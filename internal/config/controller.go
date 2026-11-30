@@ -53,6 +53,9 @@ type Controller struct {
 	// configuration, one per EvictInterval.
 	EvictStale    bool
 	EvictInterval time.Duration
+	// EvictWindow is the daily UTC window, HH:MM-HH:MM, in which pods whose sidecar
+	// still works with the gateway are evicted. Empty is any time.
+	EvictWindow string
 	// LeaseName and LeaseNamespace name the Lease that elects the replica that
 	// evicts. The namespace is the one of the service account if empty.
 	LeaseName      string
@@ -75,6 +78,7 @@ func (w *Controller) Register(fs *flag.FlagSet) {
 	fs.BoolVar(&w.DenyPrivileged, "deny-privileged", true, "reject pods of routed namespaces with a privileged container or one that adds NET_ADMIN, SYS_ADMIN, ALL or (with a shared process namespace) SYS_PTRACE, which can lift the leak lock. Off leaves the NetworkPolicy as the only guard")
 	fs.BoolVar(&w.EvictStale, "evict-stale", true, "evict pods with a stale sidecar, one at a time")
 	fs.DurationVar(&w.EvictInterval, "evict-interval", 30*time.Second, "minimum time between two evictions")
+	fs.StringVar(&w.EvictWindow, "evict-window", "", "daily UTC window HH:MM-HH:MM, may cross midnight, in which pods with a stale sidecar that still works with the gateway are evicted, any time if empty. Pods that cannot work with the gateway are evicted at any time")
 	fs.StringVar(&w.LeaseName, "lease-name", "podexit-controller", "name of the Lease that elects the replica that evicts")
 	fs.StringVar(&w.LeaseNamespace, "lease-namespace", "", "namespace of the Lease, the namespace of the service account if empty")
 	fs.StringVar(&w.Kubeconfig, "kubeconfig", "", "kubeconfig file for the API server, the in-cluster configuration if empty")
@@ -90,6 +94,8 @@ type ResolvedController struct {
 	Version string
 	ResolvedClientArgs
 	Namespaces []string
+	// EvictWindow is the parsed -evict-window.
+	EvictWindow Window
 }
 
 // Validate checks the flags without touching the kernel.
@@ -121,6 +127,11 @@ func (w Controller) Resolve() (*ResolvedController, error) {
 
 	if w.EvictStale && w.EvictInterval <= 0 {
 		errs.addf("-evict-interval %s: must be positive while -evict-stale is on", w.EvictInterval)
+	}
+	if win, err := ParseWindow(w.EvictWindow); err != nil {
+		errs.addf("-evict-window %q: %w", w.EvictWindow, err)
+	} else {
+		r.EvictWindow = win
 	}
 	if msgs := validation.IsDNS1123Subdomain(w.LeaseName); w.EvictStale && len(msgs) > 0 {
 		errs.addf("-lease-name %q is not a name: %s", w.LeaseName, strings.Join(msgs, ", "))

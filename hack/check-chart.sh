@@ -296,6 +296,22 @@ if ! helm template ci "$chart" -n "$release_ns" -f "$chart/ci/fou-vpn-values.yam
 	fail=1
 fi
 
+# evict.window renders -evict-window only when set and takes only HH:MM-HH:MM.
+if helm template ci "$chart" -n "$release_ns" -f "$chart/ci/fou-vpn-values.yaml" | grep -q -- '-evict-window'; then
+	echo "the controller gets -evict-window without evict.window" >&2
+	fail=1
+fi
+if ! helm template ci "$chart" -n "$release_ns" -f "$chart/ci/fou-vpn-values.yaml" --set evict.window=22:00-04:00 | grep -q -- '- -evict-window=22:00-04:00$'; then
+	echo "evict.window does not render -evict-window" >&2
+	fail=1
+fi
+for bad in 25:00-01:00 abc 01:00-02:60 1:00-2:00; do
+	if helm template ci "$chart" -n "$release_ns" -f "$chart/ci/fou-vpn-values.yaml" --set "evict.window=$bad" >/dev/null 2>&1; then
+		echo "evict.window=$bad is accepted" >&2
+		fail=1
+	fi
+done
+
 # Without cluster.dnsServers the first init container copies the nameservers of the pod
 # resolv.conf into an emptyDir that the gateway reads. With it neither exists.
 nodns=$(helm template ci "$chart" -n "$release_ns" -f "$chart/ci/fou-vpn-values.yaml" --set cluster.dnsServers=null)

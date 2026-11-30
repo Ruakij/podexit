@@ -52,6 +52,9 @@ spec:
             {{- include "podexit.sharedArgs" . | nindent 12 }}
             - -evict-stale={{ .Values.evict.enabled }}
             - -evict-interval={{ .Values.evict.interval }}
+            {{- if .Values.evict.window }}
+            - -evict-window={{ .Values.evict.window }}
+            {{- end }}
             - -lease-name={{ include "podexit.controllerName" . }}
             - -lease-namespace={{ .Release.Namespace }}
             {{- if not .Values.tls.existingSecret }}

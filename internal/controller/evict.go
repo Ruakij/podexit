@@ -16,6 +16,7 @@ import (
 	"k8s.io/klog/v2"
 
 	"github.com/Ruakij/podexit/internal/annot"
+	"github.com/Ruakij/podexit/internal/config"
 	"github.com/Ruakij/podexit/internal/inject"
 )
 
@@ -46,9 +47,15 @@ type evictor struct {
 	pods    func() ([]*corev1.Pod, error)
 	evict   func(ctx context.Context, p *corev1.Pod) error
 
-	// bypassed and reported only serve the log lines, so they log a change once.
+	// window is when pods whose sidecar still works are evicted, now reads the clock,
+	// time.Now if nil.
+	window config.Window
+	now    func() time.Time
+
+	// bypassed, reported and waiting only serve the log lines, so they log a change once.
 	bypassed map[string]bool
 	reported map[string]bool
+	waiting  int
 }
 
 // loop evicts one stale pod per interval until ctx ends.
@@ -65,7 +72,9 @@ func (e *evictor) loop(ctx context.Context, interval time.Duration) {
 	}
 }
 
-// pass evicts the oldest stale pod that may go, if there is one.
+// pass evicts the stale pod that may go first, if there is one: the oldest of the
+// pods whose sidecar cannot work with the gateway, else the oldest of the others
+// while the eviction window is open.
 //
 // Staleness is the pod digest: the sidecar of a pod is stale when its injected
 // annotation differs from the digest of the configuration and the cluster IPs of
@@ -79,6 +88,12 @@ func (e *evictor) loop(ctx context.Context, interval time.Duration) {
 // namespace or the pod is outside the webhook configuration. Evicting it only
 // recreates it as stale, so that pod is skipped. Older stale pods of the namespace
 // are evicted as before.
+//
+// A sidecar cannot work with the gateway when the wire digest or the gateway IPs in
+// its arguments differ from the current ones, or when they are not there to read.
+// Such a pod is already cut off, so it goes at any time. The other stale pods run
+// an older release, image or other shared flags and still work, so they go only
+// inside the window.
 //
 // Further pods that stay:
 //   - A pod without an owner would be gone for good.
@@ -111,14 +126,30 @@ func (e *evictor) pass(ctx context.Context) {
 	late := e.noteBypassed(stale, since)
 	e.noteOrphans(stale)
 	unready := unreadyOwners(pods)
-	var victim *corev1.Pod
+	var cutOff, working []*corev1.Pod
 	for _, p := range stale {
-		if hasController(p) && !late[podKey(p)] && !finishes(p) && !unready.blocks(p) {
-			victim = p
-			break
+		if !hasController(p) || late[podKey(p)] || finishes(p) || unready.blocks(p) {
+			continue
+		}
+		if e.cutOff(p, ips) {
+			cutOff = append(cutOff, p)
+		} else {
+			working = append(working, p)
 		}
 	}
-	if victim == nil {
+	open := e.window.Contains(e.clock())
+	if open {
+		e.noteWaiting(0)
+	} else {
+		e.noteWaiting(len(working))
+	}
+	var victim *corev1.Pod
+	switch {
+	case len(cutOff) > 0:
+		victim = cutOff[0]
+	case open && len(working) > 0:
+		victim = working[0]
+	default:
 		return
 	}
 	if err := e.evict(ctx, victim); err != nil {
@@ -128,6 +159,32 @@ func (e *evictor) pass(ctx context.Context) {
 	klog.InfoS("evicted a pod with a stale sidecar", "pod", klog.KObj(victim),
 		"podDigest", victim.Annotations[annot.KeyInjected], "currentPodDigest", digest,
 		"configDigest", e.inject.ConfigDigest(), "clusterIPs", addrStrings(ips))
+}
+
+func (e *evictor) clock() time.Time {
+	if e.now == nil {
+		return time.Now()
+	}
+	return e.now()
+}
+
+// cutOff reports whether the sidecar of the pod cannot work with the gateway now: its
+// wire digest or gateway IPs differ from the current ones, or it has none to read.
+func (e *evictor) cutOff(p *corev1.Pod, ips []netip.Addr) bool {
+	wire, ok := inject.ClientFlag(p, config.WireDigestFlag)
+	if !ok || wire != e.inject.Shared.WireDigest() {
+		return true
+	}
+	gw, ok := inject.ClientFlag(p, config.GatewayIPsFlag)
+	return !ok || gw != inject.GatewayIPsArg(ips)
+}
+
+// noteWaiting logs the number of stale pods that wait for the window when it changes.
+func (e *evictor) noteWaiting(n int) {
+	if n > 0 && n != e.waiting {
+		klog.InfoS("pods with a stale sidecar that still works wait for the eviction window", "pods", n, "window", e.window.String())
+	}
+	e.waiting = n
 }
 
 func podKey(p *corev1.Pod) string { return p.Namespace + "/" + p.Name + "/" + string(p.UID) }

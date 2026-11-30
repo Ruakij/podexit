@@ -474,3 +474,46 @@ func TestStaleSidecarEvicted(t *testing.T) {
 		return nil
 	})
 }
+
+// A sidecar that still works with the gateway waits for the eviction window, and the
+// controller replaces it once the window is open. tunnel.timeout is a shared argument
+// outside the wire digest. It runs last, as it changes the chart values.
+func TestCompatibleStalePodWaitsForTheWindow(t *testing.T) {
+	// The values of the earlier test must not differ from the ones below in the wire digest.
+	if err := helmPodexit(); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = kubectl("-n", routedNS, "delete", "deploy", "stale", "--now", "--ignore-not-found")
+	if _, err := create(fmt.Sprintf(staleDeployment, appNode)); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = kubectl("-n", routedNS, "delete", "deploy", "stale", "--now", "--wait=false") })
+	mustKubectl(t, "-n", routedNS, "rollout", "status", "deploy/stale", "--timeout=3m")
+	oldName, oldDigest := stalePod(t)
+	if oldDigest == "" {
+		t.Fatalf("pod %s has no injected digest", oldName)
+	}
+
+	closed := time.Now().UTC().Add(2 * time.Hour)
+	window := closed.Format("15:04") + "-" + closed.Add(time.Hour).Format("15:04")
+	if err := helmPodexit("--set", "tunnel.timeout=45s", "--set", "evict.window="+window); err != nil {
+		t.Fatal(err)
+	}
+	// The controller of the new release evicts every 5s, so a minute without a
+	// replacement shows that the closed window holds the pod.
+	time.Sleep(time.Minute)
+	if name, digest := stalePod(t); name != oldName || digest != oldDigest {
+		t.Fatalf("pod %s with digest %s replaced by %s outside the window %s", oldName, oldDigest, name, window)
+	}
+
+	if err := helmPodexit("--set", "tunnel.timeout=45s"); err != nil {
+		t.Fatal(err)
+	}
+	pollUntil(t, 3*time.Minute, "the compatible stale pod to be replaced", func() error {
+		name, digest := stalePod(t)
+		if name == "" || name == oldName || digest == "" {
+			return fmt.Errorf("pod %s still runs, digest %s", oldName, oldDigest)
+		}
+		return nil
+	})
+}

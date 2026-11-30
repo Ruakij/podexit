@@ -152,6 +152,9 @@ Always, in gateway.extraInitContainers), direct otherwise.
 {{- if not (has .Values.tunnel.driver (list "fou" "gue" "ipip" "vxlan")) -}}
 {{- fail (printf "tunnel.driver must be fou, gue, ipip or vxlan, got %q" .Values.tunnel.driver) -}}
 {{- end -}}
+{{- if and .Values.evict.window (not (regexMatch "^([01][0-9]|2[0-3]):[0-5][0-9]-([01][0-9]|2[0-3]):[0-5][0-9]$" (toString .Values.evict.window))) -}}
+{{- fail (printf "evict.window must be HH:MM-HH:MM in UTC, got %q" .Values.evict.window) -}}
+{{- end -}}
 {{- if not .Values.cluster.localCIDRs -}}
 {{- fail "cluster.localCIDRs must not be empty: it lists the cluster networks that stay outside the exit, including the pod, service and node networks. Remove the value for the private ranges" -}}
 {{- end -}}

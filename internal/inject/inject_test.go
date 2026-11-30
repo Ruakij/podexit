@@ -575,3 +575,25 @@ func walk(node any, segs []string, op string, value any) (any, error) {
 	}
 	return nil, fmt.Errorf("cannot descend into %T", node)
 }
+
+func TestClientFlag(t *testing.T) {
+	c := testConfig(t)
+	ips := []netip.Addr{netip.MustParseAddr("10.43.0.5"), netip.MustParseAddr("fd43::5")}
+	p := &corev1.Pod{Spec: corev1.PodSpec{
+		Containers:     []corev1.Container{{Name: "app", Args: []string{"-gateway-ips=1.1.1.1"}}},
+		InitContainers: []corev1.Container{Container(c, ips, annot.Annotations{})},
+	}}
+	if v, ok := ClientFlag(p, config.GatewayIPsFlag); !ok || v != GatewayIPsArg([]netip.Addr{ips[1], ips[0]}) {
+		t.Errorf("gateway IPs = %q, %v", v, ok)
+	}
+	if v, ok := ClientFlag(p, config.WireDigestFlag); !ok || v != c.Shared.WireDigest() {
+		t.Errorf("wire digest = %q, %v", v, ok)
+	}
+	if v, ok := ClientFlag(p, "nope"); ok {
+		t.Errorf("a missing flag gives %q", v)
+	}
+	p.Spec.InitContainers = nil
+	if _, ok := ClientFlag(p, config.WireDigestFlag); ok {
+		t.Error("a flag of a container other than the client was read")
+	}
+}
