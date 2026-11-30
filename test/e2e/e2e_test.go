@@ -6,6 +6,8 @@ package e2e
 
 import (
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"slices"
@@ -25,15 +27,21 @@ const (
 	// README.md names these versions, hack/check-chart.sh compares them.
 	ciliumVer = "1.20.5"
 	calicoVer = "v3.33.1"
-	repoRoot  = "../.."
-	podCIDR   = "10.244.0.0/16"
-	svcCIDR   = "10.96.0.0/16"
+	// The other CNIs are applied from the manifest of their release.
+	flannelVer    = "v0.28.11"
+	kubeRouterVer = "v2.12.0"
+	// cniPluginsVer is the release of the bridge plugin that flannel delegates to and the
+	// kind node image does not contain.
+	cniPluginsVer = "v1.10.0"
+	repoRoot      = "../.."
+	podCIDR       = "10.244.0.0/16"
+	svcCIDR       = "10.96.0.0/16"
 )
 
 var (
 	cluster = envOr("E2E_CLUSTER", "podexit-e2e")
 	driver  = envOr("E2E_DRIVER", "fou")
-	// cni is cilium, kindnet (the default CNI of kind) or calico.
+	// cni is one of cnis.
 	cni = envOr("E2E_CNI", "cilium")
 	// vxlanPort is the UDP port of the vxlan driver, the chart default if empty.
 	vxlanPort = envOr("E2E_VXLAN_PORT", "")
@@ -51,6 +59,9 @@ var (
 	// baseSets are the chart values that depend on the cluster.
 	baseSets []string
 )
+
+// cnis are the values of E2E_CNI. Kindnet is the default CNI of kind.
+var cnis = []string{"cilium", "kindnet", "calico", "flannel", "kube-router"}
 
 func envOr(key, def string) string {
 	if v := os.Getenv(key); v != "" {
@@ -81,8 +92,8 @@ func TestMain(m *testing.M) {
 
 func setup() error {
 	fmt.Fprintf(os.Stderr, "e2e: driver %s, cni %s, vxlan port %q, cluster %s\n", driver, cni, vxlanPort, cluster)
-	if !slices.Contains([]string{"cilium", "kindnet", "calico"}, cni) {
-		return fmt.Errorf("E2E_CNI %q is not cilium, kindnet or calico", cni)
+	if !slices.Contains(cnis, cni) {
+		return fmt.Errorf("E2E_CNI %q is not one of %s", cni, strings.Join(cnis, ", "))
 	}
 	if out, _ := run("kind", "get", "clusters"); !slices.Contains(strings.Fields(out), cluster) {
 		if err := createCluster(); err != nil {
@@ -143,10 +154,30 @@ func buildImages() error {
 	return nil
 }
 
-// step is a helm or kubectl command of the cluster setup.
+// step is a helm or kubectl command of the cluster setup. A manifest step fetches url,
+// applies the replacements (pairs of old and new text) and feeds the result to cmd.
 type step struct {
-	cmd   []string
-	stdin string
+	cmd      []string
+	stdin    string
+	url      string
+	replaces []string
+	// nodeSh runs on every kind node through docker exec.
+	nodeSh string
+}
+
+// bridgePlugin installs the bridge CNI plugin on the node, k3s ships it with flannel.
+const bridgePlugin = `set -e; a=$(uname -m); case $a in aarch64) a=arm64;; x86_64) a=amd64;; esac
+curl -fsSL https://github.com/containernetworking/plugins/releases/download/` + cniPluginsVer + `/cni-plugins-linux-$a-` + cniPluginsVer + `.tgz |
+  tar -xz -C /opt/cni/bin ./bridge`
+
+// manifest applies the manifest at url server side, which the large CRDs of Calico need.
+func manifest(url string, replaces ...string) step {
+	return step{cmd: []string{"kubectl", "apply", "--server-side", "--force-conflicts", "-f", "-"}, url: url, replaces: replaces}
+}
+
+// rollout waits for a DaemonSet of the CNI.
+func rollout(ns, ds string) step {
+	return step{cmd: []string{"kubectl", "-n", ns, "rollout", "status", "ds/" + ds, "--timeout=5m"}}
 }
 
 // calicoInstallation installs Calico with the pod CIDR of kind.yaml. The kind nodes
@@ -165,8 +196,9 @@ spec:
         nodeSelector: all()
 `
 
-// cniSteps installs the CNI. Kindnet comes with kind. Routing between the nodes is
-// native, so no encapsulation runs under the tunnel, and kube-proxy stays.
+// cniSteps installs the CNI. Kindnet comes with kind. Cilium and Calico route between
+// the nodes natively, so no encapsulation runs under the tunnel. Flannel runs its
+// default vxlan overlay, kube-router routes natively. kube-proxy stays with all of them.
 func cniSteps() []step {
 	switch cni {
 	case "cilium":
@@ -195,17 +227,63 @@ func cniSteps() []step {
 			{cmd: []string{"kubectl", "wait", "--for=create", "tigerastatus/calico", "--timeout=2m"}},
 			{cmd: []string{"kubectl", "wait", "--for=condition=Available", "tigerastatus/calico", "--timeout=8m"}},
 		}
+	case "flannel":
+		return []step{
+			{nodeSh: bridgePlugin},
+			manifest("https://github.com/flannel-io/flannel/releases/download/" + flannelVer + "/kube-flannel.yml"),
+			rollout("kube-flannel", "kube-flannel-ds")}
+	case "kube-router":
+		// The manifest names the image without a tag.
+		return []step{
+			manifest("https://raw.githubusercontent.com/cloudnativelabs/kube-router/"+kubeRouterVer+"/daemonset/kubeadm-kuberouter.yaml",
+				"image: docker.io/cloudnativelabs/kube-router\n", "image: docker.io/cloudnativelabs/kube-router:"+kubeRouterVer+"\n"),
+			rollout("kube-system", "kube-router")}
 	}
 	return nil
+}
+
+// fetch returns the body of url.
+func fetch(url string) (string, error) {
+	resp, err := http.Get(url)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("GET %s: %s", url, resp.Status)
+	}
+	b, err := io.ReadAll(resp.Body)
+	return string(b), err
 }
 
 // installCluster installs the CNI, the only prerequisite of the chart: the controller
 // keeps its own webhook certificate.
 func installCluster() error {
 	for _, s := range cniSteps() {
+		if s.nodeSh != "" {
+			for _, n := range []string{"control-plane", "worker", "worker2"} {
+				if err := stream(exec.Command("docker", "exec", cluster+"-"+n, "sh", "-c", s.nodeSh)); err != nil {
+					return err
+				}
+			}
+			continue
+		}
 		ctxFlag := "--context"
 		if s.cmd[0] == "helm" {
 			ctxFlag = "--kube-context"
+		}
+		if s.url != "" {
+			body, err := fetch(s.url)
+			if err != nil {
+				return err
+			}
+			for i := 0; i+1 < len(s.replaces); i += 2 {
+				if !strings.Contains(body, s.replaces[i]) {
+					return fmt.Errorf("%s has no %q", s.url, s.replaces[i])
+				}
+				body = strings.ReplaceAll(body, s.replaces[i], s.replaces[i+1])
+			}
+			s.stdin = body
 		}
 		cmd := exec.Command(s.cmd[0], append([]string{ctxFlag, kubeCtx}, s.cmd[1:]...)...)
 		if s.stdin != "" {

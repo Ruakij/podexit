@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os/exec"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -287,10 +288,28 @@ exec nsenter -t "$pid" -n sh -s`, ns, pod)
 	return strings.TrimSpace(string(out)), nil
 }
 
-// requireNetworkPolicy fails the test when the CNI does not enforce NetworkPolicy. It
-// denies all ingress to a plain pod and expects a request from another pod to fail,
-// so a CNI without enforcement fails with its name instead of with a leak later on.
+var (
+	npOnce     sync.Once
+	npChecked  bool
+	npEnforced bool
+)
+
+// requireNetworkPolicy skips the test when the CNI does not enforce NetworkPolicy. The
+// skip names the CNI, so a run shows which CNI has no second layer. The check runs once.
 func requireNetworkPolicy(t *testing.T) {
+	t.Helper()
+	npOnce.Do(func() { npEnforced = probeNetworkPolicy(t) })
+	if !npChecked {
+		t.Fatal("the NetworkPolicy check of an earlier test did not finish")
+	}
+	if !npEnforced {
+		t.Skipf("the CNI %s does not enforce NetworkPolicy, the second layer of the leak lock cannot be tested", cni)
+	}
+}
+
+// probeNetworkPolicy denies all ingress to a plain pod and reports whether a request
+// from another pod fails.
+func probeNetworkPolicy(t *testing.T) bool {
 	t.Helper()
 	const policy = `apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -342,11 +361,14 @@ spec:
 	deadline := time.Now().Add(30 * time.Second)
 	for probe() == nil {
 		if time.Now().After(deadline) {
-			t.Fatalf("the CNI %s does not enforce NetworkPolicy, so the leak lock below would rest on nothing", cni)
+			npChecked = true
+			return false
 		}
 		time.Sleep(2 * time.Second)
 	}
+	npChecked = true
 	t.Logf("the CNI %s enforces NetworkPolicy", cni)
+	return true
 }
 
 // Without a gateway and with the client rules removed, the default NetworkPolicy still
@@ -396,6 +418,9 @@ func TestLeakLock(t *testing.T) {
 // The default client policy has no kube-dns rule, so a routed pod cannot ask kube-dns
 // directly, and cluster names still resolve through the gateway.
 func TestKubeDNSOnlyThroughGateway(t *testing.T) {
+	// The leak lock lets a routed pod reach every cluster address, the NetworkPolicy
+	// limits it to the gateway.
+	requireNetworkPolicy(t)
 	startPod(t, routedNS, "dns-c")
 
 	if out, err := exe(routedNS, "dns-c", "dig +short +time=3 +tries=1 @"+kubeDNS+" A kubernetes.default.svc.cluster.local"); err == nil {
