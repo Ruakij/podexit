@@ -10,11 +10,10 @@ IPv4 and IPv6, with VPN support such as gluetun.**
 
 A webhook adds a sidecar to every pod of the routed namespaces. The sidecar blocks all
 traffic of the pod except the networks of `cluster.localCIDRs` and tunnels the rest to the
-gateway. The gateway
-sends it out through a VPN container next to it, or through its own interface.
+gateway. The gateway sends it out through a VPN container next to it, or through its own
+network interface.
 
-Use it to send pods through a VPN service, or to give pods on any node the egress
-address of one node.
+Use it to have pods use a VPN service, or the egress on a specific node.
 
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/diagram-dark.svg"><img src="docs/images/diagram.svg" alt="Pods in routed namespaces reach the internet only through the tunnel to the gateway and its VPN client"></picture></p>
 
@@ -24,7 +23,6 @@ address of one node.
 - [How it works](#how-it-works)
 - [Install](#install)
 - [Compatibility](#compatibility)
-- [Upgrading](#upgrading)
 - [Tunnel drivers](#tunnel-drivers)
 - [Configuration](#configuration)
 - [Leak protection](#leak-protection)
@@ -87,6 +85,13 @@ cluster:
 
 An entry that covers the in-tunnel resolver of a VPN provider (10.64.0.1, 10.2.0.1,
 172.16.0.1) or a LAN host sends that traffic around the VPN.
+
+`cluster.localCIDRs` should list the local networks of the cluster. podexit also works with
+it empty, with two catches. A routed pod that sets strict reverse path filtering
+(`rp_filter=1`, not the default) drops connections that arrive over `eth0` from a source
+outside its routes, so that source needs an entry. And in vpn mode the gateway reads the
+addresses of the API server once at startup, so a change of them needs a gateway restart,
+unless `cluster.apiServerCIDRs` names them.
 
 With the default `networkPolicy.clients`, the routed pods reach only the gateway, so each
 entry of `cluster.localCIDRs` also needs an egress rule in the policy of the routed
@@ -162,23 +167,6 @@ Tested with the e2e tests on Kubernetes 1.37 (kind 0.33.0), with Cilium 1.20.5, 
 4. flannel does not enforce NetworkPolicy. The sidecar still blocks traffic outside the
    tunnel.
 
-Limits of the empty `cluster.localCIDRs`:
-
-- A routed pod with strict reverse path filtering (`rp_filter=1`) in its network
-  namespace drops connections that arrive over `eth0` from a source its main routing table
-  does not route over `eth0`. The netns default is `0`, so the case needs a pod that sets
-  `1` itself. The sidecar cannot set sysctls, and such a pod needs the source in
-  `cluster.localCIDRs`.
-- The gateway in vpn mode reads the endpoints of `default/kubernetes` once at startup. A
-  change of the API server addresses needs a gateway restart, unless
-  `cluster.apiServerCIDRs` names them.
-
-## Upgrading
-
-Changing `tunnel.ipv6` changes the wire digest, so the controller replaces all routed pods
-at once, outside `evict.window`. Pinning `tunnel.ipv6` to `2001:2::/64`, the earlier
-default, keeps the digest and avoids the replacement.
-
 ## Tunnel drivers
 
 `tunnel.driver` sets how pods reach the gateway. The overhead per packet lowers the MTU
@@ -232,34 +220,37 @@ Value|Description|Default
 
 ## Leak protection
 
-Two layers keep traffic off the wrong path. The nftables rules of podexit cover what
-depends on the routing inside a pod: which interface traffic leaves, forwarded and DNATed
-traffic, the DNS redirect. They need no knowledge of the environment. The NetworkPolicies
-cover which addresses a pod may reach. They need the environment (CIDRs, VPN endpoints),
-which the operator supplies, and they hold against a compromised pod, since the CNI
-enforces them outside the pod.
+The nftables rules of podexit and the NetworkPolicies keep traffic off the wrong path.
+The nftables rules handle what depends on the routing inside a pod: which interface
+traffic leaves through, forwarded and DNATed traffic, and the DNS redirect. They work
+without knowing any address of the cluster. The NetworkPolicies limit which addresses a
+pod may reach. They need the pod and service CIDRs and the VPN endpoint, which the
+operator sets. They still hold when a pod is compromised, since the CNI enforces them
+outside the pod.
 
-| Traffic | Protection | Failure mode |
+| Traffic | Kept in check by | If something is missing |
 |---|---|---|
-| Routed pods to the internet | The forward chain of the gateway accepts forwards only out of the exit interface | Fails closed: with a missing or broken VPN container the traffic has no exit |
-| Routed pods directly | The nftables rules of the sidecar and `networkPolicy.clients` | Both must be bypassed |
-| DNS of routed pods | The forwarder of the gateway binds its upstream sockets to the exit interface (`SO_BINDTODEVICE`). Queries for the cluster domains go to the cluster DNS over `eth0` | A query fails while the exit is down |
-| Own traffic of the gateway pod (VPN client IP checks, updater, API calls of podexit) | `networkPolicy.gateway` has no internet egress by default | A missing rule for the VPN endpoint makes the VPN fail to connect |
+| Routed pods to the internet | The forward chain of the gateway accepts forwards only out of the exit interface | Without a working VPN container the traffic has no way out, so nothing leaks |
+| Routed pods to anything else | The nftables rules of the sidecar and `networkPolicy.clients` | A leak needs both to be bypassed |
+| DNS of routed pods | The forwarder of the gateway binds its upstream sockets to the exit interface (`SO_BINDTODEVICE`). Queries for the cluster domains go to the cluster DNS over `eth0` | A query fails while the exit is down, it does not leave over `eth0` |
+| The gateway pod itself (the VPN client checking its IP, its updater, the API calls of podexit) | `networkPolicy.gateway` has no internet egress by default | Without a rule for the VPN endpoint the VPN cannot connect, so it stays down |
 
-The gap: with a CNI that does not enforce NetworkPolicy, the own traffic of the VPN client
-can leave over `eth0` while the VPN is down. It carries no data of routed pods.
+The gap: if the CNI does not enforce NetworkPolicy, the VPN client itself can reach the
+internet over `eth0` while the VPN is down. The traffic of routed pods is not affected.
 
 The gluetun firewall stays off. It sets the FORWARD policy to DROP, which blocks the
 tunnel and the forwarded traffic, and it needs the cluster CIDRs to let the cluster
-traffic through. The forward chain of podexit and the NetworkPolicies do its job.
+traffic through. The forward chain of podexit and the NetworkPolicies cover what the
+firewall would do.
 
 ## Security
 
 - A routed pod reaches nothing in the cluster or the LAN over `eth0` unless
   `cluster.localCIDRs` lists it, so a compromised pod cannot probe them. In vpn mode the
-  gateway alone keeps its way to the pod networks, the cluster DNS and the API server,
-  derived from the cluster. The controller refuses to start while a tunnel prefix overlaps a pod, service
-  or node network, the API server, the cluster DNS or `cluster.localCIDRs`.
+  gateway itself still reaches the pod networks, the cluster DNS and the API server over
+  `eth0`, and finds their addresses from the cluster. The controller refuses to start while
+  a tunnel prefix overlaps a pod, service or node network, the API server, the cluster DNS
+  or `cluster.localCIDRs`.
 - The gateway needs the Pod Security level `privileged` in the release namespace. It sets
   sysctls and runs with `NET_ADMIN`.
 - The sidecar runs as root with `NET_ADMIN`. Routed namespaces need the Pod Security level

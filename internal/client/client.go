@@ -12,7 +12,7 @@
 // dynamic value is the pod IP of the gateway, which the gateway serves on the
 // cluster IPs (see package control).
 //
-// The start sequence fails closed at every step:
+// The start sequence leaves the pod without a way out if any step fails:
 //
 //  1. Leak lock (nftables). It is the first action and stays for the life of the
 //     pod netns. Its tunnel ports and protocols come from the flags and stay in
@@ -387,7 +387,7 @@ func (c *client) flushGateways(before, after []netip.Addr) {
 	}
 }
 
-// closeTunnel fails closed. The close holds because the default routes are gone and
+// closeTunnel leaves the pod without a way out. The close holds because the default routes are gone and
 // the tunnel addresses are host routes (/32 and /128), so nothing routes into the
 // tunnel devices. An empty @gateways set is defence in depth: the lock names no
 // gateway pod. The ready mark is removed, which turns the readiness probe

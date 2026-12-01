@@ -427,8 +427,8 @@ networkPolicy:
   # private ranges and cluster.localCIDRs on ports 443 and 6443) and to the routed namespaces
   # on the tunnel ports. In direct mode the gateway eth0 is the exit, so a last rule allows
   # any destination. In vpn mode the default has no rule for the internet: the gateway
-  # reaches only what the rules name, so a VPN client that is not allowed to connect fails
-  # closed. The VPN endpoint needs an egress rule, in vpn mode, added to the list or as a
+  # reaches only what the rules name, so a VPN client without a rule for its endpoint cannot
+  # connect. The VPN endpoint needs an egress rule, in vpn mode, added to the list or as a
   # separate NetworkPolicy that selects the gateway pod (policies add up):
   #   - to:
   #       - ipBlock: {cidr: 203.0.113.10/32}

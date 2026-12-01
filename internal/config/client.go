@@ -38,7 +38,7 @@ type ClientArgs struct {
 	Addressing
 	// PodCIDRIPv6 is the cluster pod CIDR of IPv6. The client takes the gateway pod IP
 	// of an IPv6 outer tunnel only from inside it, and the controller and the gateway
-	// keep the tunnel prefixes and the own egress of the gateway apart from it.
+	// keep the tunnel prefixes and the routes of the gateway over eth0 apart from it.
 	// Required with an IPv6 outer tunnel, optional otherwise.
 	PodCIDRIPv6 string
 	// LocalCIDRs are the networks the client keeps routes and lock holes for, so
