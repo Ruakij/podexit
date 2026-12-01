@@ -79,15 +79,41 @@ cluster:
   # cluster.localCIDRs, so a public control plane address needs this value.
   apiServerCIDRs: []
 
-# The exit follows gateway.extraContainers. With a VPN client container in the gateway pod
-# (an entry in gateway.extraContainers, or a native sidecar, an init container with
-# restartPolicy Always, in gateway.extraInitContainers) the gateway runs in vpn mode: the
+# The exit follows the containers of the gateway pod. With a VPN client container in it
+# (exit.vpn.gluetun, an entry in gateway.extraContainers, or a native sidecar, an init
+# container with restartPolicy Always, in gateway.extraInitContainers) the gateway runs in vpn mode: the
 # container owns the exit interface and the gateway sends the traffic into it. Without one it
 # runs in direct mode: the gateway eth0 is the exit, and the node masquerades as for any pod.
 exit:
   vpn:
     # -- Interface of the VPN client container
     interface: tun0
+    # Optional gluetun container in the gateway pod, as the VPN client. It puts the gateway
+    # in vpn mode. The chart sets only what podexit depends on: VPN_INTERFACE (the exit
+    # interface above), FIREWALL=off, NET_ADMIN and /dev/net/tun. The gluetun firewall
+    # sets the FORWARD policy to DROP, which blocks the tunnel and the forwarded traffic,
+    # and needs the cluster CIDRs to let the cluster traffic through. The podexit forward
+    # chain and the NetworkPolicy do that job. An entry of env with the name of a chart
+    # entry replaces it (keep VPN_INTERFACE equal to the interface above).
+    # The gateway NetworkPolicy has no egress to the VPN endpoint, so the policy needs a
+    # rule for it (see networkPolicy.gateway), or the VPN fails to connect.
+    gluetun:
+      # -- Run gluetun as the VPN client
+      enabled: false
+      image:
+        repository: ghcr.io/qdm12/gluetun
+        tag: v3.41.3
+        pullPolicy: IfNotPresent
+      # -- Environment of gluetun, a map of names to values or a list of EnvVar entries
+      # (for valueFrom). Quote values that look like numbers or booleans.
+      env: {}
+      # -- envFrom of gluetun, for example the provider settings in a Secret:
+      #   - secretRef: {name: gluetun}
+      envFrom: []
+      # -- Resources of gluetun
+      resources: {}
+      # -- Extra volume mounts of gluetun, the volumes go to gateway.extraVolumes
+      volumeMounts: []
 
 tunnel:
   # -- Encapsulation between the routed pods and the gateway: fou, gue, ipip or vxlan.

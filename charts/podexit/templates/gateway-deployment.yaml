@@ -138,11 +138,41 @@ spec:
           {{- end }}
           resources:
             {{- toYaml .Values.gateway.resources | nindent 12 }}
+        {{- with .Values.exit.vpn.gluetun }}
+        {{- if .enabled }}
+        - name: gluetun
+          image: "{{ .image.repository }}:{{ .image.tag }}"
+          imagePullPolicy: {{ .image.pullPolicy }}
+          env:
+            {{- include "podexit.gluetunEnv" $ | fromJsonArray | toYaml | nindent 12 }}
+          {{- with .envFrom }}
+          envFrom:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- /* NET_ADMIN for the VPN client, the tun device comes from the node. */}}
+          securityContext:
+            capabilities:
+              add: [NET_ADMIN]
+          volumeMounts:
+            - {name: podexit-tun, mountPath: /dev/net/tun}
+            {{- with .volumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- with .resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+        {{- end }}
+        {{- end }}
         {{- with .Values.gateway.extraContainers }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
-      {{- if or (not .Values.cluster.dnsServers) .Values.gateway.extraVolumes }}
+      {{- if or (not .Values.cluster.dnsServers) .Values.gateway.extraVolumes .Values.exit.vpn.gluetun.enabled }}
       volumes:
+        {{- if .Values.exit.vpn.gluetun.enabled }}
+        - name: podexit-tun
+          hostPath: {path: /dev/net/tun, type: CharDevice}
+        {{- end }}
         {{- if not .Values.cluster.dnsServers }}
         - name: podexit-nameservers
           emptyDir: {medium: Memory, sizeLimit: 1Mi}

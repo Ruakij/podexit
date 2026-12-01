@@ -427,6 +427,37 @@ if printf '%s\n' "$vpn" | awk -v RS='---' '/\nkind: NetworkPolicy\n/ && /name: c
 	echo "vpn mode: open gateway egress or no VPN flags" >&2
 	fail=1
 fi
+# The gluetun sidecar: off by default, and when on it sets the exit interface, the firewall
+# off, NET_ADMIN and the tun device, and an entry of the user env replaces the chart entry.
+gateway_deploy() {
+	helm template ci "$chart" -n "$release_ns" "$@" | awk -v RS='---' '/\nkind: Deployment\n/ && /name: ci-podexit-gateway\n/'
+}
+if gateway_deploy -f "$chart/ci/ipip-values.yaml" | grep -q 'name: gluetun'; then
+	echo "the gluetun container is rendered by default" >&2
+	fail=1
+fi
+glue=$(gateway_deploy -f "$chart/ci/gluetun-values.yaml")
+for want in 'name: gluetun' 'image: "ghcr.io/qdm12/gluetun:v3' '- -exit=vpn' '- -vpn-interface=wg0' 'name: VPN_INTERFACE' 'value: wg0' 'name: FIREWALL' 'value: "off"' 'name: WIREGUARD_MTU' 'value: "1380"' 'add: \[NET_ADMIN\]' 'path: /dev/net/tun' 'name: gluetun-config' 'name: gluetun$'; do
+	if ! printf '%s\n' "$glue" | grep -q -- "$want"; then
+		echo "gluetun deployment lacks: $want" >&2
+		fail=1
+	fi
+done
+glue=$(gateway_deploy -f "$chart/ci/gluetun-values.yaml" --set exit.vpn.gluetun.env.FIREWALL=on)
+if [ "$(printf '%s\n' "$glue" | grep -c 'name: FIREWALL')" != 1 ] || ! printf '%s\n' "$glue" | grep -A1 'name: FIREWALL' | grep -q 'value: "on"'; then
+	echo "a user env entry does not replace the chart entry of gluetun" >&2
+	fail=1
+fi
+glue=$(gateway_deploy -f "$chart/ci/gluetun-values.yaml" --set-json 'exit.vpn.gluetun.env=[{"name":"X","valueFrom":{"secretKeyRef":{"name":"s","key":"k"}}}]')
+if ! printf '%s\n' "$glue" | grep -q 'secretKeyRef' || ! printf '%s\n' "$glue" | grep -q 'name: VPN_INTERFACE'; then
+	echo "a gluetun env list is not passed through with the chart entries" >&2
+	fail=1
+fi
+# The default gateway NetworkPolicy has no egress to the internet, in vpn mode with gluetun too.
+if printf '%s\n' "$(helm template ci "$chart" -n "$release_ns" -f "$chart/ci/gluetun-values.yaml")" | awk -v RS='---' '/\nkind: NetworkPolicy\n/ && /name: ci-podexit-gateway\n/ && /\n  - \{\}\n/ { bad = 1 } END { exit !bad }'; then
+	echo "vpn mode with gluetun: the gateway NetworkPolicy has an open egress rule" >&2
+	fail=1
+fi
 if helm template ci "$chart" -n "$release_ns" -f "$chart/ci/ipip-values.yaml" --set exit.vpn.interface=wg0 >/dev/null 2>&1; then
 	echo "exit.vpn.interface is accepted without a VPN container" >&2
 	fail=1

@@ -129,15 +129,41 @@ the release namespace.
 
 {{- /*
 The exit mode of the gateway: vpn while a VPN client container runs in the gateway pod
-(gateway.extraContainers, or a native sidecar, an init container with restartPolicy
+(exit.vpn.gluetun, gateway.extraContainers, or a native sidecar, an init container with restartPolicy
 Always, in gateway.extraInitContainers), direct otherwise.
 */ -}}
 {{- define "podexit.exitMode" -}}
-{{- $vpn := not (empty .Values.gateway.extraContainers) -}}
+{{- $vpn := or .Values.exit.vpn.gluetun.enabled (not (empty .Values.gateway.extraContainers)) -}}
 {{- range .Values.gateway.extraInitContainers -}}
 {{- if eq (toString (get . "restartPolicy")) "Always" -}}{{- $vpn = true -}}{{- end -}}
 {{- end -}}
 {{- ternary "vpn" "direct" $vpn -}}
+{{- end -}}
+
+{{- /*
+The env of the gluetun container as a JSON array: the values podexit depends on, then
+exit.vpn.gluetun.env (a map or a list of EnvVar). An entry of the user env replaces the
+chart entry of the same name.
+*/ -}}
+{{- define "podexit.gluetunEnv" -}}
+{{- $g := .Values.exit.vpn.gluetun -}}
+{{- $user := list -}}
+{{- if kindIs "map" $g.env -}}
+{{- range $k := keys $g.env | sortAlpha -}}
+{{- $v := get $g.env $k -}}
+{{- if and (kindIs "float64" $v) (eq (floor $v) $v) -}}{{- $v = int64 $v -}}{{- end -}}
+{{- $user = append $user (dict "name" $k "value" (toString $v)) -}}
+{{- end -}}
+{{- else -}}
+{{- $user = $g.env | default list -}}
+{{- end -}}
+{{- $names := list -}}
+{{- range $e := $user -}}{{- $names = append $names $e.name -}}{{- end -}}
+{{- $out := list -}}
+{{- range $e := list (dict "name" "VPN_INTERFACE" "value" (toString .Values.exit.vpn.interface)) (dict "name" "FIREWALL" "value" "off") -}}
+{{- if not (has $e.name $names) -}}{{- $out = append $out $e -}}{{- end -}}
+{{- end -}}
+{{- toJson (concat $out $user) -}}
 {{- end -}}
 
 {{- /* Checks that apply to the whole release. */ -}}
@@ -162,10 +188,10 @@ Always, in gateway.extraInitContainers), direct otherwise.
 {{- end -}}
 {{- if eq (include "podexit.exitMode" .) "direct" -}}
 {{- if ne (toString .Values.exit.vpn.interface) "tun0" -}}
-{{- fail "exit.vpn.interface needs a VPN container: add gateway.extraContainers, or remove it for the direct exit" -}}
+{{- fail "exit.vpn.interface needs a VPN container: add exit.vpn.gluetun.enabled or gateway.extraContainers, or remove it for the direct exit" -}}
 {{- end -}}
 {{- if .Values.forwardAllow -}}
-{{- fail "forwardAllow opens inbound forwards from the VPN interface and needs a VPN container: add gateway.extraContainers, or remove it for the direct exit" -}}
+{{- fail "forwardAllow opens inbound forwards from the VPN interface and needs a VPN container: add exit.vpn.gluetun.enabled or gateway.extraContainers, or remove it for the direct exit" -}}
 {{- end -}}
 {{- end -}}
 {{- if not (has .Values.tunnel.driver (list "fou" "gue" "ipip" "vxlan")) -}}

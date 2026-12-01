@@ -1,0 +1,25 @@
+routedNamespaces: [vpn]
+cluster:
+  podCIDRIPv4: 10.42.0.0/16
+  podCIDRIPv6: fd42::/56
+  apiServerCIDRs: [10.43.0.1/32]
+exit:
+  vpn:
+    interface: wg0
+    gluetun:
+      enabled: true
+      env:
+        VPN_SERVICE_PROVIDER: custom
+        VPN_TYPE: wireguard
+        WIREGUARD_MTU: 1380
+      envFrom:
+        - secretRef: {name: gluetun}
+      resources:
+        limits: {memory: 256Mi}
+      volumeMounts:
+        - {name: gluetun-config, mountPath: /gluetun}
+gateway:
+  extraVolumes:
+    - {name: gluetun-config, emptyDir: {}}
+evict:
+  enabled: false
