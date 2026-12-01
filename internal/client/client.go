@@ -18,7 +18,11 @@
 //     pod netns. Its tunnel ports and protocols come from the flags and stay in
 //     every state, so foreign tunnel packets are dropped even before the first poll. A restart replaces it with the same rules and never removes it, a
 //     crash or SIGTERM leaves it in place.
-//  2. Every default route goes, the cluster CIDRs get routes via the pod network.
+//  2. Every default route goes. The local CIDRs, the cluster IPs of the gateway
+//     Service and the gateway pod IP get routes via the pod network. The last one
+//     keeps the tunnel packets working while the local CIDRs are empty. Connections
+//     that arrive on the pod interface are answered over it, whoever started them
+//     (kubelet probes, Services, Ingress), see route.Router.ConfineClient.
 //  3. The gateway config is read from the cluster IPs until one answers. The lock
 //     follows the gateway pod IP, then the tunnel devices, the lock for the tunnel
 //     ports and devices and the default routes into the tunnel come up.
@@ -35,8 +39,8 @@
 // for -tunnel-timeout the client closes the tunnel: the default routes are gone and
 // the gateway set of the lock is empty, so the pod stays cut off until a poll
 // succeeds again. An answer is a failed poll when its wireDigest differs from the
-// one the sidecar was rendered for, or when its gateway IP of the outer family lies
-// outside the local CIDRs. The release and the image are not part of the wireDigest,
+// one the sidecar was rendered for, or when its gateway IP of the outer family is a
+// loopback or link-local address. The release and the image are not part of the wireDigest,
 // so a sidecar of an older release keeps its tunnel until the controller replaces it.
 package client
 
@@ -141,7 +145,10 @@ type client struct {
 	cfg *config.ResolvedClient
 	d   deps
 
+	// cidrs are the networks the lock opens on the pod interface.
 	cidrs []netip.Prefix
+	// routed are the networks of the routes applied via the pod network gateway.
+	routed []netip.Prefix
 	// The lock follows these. ports and protos are fixed at start from the flags, so
 	// the input chain of the lock drops foreign tunnel packets in every state.
 	gateways []netip.Addr
@@ -171,7 +178,7 @@ func run(ctx context.Context, cfg *config.ResolvedClient, d deps) error {
 	if err := c.applyLock(); err != nil {
 		return fmt.Errorf("leak lock: %w", err)
 	}
-	if err := d.host.Confine(c.cidrs); err != nil {
+	if err := c.applyRoutes(); err != nil {
 		return fmt.Errorf("confine the pod network to the cluster CIDRs: %w", err)
 	}
 	klog.InfoS("leak lock in place", "gatewayIPs", cfg.GatewayIPs)
@@ -260,6 +267,33 @@ func lockCIDRs(cfg *config.ResolvedClient) []netip.Prefix {
 	return out
 }
 
+// routeCIDRs are the networks routed via the pod network gateway. They are the lock
+// CIDRs and the gateway pod IPs, which carry the tunnel packets and which the lock
+// opens only for the tunnel ports.
+func (c *client) routeCIDRs() []netip.Prefix {
+	out := slices.Clone(c.cidrs)
+	for _, a := range c.gateways {
+		if p := netip.PrefixFrom(a, a.BitLen()); !slices.Contains(out, p) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// applyRoutes confines the pod network to routeCIDRs when they differ from the ones
+// applied.
+func (c *client) applyRoutes() error {
+	want := c.routeCIDRs()
+	if c.routed != nil && slices.Equal(c.routed, want) {
+		return nil
+	}
+	if err := c.d.host.Confine(want); err != nil {
+		return err
+	}
+	c.routed = want
+	return nil
+}
+
 // lockSpec renders the wanted lock from what the client knows now.
 func (c *client) lockSpec() nft.ClientSpec {
 	return nft.ClientSpec{
@@ -268,6 +302,7 @@ func (c *client) lockSpec() nft.ClientSpec {
 		TunnelProtocols: slices.Clone(c.protos),
 		ClusterCIDRs:    slices.Clone(c.cidrs),
 		TunnelDevices:   slices.Clone(c.devices),
+		ReplyMark:       nft.ReplyMark,
 	}
 }
 
@@ -425,8 +460,8 @@ func (c *client) poll(ctx context.Context) (control.Config, error) {
 }
 
 // check refuses an answer from a gateway of another wire format, and one whose
-// gateway IP of the outer family lies outside the local CIDRs, which the lock must
-// never open. It keeps only that IP: the other family is never used.
+// gateway IP of the outer family is a loopback or link-local address, which the
+// lock must never open. It keeps only that IP: the other family is never used.
 func (c *client) check(gc control.Config) (control.Config, error) {
 	if gc.WireDigest != c.cfg.Flags.WireDigest {
 		return gc, fmt.Errorf("the gateway runs wireDigest %s, this sidecar was rendered for %s", gc.WireDigest, c.cfg.Flags.WireDigest)
@@ -439,8 +474,8 @@ func (c *client) check(gc control.Config) (control.Config, error) {
 	if !ip.IsValid() {
 		return gc, fmt.Errorf("the tunnel wants %s outer packets, the gateway has no %s address (it has %v)", outer, outer, gc.GatewayIPs)
 	}
-	if !slices.ContainsFunc(c.cfg.LocalCIDRs, func(p netip.Prefix) bool { return p.Contains(ip) }) {
-		return gc, fmt.Errorf("the gateway IP %s is outside the local CIDRs %v", ip, c.cfg.LocalCIDRs)
+	if ip.IsLoopback() || ip.IsLinkLocalUnicast() {
+		return gc, fmt.Errorf("the gateway IP %s is a loopback or link-local address", ip)
 	}
 	gc.GatewayIPs = []netip.Addr{ip}
 	return gc, nil
@@ -512,6 +547,9 @@ func (c *client) configure(gc control.Config) (*session, error) {
 	c.gateways = slices.Clone(gc.GatewayIPs)
 	if err := c.applyLock(); err != nil {
 		return nil, fatalError{fmt.Errorf("leak lock: %w", err)}
+	}
+	if err := c.applyRoutes(); err != nil {
+		return nil, fatalError{fmt.Errorf("route to the gateway pod: %w", err)}
 	}
 	devs, err := c.d.host.SetupTunnel(cfg.Flags.TunnelDriver, tunnel.ClientConfig{Config: tcfg, Self: selfPeer, MTU: mtu}, gwPeer)
 	if err != nil {

@@ -60,7 +60,7 @@ func newHostAt(ns netns.NsHandle, newDrv func(string) (tunnel.Driver, error)) (*
 func (l *linuxHost) ApplyLock(spec nft.ClientSpec) error { return nft.ApplyClient(int(l.ns), spec) }
 
 func (l *linuxHost) Confine(cidrs []netip.Prefix) error {
-	return l.router.ConfineClient(nft.DefaultPodInterface, cidrs)
+	return l.router.ConfineClient(nft.DefaultPodInterface, cidrs, nft.ReplyMark)
 }
 
 func (l *linuxHost) SetDefaults(defs []route.TunnelDefault) error {

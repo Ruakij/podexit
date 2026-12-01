@@ -110,6 +110,15 @@ func (h *fakeHost) Confine(cidrs []netip.Prefix) error {
 	return nil
 }
 
+func (h *fakeHost) lastConfined() []netip.Prefix {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.confined) == 0 {
+		return nil
+	}
+	return h.confined[len(h.confined)-1]
+}
+
 func (h *fakeHost) PodLink() (podLink, error) { return h.link, nil }
 
 func (h *fakeHost) SetupTunnel(driver string, cfg tunnel.ClientConfig, gw tunnel.Peer) (map[addr.Family]string, error) {
@@ -713,14 +722,16 @@ func TestOtherFamilyOutsideTheCIDRsIsIgnored(t *testing.T) {
 	}
 }
 
-// Gateway IPs of the outer family outside the local CIDRs and more than one per
-// family never reach the lock.
+// Gateway IPs of the outer family that are loopback or link-local, and more than one
+// per family, never reach the lock.
 func TestUnboundedGatewayIPsAreRefused(t *testing.T) {
-	outside := netip.MustParseAddr("192.0.2.9")
+	loopback := netip.MustParseAddr("127.0.0.1")
+	linkLocal := netip.MustParseAddr("169.254.1.1")
 	for name, ips := range map[string][]netip.Addr{
-		"outside the local CIDRs": {outside},
-		"outer one outside":       {outside, gwPod6},
-		"one inside, one outside": {gwPod1, outside},
+		"loopback":                {loopback},
+		"link-local":              {linkLocal},
+		"outer one loopback":      {loopback, gwPod6},
+		"one inside, one outside": {gwPod1, linkLocal},
 		"two of one family":       {gwPod1, gwPod2},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -868,5 +879,54 @@ func TestDNSProofAsksTheLocalPTR(t *testing.T) {
 				t.Errorf("queried %q", got)
 			}
 		})
+	}
+}
+
+// The routes carry the gateway pod IPs, so the tunnel packets find a way out. The lock
+// opens them for the tunnel ports only. Without local CIDRs nothing else is routed.
+func TestHostRoutesForTheGatewayPod(t *testing.T) {
+	h := newHarness(t, func(c *config.ResolvedClient) { c.LocalCIDRs = nil })
+	h.start()
+	waitFor(t, "ready", h.ready)
+
+	h.host.mu.Lock()
+	first := h.host.confined[0]
+	h.host.mu.Unlock()
+	svc4, svc6 := netip.PrefixFrom(clusterIP, 32), netip.PrefixFrom(clusterIP6, 128)
+	if want := []netip.Prefix{svc4, svc6}; !slices.Equal(first, want) {
+		t.Errorf("the routes before the first poll: %v, want %v", first, want)
+	}
+	want := append(slices.Clone(first), netip.PrefixFrom(gwPod1, 32))
+	if got := h.host.lastConfined(); !slices.Equal(got, want) {
+		t.Errorf("the routes with the gateway pod: %v, want %v", got, want)
+	}
+	for _, l := range h.host.locks {
+		if slices.Contains(l.ClusterCIDRs, netip.PrefixFrom(gwPod1, 32)) {
+			t.Errorf("the lock opens the gateway pod for new connections: %v", l.ClusterCIDRs)
+		}
+	}
+
+	h.set(func(r *control.Config, _ map[netip.Addr]error) { r.GatewayIPs = []netip.Addr{gwPod2} })
+	waitFor(t, "the route of the new gateway pod", func() bool {
+		return slices.Contains(h.host.lastConfined(), netip.PrefixFrom(gwPod2, 32))
+	})
+	if slices.Contains(h.host.lastConfined(), netip.PrefixFrom(gwPod1, 32)) {
+		t.Errorf("the route of the old gateway pod stays: %v", h.host.lastConfined())
+	}
+}
+
+// A gateway pod inside a local CIDR is routed once, and an unchanged gateway does
+// not route again.
+func TestRoutesAreNotRepeated(t *testing.T) {
+	h := newHarness(t, func(c *config.ResolvedClient) {
+		c.LocalCIDRs = []netip.Prefix{netip.PrefixFrom(gwPod1, 32)}
+	})
+	h.start()
+	waitFor(t, "ready", h.ready)
+	time.Sleep(100 * time.Millisecond)
+	h.host.mu.Lock()
+	defer h.host.mu.Unlock()
+	if len(h.host.confined) != 1 {
+		t.Errorf("%d route sets: %v", len(h.host.confined), h.host.confined)
 	}
 }

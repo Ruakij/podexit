@@ -36,7 +36,9 @@ const DefaultTunnelTimeout = 30 * time.Second
 // same values.
 type ClientArgs struct {
 	Addressing
-	// LocalCIDRs are the cluster CIDRs the client keeps routes and lock holes for.
+	// LocalCIDRs are the networks the client keeps routes and lock holes for, so
+	// the pod reaches them over the pod interface. Empty leaves only what the pod
+	// needs itself: the gateway.
 	LocalCIDRs List
 
 	TunnelDriver      string
@@ -57,7 +59,7 @@ type ClientArgs struct {
 // Register adds the flags to fs, with the defaults as values.
 func (c *ClientArgs) Register(fs *flag.FlagSet) {
 	c.Addressing.Register(fs)
-	fs.Var(&c.LocalCIDRs, "local-cidrs", "comma separated CIDRs that stay on the pod network and never enter the VPN, required")
+	fs.Var(&c.LocalCIDRs, "local-cidrs", "comma separated CIDRs that stay on the pod network and never enter the VPN, none if empty")
 	fs.StringVar(&c.TunnelDriver, "tunnel-driver", tunnel.FOU, "tunnel driver: "+strings.Join(tunnel.Names(), ", "))
 	fs.StringVar(&c.TunnelOuterFamily, "tunnel-outer-family", "ipv4", "family of the outer packets, the pod IP family: ipv4 or ipv6")
 	fs.IntVar(&c.FOUPortIPv4, "fou-port-ipv4", tunnel.DefaultFOUPortIPv4, "UDP port of the fou driver for inner IPv4")
@@ -132,9 +134,6 @@ type ResolvedClientArgs struct {
 
 func (c ClientArgs) resolve(errs *errList) ResolvedClientArgs {
 	var r ResolvedClientArgs
-	if len(c.LocalCIDRs) == 0 {
-		errs.addf("-local-cidrs is required")
-	}
 	r.LocalCIDRs = parsePrefixes("local-cidrs", c.LocalCIDRs, errs)
 	r.Addr = c.Addressing.resolve(r.LocalCIDRs, errs)
 	c.resolveTunnel(&r, errs)

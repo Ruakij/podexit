@@ -227,6 +227,7 @@ func clientSpec() ClientSpec {
 		TunnelPorts:   []uint16{5555, 5556},
 		ClusterCIDRs:  []netip.Prefix{pf("10.42.0.0/16"), pf("10.43.0.0/16"), pf("fd00:42::/48"), pf("fd00:43::/108")},
 		TunnelDevices: []string{"podexit4", "podexit6"},
+		ReplyMark:     0x01000000,
 	}
 }
 
@@ -237,6 +238,7 @@ func TestRenderClient(t *testing.T) {
 	}{
 		{"fou", func(*ClientSpec) {}},
 		{"before-tunnel", func(s *ClientSpec) { s.TunnelDevices = nil }},
+		{"no-reply-mark", func(s *ClientSpec) { s.ReplyMark = 0 }},
 		{"ipip", func(s *ClientSpec) { s.TunnelPorts, s.TunnelProtocols = nil, []uint8{4, 41} }},
 		{"before-poll", func(s *ClientSpec) { s.GatewayIPs, s.TunnelDevices = nil, nil }},
 		{"ipv4-only", func(s *ClientSpec) {

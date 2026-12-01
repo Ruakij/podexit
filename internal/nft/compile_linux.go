@@ -428,6 +428,16 @@ func (c *compiler) stmt(rc *ruleCtx, s Stmt) error {
 			&expr.Bitwise{SourceRegister: reg0, DestRegister: reg0, Len: 4, Mask: binaryutil.NativeEndian.PutUint32(^s.Mask), Xor: make([]byte, 4)},
 			&expr.Meta{Key: expr.MetaKeyMARK, SourceRegister: true, Register: reg0},
 		)
+	case CTMarkSet:
+		rc.out = append(rc.out, markSetBits(&expr.Ct{Key: expr.CtKeyMARK, Register: reg0}, &expr.Ct{Key: expr.CtKeyMARK, SourceRegister: true, Register: reg0}, s.Bits)...)
+	case MarkSetBits:
+		rc.out = append(rc.out, markSetBits(&expr.Meta{Key: expr.MetaKeyMARK, Register: reg0}, &expr.Meta{Key: expr.MetaKeyMARK, SourceRegister: true, Register: reg0}, s.Bits)...)
+	case CTMarkHas:
+		rc.out = append(rc.out,
+			&expr.Ct{Key: expr.CtKeyMARK, Register: reg0},
+			&expr.Bitwise{SourceRegister: reg0, DestRegister: reg0, Len: 4, Mask: binaryutil.NativeEndian.PutUint32(s.Bits), Xor: make([]byte, 4)},
+			&expr.Cmp{Op: expr.CmpOpNeq, Register: reg0, Data: make([]byte, 4)},
+		)
 	case DNAT:
 		return dnat(rc, s)
 	case SNAT:
@@ -553,6 +563,15 @@ func (c *compiler) anonymousSet(rc *ruleCtx, m Match, fi field) error {
 	}
 	rc.out = append(rc.out, &expr.Lookup{SourceRegister: reg0, SetName: set.Name, SetID: set.ID, Invert: m.Not})
 	return nil
+}
+
+// markSetBits loads a mark, sets bits in it and stores it again.
+func markSetBits(load, store expr.Any, bits uint32) []expr.Any {
+	return []expr.Any{
+		load,
+		&expr.Bitwise{SourceRegister: reg0, DestRegister: reg0, Len: 4, Mask: binaryutil.NativeEndian.PutUint32(^bits), Xor: binaryutil.NativeEndian.PutUint32(bits)},
+		store,
+	}
 }
 
 func ctMatch(rc *ruleCtx, m CTMatch) error {

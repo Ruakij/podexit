@@ -159,7 +159,7 @@ func TestConfineClient(t *testing.T) {
 	idx := eth0.Attrs().Index
 	want := cidrs("10.43.0.0/16", "10.42.0.0/16", "fd43::/108", "fd42::/56")
 
-	e.must(e.r.ConfineClient("eth0", want))
+	e.must(e.r.ConfineClient("eth0", want, 0))
 	rs := e.routes()
 	for _, k := range []string{"default4", "default6"} {
 		if _, ok := rs[k]; ok {
@@ -186,7 +186,7 @@ func TestConfineClient(t *testing.T) {
 	}
 
 	before := len(e.routes())
-	e.must(e.r.ConfineClient("eth0", want))
+	e.must(e.r.ConfineClient("eth0", want, 0))
 	if len(e.routes()) != before {
 		t.Error("rerun changed the routes")
 	}
@@ -195,7 +195,7 @@ func TestConfineClient(t *testing.T) {
 	// and the gateway is found again from the CIDR routes.
 	tun := e.dummy("podexit4", 1400)
 	e.must(e.h.RouteAdd(&netlink.Route{LinkIndex: tun.Attrs().Index, Dst: ipnet("0.0.0.0/0"), Scope: netlink.SCOPE_LINK}))
-	e.must(e.r.ConfineClient("eth0", want[:2]))
+	e.must(e.r.ConfineClient("eth0", want[:2], 0))
 	rs = e.routes()
 	if _, ok := rs["default4"]; ok {
 		t.Error("tunnel default route survived")
@@ -218,7 +218,7 @@ func TestConfineClientIPv4OnlyPod(t *testing.T) {
 		e.must(e.h.AddrDel(eth0, &a))
 	}
 	// No IPv6 address left, so the IPv6 CIDR is skipped instead of failing.
-	e.must(e.r.ConfineClient("eth0", cidrs("10.43.0.0/16", "fd43::/108")))
+	e.must(e.r.ConfineClient("eth0", cidrs("10.43.0.0/16", "fd43::/108"), 0))
 	if _, ok := e.routes()["10.43.0.0/16"]; !ok {
 		t.Error("IPv4 CIDR route missing")
 	}
@@ -229,12 +229,103 @@ func TestConfineClientNoGateway(t *testing.T) {
 	e := newEnv(t)
 	eth0 := e.podNetwork()
 	e.must(e.h.RouteDel(&netlink.Route{LinkIndex: eth0.Attrs().Index, Gw: net.ParseIP("10.42.0.1"), Dst: ipnet("0.0.0.0/0")}))
-	err := e.r.ConfineClient("eth0", cidrs("10.43.0.0/16"))
+	err := e.r.ConfineClient("eth0", cidrs("10.43.0.0/16"), 0)
 	if err == nil || !strings.Contains(err.Error(), "no ipv4 gateway") {
 		t.Errorf("err = %v", err)
 	}
-	if err := e.r.ConfineClient("missing0", nil); err == nil {
+	if err := e.r.ConfineClient("missing0", nil, 0); err == nil {
 		t.Error("missing device accepted")
+	}
+}
+
+// replyRoutes returns the routes of ReplyTable as listed, keyed like routes().
+func (e *env) replyRoutes() map[string]netlink.Route {
+	e.t.Helper()
+	out := map[string]netlink.Route{}
+	for _, fam := range []int{netlink.FAMILY_V4, netlink.FAMILY_V6} {
+		rs, err := e.h.RouteListFiltered(fam, &netlink.Route{Table: ReplyTable}, netlink.RT_FILTER_TABLE)
+		e.must(err)
+		for _, r := range rs {
+			if r.Type != unix.RTN_UNICAST {
+				continue
+			}
+			key := "default" + map[int]string{netlink.FAMILY_V4: "4", netlink.FAMILY_V6: "6"}[fam]
+			if r.Dst != nil {
+				if ones, _ := r.Dst.Mask.Size(); ones != 0 {
+					key = r.Dst.String()
+				}
+			}
+			out[key] = r
+		}
+	}
+	return out
+}
+
+func (e *env) replyRules(fam int) int {
+	e.t.Helper()
+	rules, err := e.h.RuleList(fam)
+	e.must(err)
+	n := 0
+	for _, ru := range rules {
+		if ru.Table == ReplyTable && ru.Mark != 0 {
+			n++
+		}
+	}
+	return n
+}
+
+// The reply table keeps the routes the default routes took with them, so the
+// answers to a connection from outside the cluster CIDRs find their way back.
+func TestConfineClientReplyTable(t *testing.T) {
+	const mark = 0x01000000
+	e := newEnv(t)
+	e.podNetwork()
+	want := cidrs("10.43.0.0/16", "fd43::/108")
+
+	e.must(e.r.ConfineClient("eth0", want, mark))
+	rs := e.routes()
+	for _, k := range []string{"default4", "default6"} {
+		if _, ok := rs[k]; ok {
+			t.Errorf("main %s survived", k)
+		}
+	}
+	reply := e.replyRoutes()
+	if gwOf(reply["default4"]) != "10.42.0.1" || gwOf(reply["default6"]) != "fe80::1" {
+		t.Errorf("reply defaults: %q %q", gwOf(reply["default4"]), gwOf(reply["default6"]))
+	}
+	if _, ok := reply["10.42.0.1/32"]; !ok {
+		t.Errorf("the link route to the next hop is missing: %v", reply)
+	}
+	if _, ok := reply["10.43.0.0/16"]; ok {
+		t.Error("a route of the main table that is not the device's own was copied")
+	}
+	for _, fam := range []int{netlink.FAMILY_V4, netlink.FAMILY_V6} {
+		if n := e.replyRules(fam); n != 1 {
+			t.Errorf("family %d: %d reply rules", fam, n)
+		}
+	}
+
+	// A rerun finds the default route in the table, since the main table lost it.
+	e.must(e.r.ConfineClient("eth0", want, mark))
+	reply = e.replyRoutes()
+	if gwOf(reply["default4"]) != "10.42.0.1" {
+		t.Errorf("reply default after a rerun: %q", gwOf(reply["default4"]))
+	}
+	for _, fam := range []int{netlink.FAMILY_V4, netlink.FAMILY_V6} {
+		if n := e.replyRules(fam); n != 1 {
+			t.Errorf("family %d: %d reply rules after a rerun", fam, n)
+		}
+	}
+
+	// Without a mark neither table nor rule stay.
+	e.must(e.r.ConfineClient("eth0", want, 0))
+	if n := len(e.replyRoutes()); n != 0 {
+		t.Errorf("%d reply routes without a mark", n)
+	}
+	for _, fam := range []int{netlink.FAMILY_V4, netlink.FAMILY_V6} {
+		if n := e.replyRules(fam); n != 0 {
+			t.Errorf("family %d: %d reply rules without a mark", fam, n)
+		}
 	}
 }
 

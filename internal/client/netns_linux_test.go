@@ -9,6 +9,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -64,9 +65,12 @@ type rig struct {
 	lockAtFirstFetch *bool
 
 	gwEcho, fgnEcho map[addr.Family]*nstest.Echo
-	readyFile       string
-	cancel          context.CancelFunc
-	done            chan error
+	// hop is the namespace the default routes of eth0 point at, the gateway stand-in
+	// when nil.
+	hop       *nstest.NS
+	readyFile string
+	cancel    context.CancelFunc
+	done      chan error
 }
 
 func (r *rig) outerV4() bool { return r.c.Outer == addr.IPv4 }
@@ -267,7 +271,11 @@ func (r *rig) start() {
 	// A pod has default routes through eth0, which the client confines.
 	eth, err := lab.C.H.LinkByName("eth0")
 	must(t, "client eth0", err)
-	for _, gw := range []netip.Addr{lab.Pod(lab.G, true), lab.Pod(lab.G, false)} {
+	hop := lab.G
+	if r.hop != nil {
+		hop = r.hop
+	}
+	for _, gw := range []netip.Addr{lab.Pod(hop, true), lab.Pod(hop, false)} {
 		zero := net.IPNet{IP: net.IPv4zero, Mask: net.CIDRMask(0, 32)}
 		if gw.Is6() {
 			zero = net.IPNet{IP: net.IPv6zero, Mask: net.CIDRMask(0, 128)}
@@ -467,6 +475,64 @@ func TestNetnsClient(t *testing.T) {
 				t.Error("the lock is gone after SIGTERM")
 			}
 		})
+	}
+}
+
+// forward makes n route packets between its addresses, as a pod network router does.
+func forward(t *testing.T, n *nstest.NS) {
+	t.Helper()
+	n.Do(t, func() {
+		for _, f := range []string{"/proc/sys/net/ipv4/ip_forward", "/proc/sys/net/ipv6/conf/all/forwarding"} {
+			must(t, "enable forwarding", os.WriteFile(f, []byte("1"), 0o600))
+		}
+	})
+}
+
+// TestNetnsRepliesOverEth0 checks the reply routing. The foreign pod, the next hop of
+// eth0, connects to the client from an address outside every route of the client,
+// and the answer still goes back over eth0. A connection the client opens to the
+// same address goes through the tunnel and never to the foreign pod.
+func TestNetnsRepliesOverEth0(t *testing.T) {
+	c := nstest.Case{Driver: tunnel.FOU, Outer: addr.IPv4, Families: []addr.Family{addr.IPv4, addr.IPv6}}
+	r := newRig(t, c)
+	r.hop = r.lab.X
+	// The foreign pod routes the tunnel packets on to the gateway stand-in.
+	forward(t, r.lab.X)
+	echo := map[addr.Family]*nstest.Echo{}
+	cEth, err := r.lab.C.H.LinkByName("eth0")
+	must(t, "client eth0", err)
+	xEth, err := r.lab.X.H.LinkByName("eth0")
+	must(t, "foreign eth0", err)
+	for _, f := range c.Families {
+		echo[f] = r.lab.C.StartEcho(t, r.podAddr(f), 8888)
+		// The foreign pod would neighbour-discover the client from its outside
+		// address, and the lock drops the answer to that address.
+		fam := map[addr.Family]int{addr.IPv4: netlink.FAMILY_V4, addr.IPv6: netlink.FAMILY_V6}[f]
+		must(t, "neighbour of the client", r.lab.X.H.NeighSet(&netlink.Neigh{
+			LinkIndex: xEth.Attrs().Index, Family: fam, State: netlink.NUD_PERMANENT,
+			IP: r.podAddr(f).AsSlice(), HardwareAddr: cEth.Attrs().HardwareAddr,
+		}))
+	}
+	r.start()
+	eventually(t, "the client to be ready", r.ready)
+
+	for _, f := range c.Families {
+		src := internet[f]
+		if err := r.lab.X.Probe(t, src, r.podAddr(f), 8888, 32); err != nil {
+			t.Errorf("%s: the answer to a connection from %s did not come back: %v", f, src, err)
+		}
+		if echo[f].Count(strings.Repeat("p", 16)) == 0 {
+			t.Errorf("%s: the client saw no datagram", f)
+		}
+		if err := r.viaTunnel(f); err != nil {
+			t.Errorf("%s through the tunnel: %v", f, err)
+		}
+		if n := r.gwEcho[f].Count(strings.Repeat("p", 16)); n == 0 {
+			t.Errorf("%s: the connection of the client did not reach the destination behind the tunnel", f)
+		}
+		if n := r.fgnEcho[f].Count(strings.Repeat("p", 16)); n != 0 {
+			t.Errorf("%s: %d datagrams of the client reached the foreign pod over eth0", f, n)
+		}
 	}
 }
 

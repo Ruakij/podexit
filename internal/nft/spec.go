@@ -13,6 +13,13 @@ import (
 // DefaultPodInterface is the pod network interface when a spec leaves it empty.
 const DefaultPodInterface = "eth0"
 
+// ReplyMark is the bit of the packet and conntrack mark that the client uses for
+// the answers of connections arriving on the pod interface. The kernel clears the
+// packet mark when a packet leaves the pod namespace, and the rules touch this bit
+// only, so the marks of a CNI plugin (Cilium 0x0f00 and the identity in the upper
+// 16 bits) never meet it.
+const ReplyMark uint32 = 0x01000000
+
 // GatewaySpec is the wanted state of the gateway table. The caller derives it from
 // the flags, the pod watch and the exit watch, and applies it whole on every
 // change.
@@ -137,4 +144,8 @@ type ClientSpec struct {
 	ClusterCIDRs []netip.Prefix
 	// TunnelDevices are the names of the tunnel devices, open for all traffic.
 	TunnelDevices []string
+	// ReplyMark is the bit of the packet and conntrack mark that sends the answers
+	// of connections arriving on the pod interface back over it. The ip rule that
+	// routes the marked packets is the route package's. Zero adds no marking.
+	ReplyMark uint32
 }

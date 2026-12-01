@@ -19,7 +19,8 @@ type host interface {
 	// ApplyLock installs or replaces the leak lock in one transaction.
 	ApplyLock(spec nft.ClientSpec) error
 	// Confine deletes every default route and routes cidrs via the pod network
-	// gateway.
+	// gateway. The answers to connections that arrive on the pod interface keep
+	// the routes of that interface.
 	Confine(cidrs []netip.Prefix) error
 	// PodLink reads the pod network interface.
 	PodLink() (podLink, error)

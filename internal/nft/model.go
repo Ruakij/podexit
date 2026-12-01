@@ -172,6 +172,27 @@ func (c ClearMark) String() string {
 	return fmt.Sprintf("meta mark set meta mark & 0x%08x", ^c.Mask)
 }
 
+// CTMarkSet sets Bits in the conntrack mark and keeps its other bits.
+type CTMarkSet struct{ Bits uint32 }
+
+func (CTMarkSet) stmt() {}
+
+func (c CTMarkSet) String() string { return fmt.Sprintf("ct mark set ct mark | 0x%08x", c.Bits) }
+
+// CTMarkHas matches when any of Bits is set in the conntrack mark.
+type CTMarkHas struct{ Bits uint32 }
+
+func (CTMarkHas) stmt() {}
+
+func (c CTMarkHas) String() string { return fmt.Sprintf("ct mark & 0x%08x != 0", c.Bits) }
+
+// MarkSetBits sets Bits in the packet mark and keeps its other bits.
+type MarkSetBits struct{ Bits uint32 }
+
+func (MarkSetBits) stmt() {}
+
+func (m MarkSetBits) String() string { return fmt.Sprintf("meta mark set meta mark | 0x%08x", m.Bits) }
+
 // DNAT rewrites the destination. A zero Addr keeps the address, a zero Port keeps
 // the port.
 type DNAT struct {
@@ -241,7 +262,8 @@ func (r Rule) String() string {
 // Chain is a base chain with its rules.
 type Chain struct {
 	Name string
-	// Type is "filter" or "nat".
+	// Type is "filter", "nat" or "route". A route chain at the output hook looks up
+	// the route again when a rule changes the packet.
 	Type string
 	// Hook is prerouting, input, forward, output or postrouting.
 	Hook     string

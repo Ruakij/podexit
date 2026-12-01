@@ -51,10 +51,16 @@ func (r *Router) Close() { r.h.Close() }
 // is the next hop of the default route of dev, found before that route is deleted,
 // or the one of a route of an earlier run. It is idempotent.
 //
+// The routes of dev, the default route included, are copied into ReplyTable first,
+// and a rule sends packets that carry replyMark there. The packets are the answers
+// to connections that arrived on dev (kubelet probes, Services, Ingress), which
+// otherwise would find no route back to a source outside the cluster CIDRs.
+// A zero replyMark installs neither table nor rule.
+//
 // A family the pod network does not have (no address on dev) is skipped. A family
 // that has an address but no gateway is an error, since its cluster traffic
 // would have no way out.
-func (r *Router) ConfineClient(dev string, cidrs []netip.Prefix) error {
+func (r *Router) ConfineClient(dev string, cidrs []netip.Prefix, replyMark uint32) error {
 	link, err := r.h.LinkByName(dev)
 	if err != nil {
 		return fmt.Errorf("find %s: %w", dev, err)
@@ -67,11 +73,70 @@ func (r *Router) ConfineClient(dev string, cidrs []netip.Prefix) error {
 	if err != nil {
 		return err
 	}
+	// The reply routes and the rule come first, so no answer is without a route
+	// while the default routes go.
+	if err := r.reconcileReply(link, existing, replyMark); err != nil {
+		return err
+	}
 	// The next hop of the default route is read above, so deleting that route
 	// takes nothing from the CIDR routes.
 	delDefaults, _ := diff(existing, nil, Route.isDefault)
 	delStale, add := diff(existing, wanted, func(e Route) bool { return e.owned && !e.isDefault() })
 	return r.apply(append(delDefaults, delStale...), add)
+}
+
+// reconcileReply makes ReplyTable hold the routes of the device and the rule send
+// the packets marked replyMark to it. The default route of a family comes from the
+// main table, or from the table itself once the main one lost it.
+func (r *Router) reconcileReply(link netlink.Link, existing []Route, replyMark uint32) error {
+	idx := link.Attrs().Index
+	replyExisting, err := r.listTable(ReplyTable)
+	if err != nil {
+		return err
+	}
+	var wanted []Route
+	if replyMark != 0 {
+		wanted = replyRoutes(existing, replyExisting, idx)
+	}
+	del, add := diff(replyExisting, wanted, func(Route) bool { return true })
+	if err := r.apply(del, add); err != nil {
+		return err
+	}
+	for _, f := range addr.Families {
+		var err error
+		if slices.ContainsFunc(wanted, func(w Route) bool { return w.family() == f }) {
+			err = r.ensureReplyRule(f, replyMark)
+		} else {
+			err = r.removeReplyRule(f)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// replyRoutes returns the routes of ReplyTable: a copy of every route of the
+// device in the main table that this package did not add, and the default routes
+// a former run already copied for the families that lost theirs.
+func replyRoutes(existing, replyExisting []Route, link int) []Route {
+	var out []Route
+	hasDefault := map[addr.Family]bool{}
+	for _, e := range existing {
+		if e.LinkIndex != link || e.owned {
+			continue
+		}
+		out = append(out, e.inTable(ReplyTable))
+		if e.isDefault() {
+			hasDefault[e.family()] = true
+		}
+	}
+	for _, e := range replyExisting {
+		if e.isDefault() && e.LinkIndex == link && !hasDefault[e.family()] {
+			out = append(out, e.inTable(ReplyTable))
+		}
+	}
+	return out
 }
 
 // TunnelDefault is a default route into a tunnel device.
@@ -212,13 +277,16 @@ func (r *Router) CheckRoutesVia(dev string, ip netip.Addr) error {
 // list returns the unicast routes of the main table of both families. A dump
 // that the kernel interrupted is read again, a persistent interruption is an
 // error.
-func (r *Router) list() ([]Route, error) {
+func (r *Router) list() ([]Route, error) { return r.listTable(rtTableMain) }
+
+// listTable is list for the given table.
+func (r *Router) listTable(table int) ([]Route, error) {
 	var out []Route
 	for _, f := range addr.Families {
 		var raw []netlink.Route
 		var err error
 		for range 3 {
-			raw, err = r.h.RouteList(nil, nlFamily(f))
+			raw, err = r.h.RouteListFiltered(nlFamily(f), &netlink.Route{Table: table}, netlink.RT_FILTER_TABLE)
 			if !dumpInterrupted(err) {
 				break
 			}
@@ -230,7 +298,7 @@ func (r *Router) list() ([]Route, error) {
 			return nil, fmt.Errorf("list %s routes: %w", f, err)
 		}
 		for _, nr := range raw {
-			if rt, ok := fromNetlink(nr); ok {
+			if rt, ok := fromNetlinkIn(nr, table); ok {
 				out = append(out, rt)
 			}
 		}
@@ -340,4 +408,57 @@ func (r *Router) removeSuppressRule(f addr.Family, prio int) error {
 func isSuppressRule(ru netlink.Rule, prio int) bool {
 	return ru.Priority == prio && ru.Table == rtTableMain && ru.SuppressPrefixlen == 0 && !ru.Invert &&
 		ru.Mark == 0 && ru.Src == nil && ru.Dst == nil && ru.IifName == "" && ru.OifName == ""
+}
+
+// ensureReplyRule adds the rule that looks up ReplyTable for packets that carry
+// the mark.
+func (r *Router) ensureReplyRule(f addr.Family, mark uint32) error {
+	nlf := nlFamily(f)
+	rules, err := r.h.RuleList(nlf)
+	if err != nil {
+		return fmt.Errorf("list %s rules: %w", f, err)
+	}
+	for _, ru := range rules {
+		if isReplyRule(ru, mark) {
+			return nil
+		}
+	}
+	rule := netlink.NewRule()
+	rule.Family = nlf
+	rule.Priority = DefaultRulePriority
+	rule.Table = ReplyTable
+	rule.Mark = mark
+	rule.Mask = &mark
+	if err := r.h.RuleAdd(rule); err != nil && !errors.Is(err, syscall.EEXIST) {
+		return fmt.Errorf("add %s reply rule: %w", f, err)
+	}
+	return nil
+}
+
+// removeReplyRule deletes every reply rule of the family, whatever its mark. A
+// family the kernel does not have has none.
+func (r *Router) removeReplyRule(f addr.Family) error {
+	rules, err := r.h.RuleList(nlFamily(f))
+	if err != nil {
+		if errors.Is(err, syscall.EAFNOSUPPORT) {
+			return nil
+		}
+		return fmt.Errorf("list %s rules: %w", f, err)
+	}
+	for _, ru := range rules {
+		if !isReplyRule(ru, ru.Mark) || ru.Mark == 0 {
+			continue
+		}
+		if err := r.h.RuleDel(&ru); err != nil && !errors.Is(err, syscall.ENOENT) && !errors.Is(err, syscall.ESRCH) {
+			return fmt.Errorf("delete %s reply rule: %w", f, err)
+		}
+	}
+	return nil
+}
+
+// isReplyRule matches the rule ensureReplyRule adds and nothing with another
+// selector.
+func isReplyRule(ru netlink.Rule, mark uint32) bool {
+	return ru.Priority == DefaultRulePriority && ru.Table == ReplyTable && ru.Mark == mark && ru.Mask != nil &&
+		*ru.Mask == mark && !ru.Invert && ru.Src == nil && ru.Dst == nil && ru.IifName == "" && ru.OifName == ""
 }

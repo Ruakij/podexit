@@ -96,7 +96,7 @@ func TestGatewayDefaults(t *testing.T) {
 	}
 	// Only the required settings are missing.
 	err := g.Validate()
-	for _, want := range []string{"-gateway-service is required", "-image is required", "-local-cidrs is required", "-routed-namespaces is required", "-pod-cidr-ipv4 is required"} {
+	for _, want := range []string{"-gateway-service is required", "-image is required", "-routed-namespaces is required", "-pod-cidr-ipv4 is required"} {
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("defaults error = %v, want it to contain %q", err, want)
 		}
@@ -124,7 +124,6 @@ func TestGatewayErrors(t *testing.T) {
 		{"namespaces missing", []string{"-routed-namespaces="}, "-routed-namespaces is required"},
 		{"namespace invalid", []string{"-routed-namespaces=vpn,Bad_NS"}, "not a namespace name"},
 		{"namespace twice", []string{"-routed-namespaces=vpn,vpn"}, "twice"},
-		{"local cidrs missing", []string{"-local-cidrs="}, "-local-cidrs is required"},
 		{"dns kubernetes outside local cidrs in vpn mode", []string{"-dns-kubernetes=10.43.0.10,169.254.20.10"}, "cluster DNS address 169.254.20.10 is outside -local-cidrs"},
 		{"dns kubernetes v6 outside local cidrs in vpn mode", []string{"-dns-kubernetes=10.43.0.10,fd99::a"}, "cluster DNS address fd99::a is outside -local-cidrs"},
 		{"dns kubernetes missing", []string{"-dns-kubernetes="}, "-dns-kubernetes is required while"},
@@ -274,7 +273,7 @@ func TestGatewayReportsEveryError(t *testing.T) {
 	if err == nil {
 		t.Fatal("no error")
 	}
-	for _, want := range []string{"-exit", "-tunnel-driver", "-peer-traffic", "-nat", "-gateway-service is required", "-local-cidrs is required"} {
+	for _, want := range []string{"-exit", "-tunnel-driver", "-peer-traffic", "-nat", "-gateway-service is required"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error lacks %q:\n%v", want, err)
 		}
@@ -362,7 +361,6 @@ func TestClient(t *testing.T) {
 		want string
 	}{
 		"no gateway ips": {[]string{"-local-cidrs=10.0.0.0/8", "-pod-cidr-ipv4=10.42.0.0/16"}, "-gateway-ips is required"},
-		"no cidrs":       {[]string{"-gateway-ips=10.43.0.5", "-pod-cidr-ipv4=10.42.0.0/16"}, "-local-cidrs is required"},
 		"cidr syntax":    {extra("-local-cidrs=10.0.0.0"), "invalid prefix"},
 		"ip is a name":   {extra("-gateway-ips=gateway"), "invalid IP address"},
 		"family unknown": {extra("-families=ipv5"), "-families"},
@@ -373,6 +371,11 @@ func TestClient(t *testing.T) {
 		if err := parseClient(t, tt.args...).Validate(); err == nil || !strings.Contains(err.Error(), tt.want) {
 			t.Errorf("%s: error = %v, want it to contain %q", name, err, tt.want)
 		}
+	}
+	// Empty local CIDRs are valid.
+	r, err = parseClient(t, "-gateway-ips=10.43.0.5", "-wire-digest=0123456789abcdef", "-pod-cidr-ipv4=10.42.0.0/16").Resolve()
+	if err != nil || len(r.LocalCIDRs) != 0 {
+		t.Fatalf("empty local CIDRs: %+v, %v", r, err)
 	}
 	// The probe needs none of the other flags.
 	if err := parseClient(t, "-probe").Validate(); err != nil {

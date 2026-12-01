@@ -47,6 +47,14 @@ table inet podexit-client {
 		oifname "eth0" icmpv6 type { nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert } ip6 daddr @nd_dests accept
 		oifname "eth0" ip daddr @gateways4 udp dport @tunnel_ports accept
 	}
+	chain reply_mark {
+		type filter hook prerouting priority -150; policy accept;
+		iifname "eth0" ct state new ct mark set ct mark | 0x01000000
+	}
+	chain reply_route {
+		type route hook output priority -150; policy accept;
+		ct mark & 0x01000000 != 0 meta mark set meta mark | 0x01000000
+	}
 	chain input {
 		type filter hook input priority 0; policy accept;
 		iifname "eth0" ip saddr != @gateways4 udp dport @tunnel_ports drop

@@ -27,6 +27,10 @@ import (
 // 192 up are free for local use, and ip route shows the number.
 const ProtoPodexit netlink.RouteProtocol = 201
 
+// ReplyTable is the routing table of the client that holds the pod network routes
+// for the answers to connections arriving on the pod interface.
+const ReplyTable = 201
+
 const (
 	rtTableMain   = 254
 	rtnUnicast    = 1
@@ -68,6 +72,8 @@ type Route struct {
 	// connected is set for a listed route the kernel made for an address of the
 	// device.
 	connected bool
+	// table is the table of a route that is not in the main table, zero for main.
+	table int
 }
 
 func (r Route) isDefault() bool { return r.Dst.Bits() == 0 }
@@ -78,6 +84,11 @@ func (r Route) family() addr.Family { return addr.FamilyOf(r.Dst.Addr()) }
 // ignores the protocol and the metric.
 func (r Route) same(o Route) bool {
 	return r.Dst == o.Dst && r.Gw == o.Gw && r.LinkIndex == o.LinkIndex && r.MTU == o.MTU && r.OnLink == o.OnLink
+}
+
+// inTable returns a copy of the route for the table, without the listing state.
+func (r Route) inTable(table int) Route {
+	return Route{Dst: r.Dst, Gw: r.Gw, LinkIndex: r.LinkIndex, MTU: r.MTU, OnLink: r.OnLink, table: table}
 }
 
 // defaultPrefix returns the default route destination of family f.
@@ -91,11 +102,19 @@ func defaultPrefix(f addr.Family) netip.Prefix {
 // fromNetlink converts a listed route. It reports false for routes this package
 // never looks at: other types than unicast, and routes without an output device.
 func fromNetlink(nr netlink.Route) (Route, bool) {
-	if nr.Type != rtnUnicast || nr.Table != rtTableMain {
+	return fromNetlinkIn(nr, rtTableMain)
+}
+
+// fromNetlinkIn is fromNetlink for a route of the given table.
+func fromNetlinkIn(nr netlink.Route, table int) (Route, bool) {
+	if nr.Type != rtnUnicast || nr.Table != table {
 		return Route{}, false
 	}
 	raw := nr
 	r := Route{LinkIndex: nr.LinkIndex, MTU: nr.MTU, OnLink: nr.Flags&rtnhFOnlink != 0, raw: &raw}
+	if table != rtTableMain {
+		r.table = table
+	}
 	gwIP := nr.Gw
 	if nr.Dst == nil {
 		// The library leaves the destination of a default route empty on some
@@ -136,6 +155,9 @@ func (r Route) toNetlink() *netlink.Route {
 		MTU:       r.MTU,
 		Protocol:  ProtoPodexit,
 		Table:     rtTableMain,
+	}
+	if r.table != 0 {
+		nr.Table = r.table
 	}
 	if r.Gw.IsValid() {
 		nr.Gw = r.Gw.AsSlice()
