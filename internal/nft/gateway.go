@@ -32,8 +32,9 @@ const (
 	setTunnelSrc   = "tunnel_src" // + family digit: iifname . saddr pairs of the L3 drivers
 	setPeers       = "peers"
 	setTunnelPorts = "tunnel_ports"
-	setVXLANSrc    = "vxlan_src" // + family digit: outer saddr . inner saddr pairs
-	setLocal       = "local"     // + family digit
+	setVXLANSrc    = "vxlan_src"  // + family digit: outer saddr . inner saddr pairs
+	setLocal       = "local"      // + family digit
+	setOwnEgress   = "own_egress" // + family digit
 	setVPNEndpts   = "vpn_endpoints"
 	setVPNPorts    = "vpn_ports"
 	setPeerAllow   = "peer_allow" // + family digit: mark . daddr
@@ -107,12 +108,14 @@ type gateway struct {
 	l3    bool
 	sets  []Set
 	local map[addr.Family]bool
+	// ownEgress marks the families with an own egress set.
+	ownEgress map[addr.Family]bool
 }
 
 // RenderGateway turns a spec into the rule set of table inet podexit. It is pure
 // and fails on a spec that cannot be rendered.
 func RenderGateway(s GatewaySpec) (Ruleset, error) {
-	g := &gateway{s: s, pod: s.PodInterface, exit: s.ExitInterface, local: map[addr.Family]bool{}}
+	g := &gateway{s: s, pod: s.PodInterface, exit: s.ExitInterface, local: map[addr.Family]bool{}, ownEgress: map[addr.Family]bool{}}
 	if g.pod == "" {
 		g.pod = DefaultPodInterface
 	}
@@ -278,6 +281,18 @@ func (g *gateway) buildSets() error {
 		}
 	}
 	if g.vpn {
+		for _, f := range addr.Families {
+			var ps []netip.Prefix
+			for _, p := range g.s.OwnEgress {
+				if addr.FamilyOf(p.Addr()) == f {
+					ps = append(ps, p)
+				}
+			}
+			if len(ps) > 0 {
+				g.sets = append(g.sets, intervalSet(setOwnEgress+famDigit(f), keyType(f), ps))
+				g.ownEgress[f] = true
+			}
+		}
 		if err := g.vpnSets(); err != nil {
 			return err
 		}
@@ -590,6 +605,9 @@ func (g *gateway) output() Chain {
 		for _, f := range addr.Families {
 			if g.local[f] {
 				c.Rules = append(c.Rules, rule(Is(OIfName, g.pod), In(setLocal+famDigit(f), daddr(f)), Accept))
+			}
+			if g.ownEgress[f] {
+				c.Rules = append(c.Rules, rule(Is(OIfName, g.pod), In(setOwnEgress+famDigit(f), daddr(f)), Accept))
 			}
 		}
 	}

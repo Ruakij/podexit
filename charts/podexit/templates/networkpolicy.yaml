@@ -1,6 +1,5 @@
 {{- if .Values.networkPolicy.enabled }}
-{{- /* ipBlock rules match the endpoint of the API server, so without apiServerCIDRs it is local. */ -}}
-{{- $apiServer := default .Values.cluster.localCIDRs .Values.cluster.apiServerCIDRs }}
+{{- $apiServer := include "podexit.apiServerCIDRs" . | fromJsonArray }}
 {{- /*
 The routed pods: one policy per routed namespace from networkPolicy.clients.
 */ -}}

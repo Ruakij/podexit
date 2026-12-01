@@ -124,8 +124,7 @@ func TestGatewayErrors(t *testing.T) {
 		{"namespaces missing", []string{"-routed-namespaces="}, "-routed-namespaces is required"},
 		{"namespace invalid", []string{"-routed-namespaces=vpn,Bad_NS"}, "not a namespace name"},
 		{"namespace twice", []string{"-routed-namespaces=vpn,vpn"}, "twice"},
-		{"dns kubernetes outside local cidrs in vpn mode", []string{"-dns-kubernetes=10.43.0.10,169.254.20.10"}, "cluster DNS address 169.254.20.10 is outside -local-cidrs"},
-		{"dns kubernetes v6 outside local cidrs in vpn mode", []string{"-dns-kubernetes=10.43.0.10,fd99::a"}, "cluster DNS address fd99::a is outside -local-cidrs"},
+		{"api server cidrs syntax", []string{"-api-server-cidrs=10.43.0.1"}, "-api-server-cidrs: invalid prefix"},
 		{"dns kubernetes missing", []string{"-dns-kubernetes="}, "-dns-kubernetes is required while"},
 		// prefix syntax
 		{"tunnel v4 syntax", []string{"-tunnel-ipv4=198.18.0.0"}, `-tunnel-ipv4: invalid prefix "198.18.0.0"`},

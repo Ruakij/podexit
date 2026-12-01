@@ -91,6 +91,9 @@ spec:
             - -dns-upstream={{ . }}
             {{- end }}
             - -dns-zone={{ .Values.dns.zone }}
+            {{- with .Values.cluster.apiServerCIDRs }}
+            - -api-server-cidrs={{ join "," . }}
+            {{- end }}
             - -pod-cidr-ipv6={{ .Values.cluster.podCIDRIPv6 }}
             - -service-cidr={{ join "," .Values.cluster.serviceCIDRs }}
             - -peer-traffic={{ .Values.peerTraffic }}

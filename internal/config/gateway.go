@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
-	"slices"
 	"strings"
 
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -70,6 +69,11 @@ type Gateway struct {
 	PodCIDRIPv6  string
 	ServiceCIDRs List
 
+	// APIServerCIDRs are the addresses of the API server the gateway may reach over
+	// the pod interface in vpn mode. When empty, the gateway reads the ClusterIP of
+	// default/kubernetes and its endpoints at startup instead.
+	APIServerCIDRs List
+
 	// Kubeconfig is the client configuration of the API server, the in-cluster one if empty.
 	Kubeconfig   string
 	HealthListen string
@@ -100,6 +104,7 @@ func (g *Gateway) Register(fs *flag.FlagSet) {
 	fs.StringVar(&g.PodCIDRIPv6, "pod-cidr-ipv6", "", "cluster pod CIDR of IPv6, its reverse names are answered by -dns-kubernetes; optional")
 	fs.Var(&g.ServiceCIDRs, "service-cidr", "comma separated service CIDRs, their reverse names are answered by -dns-kubernetes; optional")
 
+	fs.Var(&g.APIServerCIDRs, "api-server-cidrs", "comma separated CIDRs of the API server that the gateway reaches over the pod network in vpn mode, read from default/kubernetes at startup if empty")
 	fs.StringVar(&g.Kubeconfig, "kubeconfig", "", "kubeconfig file for the API server, the in-cluster configuration if empty")
 	fs.StringVar(&g.HealthListen, "health-listen", DefaultHealthListen, "address to serve the plain HTTP /healthz and /readyz probes on")
 }
@@ -127,7 +132,9 @@ type ResolvedGateway struct {
 	ResolvedClientArgs
 
 	DNSKubernetes []netip.Addr
-	Namespaces    []string
+	// APIServerCIDRs is the parsed -api-server-cidrs.
+	APIServerCIDRs []netip.Prefix
+	Namespaces     []string
 
 	Exit string
 	// VPNInterface is the exit interface in vpn mode, empty in direct mode.
@@ -163,6 +170,7 @@ func (g Gateway) Resolve() (*ResolvedGateway, error) {
 	r := &ResolvedGateway{Flags: g}
 	r.ResolvedClientArgs = g.resolve(&errs)
 	r.DNSKubernetes = g.resolveKubernetesDNS(&errs)
+	r.APIServerCIDRs = parsePrefixes("api-server-cidrs", g.APIServerCIDRs, &errs)
 
 	switch g.Exit {
 	case ExitVPN, ExitDirect:
@@ -296,16 +304,6 @@ func (g Gateway) resolveDNS(r *ResolvedGateway, errs *errList) {
 	zone := strings.Trim(g.DNSZone, ".")
 	if msgs := validation.IsDNS1123Subdomain(zone); len(msgs) > 0 {
 		errs.addf("-dns-zone %q is not a domain: %s", g.DNSZone, strings.Join(msgs, ", "))
-	}
-
-	// In vpn mode an address outside -local-cidrs goes into the VPN, so the cluster DNS
-	// (kube-dns, or NodeLocal DNSCache on 169.254.20.10) must be local.
-	if g.Exit == ExitVPN {
-		for _, d := range r.DNSKubernetes {
-			if !slices.ContainsFunc(r.LocalCIDRs, func(l netip.Prefix) bool { return l.Contains(d) }) {
-				errs.addf("the cluster DNS address %s is outside -local-cidrs, so its queries would enter the VPN: add it to cluster.localCIDRs", d)
-			}
-		}
 	}
 
 	up := g.DNSUpstream

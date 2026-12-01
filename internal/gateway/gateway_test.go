@@ -420,6 +420,79 @@ func TestRouteConfig(t *testing.T) {
 	}
 }
 
+func pfx(ss ...string) []netip.Prefix {
+	var out []netip.Prefix
+	for _, s := range ss {
+		out = append(out, netip.MustParsePrefix(s))
+	}
+	return out
+}
+
+func TestOwnEgressIsDerived(t *testing.T) {
+	// The local CIDRs of the test configuration do not contain the discovered addresses.
+	cfg := testConfig(t, "-dns-kubernetes=169.254.20.10,fd99::a")
+	r := newRig(t, cfg)
+	r.a.apiAddrs = []netip.Addr{netip.MustParseAddr("10.43.0.1")}
+	r.a.deps.DiscoverAPIServers = func(context.Context) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("10.43.0.1"), netip.MustParseAddr("192.168.1.10")}, nil
+	}
+	if err := r.a.discoverAPIServers(r.ctx); err != nil {
+		t.Fatal(err)
+	}
+	want := pfx("169.254.20.10/32", "fd99::a/128", "10.43.0.1/32", "192.168.1.10/32")
+	if got := r.a.ownEgress(); !slices.Equal(got, want) {
+		t.Errorf("ownEgress = %v, want %v", got, want)
+	}
+	r.reconcile(t)
+	if got := r.fw.last(t).OwnEgress; !slices.Equal(got, want) {
+		t.Errorf("table own egress = %v, want %v", got, want)
+	}
+	if rc := r.rt.cfgs[len(r.rt.cfgs)-1]; !slices.Equal(rc.EgressCIDRs, want) {
+		t.Errorf("route egress = %v, want %v", rc.EgressCIDRs, want)
+	}
+}
+
+func TestOwnEgressWithAPIServerCIDRs(t *testing.T) {
+	cfg := testConfig(t, "-api-server-cidrs=192.168.1.0/24")
+	r := newRig(t, cfg)
+	r.a.apiAddrs = []netip.Addr{netip.MustParseAddr("10.43.0.1")}
+	r.a.deps.DiscoverAPIServers = func(context.Context) ([]netip.Addr, error) {
+		t.Error("the API server is named, nothing is read")
+		return nil, nil
+	}
+	if err := r.a.discoverAPIServers(r.ctx); err != nil {
+		t.Fatal(err)
+	}
+	want := pfx("192.168.1.0/24", "10.43.0.10/32", "10.43.0.1/32")
+	if got := r.a.ownEgress(); !slices.Equal(got, want) {
+		t.Errorf("ownEgress = %v, want %v", got, want)
+	}
+}
+
+func TestOwnEgressDirectMode(t *testing.T) {
+	cfg := testConfig(t, "-exit=direct", "-vpn-interface=", "-vpn-endpoints=", "-vpn-ports=")
+	r := newRig(t, cfg)
+	r.a.apiAddrs = []netip.Addr{netip.MustParseAddr("10.43.0.1")}
+	if got := r.a.ownEgress(); got != nil {
+		t.Errorf("direct mode own egress = %v, want none", got)
+	}
+}
+
+func TestDiscoveryFailureStopsTheStart(t *testing.T) {
+	cfg := testConfig(t)
+	r := newRig(t, cfg)
+	calls := 0
+	r.a.opts.Retry = time.Millisecond
+	r.a.deps.DiscoverAPIServers = func(context.Context) ([]netip.Addr, error) {
+		calls++
+		return nil, errors.New("forbidden")
+	}
+	err := r.a.discoverAPIServers(r.ctx)
+	if err == nil || !strings.Contains(err.Error(), "cluster.apiServerCIDRs") || calls != apiDiscoveryAttempts {
+		t.Errorf("err = %v after %d reads, want the hint after %d", err, calls, apiDiscoveryAttempts)
+	}
+}
+
 func TestPeerTrafficPairs(t *testing.T) {
 	cfg := testConfig(t, "-peer-traffic=namespace")
 	r := newRig(t, cfg,

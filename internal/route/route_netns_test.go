@@ -467,6 +467,18 @@ func TestReconcileGateway(t *testing.T) {
 		t.Error("public address routes via eth0 despite the rule")
 	}
 
+	// An egress CIDR is routed like a local one, and leaves with its entry.
+	cfg.EgressCIDRs = cidrs("169.254.20.10/32")
+	e.must(e.r.ReconcileGateway(cfg))
+	if r := e.routes()["169.254.20.10/32"]; gwOf(r) != "10.42.0.1" {
+		t.Errorf("egress route = %+v", r)
+	}
+	cfg.EgressCIDRs = nil
+	e.must(e.r.ReconcileGateway(cfg))
+	if _, ok := e.routes()["169.254.20.10/32"]; ok {
+		t.Error("route of a removed egress CIDR survived")
+	}
+
 	// Dropping a CIDR removes its route, and the pod default route is the
 	// discovery source on every run even with Suppress off.
 	cfg.LocalCIDRs, cfg.Suppress = local[:1], false

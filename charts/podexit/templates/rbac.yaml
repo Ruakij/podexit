@@ -13,7 +13,53 @@ certificate, which the chart creates, and the caBundle of its MutatingWebhookCon
 get and update are limited to that Secret by name, and a Role of the release namespace
 grants them. The MutatingWebhookConfiguration is cluster-scoped, so get and patch on that
 one object by name are the only ClusterRole of the chart.
+The gateway in vpn mode reads the addresses of the API server at startup, unless
+cluster.apiServerCIDRs names them: get on the Service kubernetes and on the EndpointSlice
+kubernetes of the namespace default, limited to these two objects by name.
 */ -}}
+{{- if and (eq (include "podexit.exitMode" .) "vpn") (not .Values.cluster.apiServerCIDRs) }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "podexit.gatewayName" . }}-apiserver
+  namespace: default
+  labels:
+    {{- include "podexit.labels" . | nindent 4 }}
+  {{- with (include "podexit.annotations" (list .)) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+rules:
+  - apiGroups: [""]
+    resources: [services]
+    resourceNames: [kubernetes]
+    verbs: [get]
+  - apiGroups: [discovery.k8s.io]
+    resources: [endpointslices]
+    resourceNames: [kubernetes]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "podexit.gatewayName" . }}-apiserver
+  namespace: default
+  labels:
+    {{- include "podexit.labels" . | nindent 4 }}
+  {{- with (include "podexit.annotations" (list .)) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "podexit.gatewayName" . }}-apiserver
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "podexit.gatewayName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}
 {{- range $ns := .Values.routedNamespaces }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1

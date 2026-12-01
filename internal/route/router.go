@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"syscall"
 
 	"github.com/vishvananda/netlink"
@@ -192,6 +193,9 @@ type GatewayConfig struct {
 	// LocalCIDRs are routed via the pod network gateway of Device, so they never
 	// enter the VPN.
 	LocalCIDRs []netip.Prefix
+	// EgressCIDRs are routed like LocalCIDRs. They are what the gateway itself needs
+	// over the pod network, the API server and the cluster DNS.
+	EgressCIDRs []netip.Prefix
 	// Suppress installs the policy rule that consults the main table first and
 	// ignores its default routes (ip rule add lookup main suppress_prefixlength 0),
 	// so the routes of the local CIDRs win and everything else falls through to
@@ -217,7 +221,13 @@ func (r *Router) ReconcileGateway(cfg GatewayConfig) error {
 	if err != nil {
 		return err
 	}
-	wanted, err := r.cidrWanted(link, existing, cfg.LocalCIDRs)
+	cidrs := slices.Clone(cfg.LocalCIDRs)
+	for _, p := range cfg.EgressCIDRs {
+		if !slices.Contains(cidrs, p) {
+			cidrs = append(cidrs, p)
+		}
+	}
+	wanted, err := r.cidrWanted(link, existing, cidrs)
 	if err != nil {
 		return err
 	}

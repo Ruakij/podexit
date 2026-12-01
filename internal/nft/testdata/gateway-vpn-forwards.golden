@@ -50,6 +50,21 @@ table inet podexit {
 			fd00::/8
 		}
 	}
+	set own_egress4 {
+		type ipv4_addr
+		flags interval
+		elements = {
+			169.254.20.10/32,
+			192.168.1.10/32
+		}
+	}
+	set own_egress6 {
+		type ipv6_addr
+		flags interval
+		elements = {
+			fd12::53/128
+		}
+	}
 	set vpn_endpoints4 {
 		type ipv4_addr
 		elements = {
@@ -121,7 +136,9 @@ table inet podexit {
 		oifname "eth0" ip6 daddr @vpn_endpoints6 udp dport @vpn_ports accept
 		oifname "eth0" ip6 daddr @vpn_endpoints6 tcp dport @vpn_ports accept
 		oifname "eth0" ip daddr @local4 accept
+		oifname "eth0" ip daddr @own_egress4 accept
 		oifname "eth0" ip6 daddr @local6 accept
+		oifname "eth0" ip6 daddr @own_egress6 accept
 		oifname "tun0" accept
 		oifname @tunnel_ifs accept
 	}

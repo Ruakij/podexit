@@ -94,9 +94,13 @@ type Deps struct {
 	// VXLANDevice is the one gateway device of the vxlan driver, empty for the
 	// others. The firewall matches the tunnel traffic by it.
 	VXLANDevice string
-	// APIServers are the addresses of the API server, which must route via the pod
-	// network device in vpn mode.
+	// APIServers are the addresses of the API server host, which must route via the
+	// pod network device in vpn mode.
 	APIServers []netip.Addr
+	// DiscoverAPIServers reads the other addresses of the API server, the ClusterIPs
+	// of default/kubernetes and its endpoints. It runs once before the table is
+	// loaded and must not share a connection with Clientset.
+	DiscoverAPIServers func(context.Context) ([]netip.Addr, error)
 	// Close releases the handles of the parts above. It runs once the agent has
 	// stopped.
 	Close func()
@@ -174,6 +178,11 @@ type Agent struct {
 	deps Deps
 	opts Options
 
+	// apiAddrs are the addresses of the API server the gateway may reach over the
+	// pod network: the host of the client configuration, plus what discovery found
+	// at startup. Nothing writes it after start returned.
+	apiAddrs []netip.Addr
+
 	// configDigest and wireDigest are what the control server publishes: the shared
 	// configuration with the version, and what clients must agree on to exchange
 	// traffic.
@@ -238,6 +247,7 @@ func newAgent(cfg *config.ResolvedGateway, deps Deps, opts Options) (*Agent, err
 	opts = opts.withDefaults()
 	a := &Agent{
 		cfg: cfg, deps: deps, opts: opts,
+		apiAddrs:     slices.Clone(deps.APIServers),
 		configDigest: cfg.Flags.Digest(cfg.Version),
 		wireDigest:   cfg.Flags.WireDigest(),
 		dir:          &directory{},
@@ -272,6 +282,9 @@ func (a *Agent) start(ctx context.Context, wg *sync.WaitGroup) error {
 	cfg := a.cfg
 	if err := a.deps.Tunnel.Check(cfg.Tunnel); err != nil {
 		return fmt.Errorf("tunnel driver %s: %w", cfg.Flags.TunnelDriver, err)
+	}
+	if err := a.discoverAPIServers(ctx); err != nil {
+		return err
 	}
 	if err := a.applyBase(); err != nil {
 		return err
@@ -366,6 +379,45 @@ func (a *Agent) applyBase() error {
 	return nil
 }
 
+// apiDiscoveryAttempts bounds the reads of discoverAPIServers.
+const apiDiscoveryAttempts = 12
+
+// discoverAPIServers adds the addresses of default/kubernetes to the API server
+// addresses in vpn mode, unless -api-server-cidrs names them. It runs before the
+// table is loaded, because the endpoints are not known to the table yet and a
+// CNI with a socket level load balancer shows them to it instead of the ClusterIP.
+// The reads use their own connection (Deps.DiscoverAPIServers), so the informer
+// opens its connection under the table. The endpoints are read once, a change of
+// the control plane addresses needs a restart.
+func (a *Agent) discoverAPIServers(ctx context.Context) error {
+	if a.cfg.Exit != config.ExitVPN || len(a.cfg.APIServerCIDRs) > 0 || a.deps.DiscoverAPIServers == nil {
+		return nil
+	}
+	var found []netip.Addr
+	var err error
+	for i := 0; i < apiDiscoveryAttempts; i++ {
+		if found, err = a.deps.DiscoverAPIServers(ctx); err == nil {
+			break
+		}
+		klog.ErrorS(err, "reading the API server addresses failed", "attempt", i+1)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(a.opts.Retry):
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("find the API server addresses, set cluster.apiServerCIDRs or let the gateway read default/kubernetes: %w", err)
+	}
+	for _, ip := range found {
+		if !slices.Contains(a.apiAddrs, ip) {
+			a.apiAddrs = append(a.apiAddrs, ip)
+		}
+	}
+	klog.InfoS("API server addresses reached over the pod network", "addresses", a.apiAddrs)
+	return nil
+}
+
 // preflight refuses to start when the routing cannot work: the local CIDRs must
 // carry the cluster traffic over the pod network device, the API server above all.
 // In vpn mode the VPN client owns the default route, so a CIDR missing from the
@@ -377,9 +429,9 @@ func (a *Agent) preflight() error {
 	if a.cfg.Exit != config.ExitVPN {
 		return nil
 	}
-	for _, ip := range a.deps.APIServers {
+	for _, ip := range a.apiAddrs {
 		if err := a.deps.Router.CheckRoutesVia(nft.DefaultPodInterface, ip); err != nil {
-			return fmt.Errorf("the API server %s does not route via %s, add its range to -local-cidrs: %w", ip, nft.DefaultPodInterface, err)
+			return fmt.Errorf("the API server %s does not route via %s: %w", ip, nft.DefaultPodInterface, err)
 		}
 	}
 	return nil
@@ -387,11 +439,36 @@ func (a *Agent) preflight() error {
 
 func (a *Agent) routeConfig() route.GatewayConfig {
 	return route.GatewayConfig{
-		Device:     nft.DefaultPodInterface,
-		LocalCIDRs: a.cfg.LocalCIDRs,
-		Suppress:   a.cfg.Exit == config.ExitVPN,
-		Families:   a.cfg.Addr.Active(),
+		Device:      nft.DefaultPodInterface,
+		LocalCIDRs:  a.cfg.LocalCIDRs,
+		EgressCIDRs: a.ownEgress(),
+		Suppress:    a.cfg.Exit == config.ExitVPN,
+		Families:    a.cfg.Addr.Active(),
 	}
+}
+
+// ownEgress are the destinations the gateway process reaches over the pod network
+// itself in vpn mode, where the VPN owns the default route: the cluster DNS and the
+// API server. -local-cidrs does not have to list them. In direct mode the pod
+// network is the exit, so there is nothing to add.
+func (a *Agent) ownEgress() []netip.Prefix {
+	if a.cfg.Exit != config.ExitVPN {
+		return nil
+	}
+	out := slices.Clone(a.cfg.APIServerCIDRs)
+	add := func(ip netip.Addr) {
+		p := netip.PrefixFrom(ip, ip.BitLen())
+		if !slices.Contains(out, p) {
+			out = append(out, p)
+		}
+	}
+	for _, ip := range a.cfg.DNSKubernetes {
+		add(ip)
+	}
+	for _, ip := range a.apiAddrs {
+		add(ip)
+	}
+	return out
 }
 
 // loop reconciles until ctx ends: on pod changes, exit changes, the periodic tick
@@ -821,6 +898,7 @@ func (a *Agent) spec(carried, avail []addr.Family, _ *Table, peers []*Peer, forw
 	s := nft.GatewaySpec{
 		Exit:          cfg.Exit,
 		LocalCIDRs:    cfg.LocalCIDRs,
+		OwnEgress:     a.ownEgress(),
 		Driver:        cfg.Flags.TunnelDriver,
 		OuterFamily:   cfg.OuterFamily,
 		TunnelPorts:   a.deps.Tunnel.Ports(),

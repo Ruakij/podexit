@@ -100,6 +100,20 @@ overwritten.
 {{- toJson (list $svc (printf "%s.%s" $svc $ns) (printf "%s.%s.svc" $svc $ns) (printf "%s.%s.svc.%s" $svc $ns .Values.cluster.domain)) -}}
 {{- end -}}
 
+{{- /*
+The networks the built-in NetworkPolicies allow on the API server ports, as a JSON list:
+cluster.apiServerCIDRs, else the private ranges and cluster.localCIDRs. An ipBlock rule
+matches the endpoint of the API server, which lies in the node network, so the fallback
+covers a private node network without a value.
+*/ -}}
+{{- define "podexit.apiServerCIDRs" -}}
+{{- if .Values.cluster.apiServerCIDRs -}}
+{{- toJson .Values.cluster.apiServerCIDRs -}}
+{{- else -}}
+{{- toJson (uniq (concat (list "10.0.0.0/8" "172.16.0.0/12" "192.168.0.0/16" "fc00::/7") .Values.cluster.localCIDRs)) -}}
+{{- end -}}
+{{- end -}}
+
 {{- /* "true" while the controller pods need the API: it keeps the certificate or evicts. */ -}}
 {{- define "podexit.controllerAPI" -}}
 {{- or .Values.evict.enabled (not .Values.tls.existingSecret) -}}

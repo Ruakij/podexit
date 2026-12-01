@@ -35,8 +35,13 @@ type GatewaySpec struct {
 	// VPN in vpn mode. Both empty blocks all egress outside the VPN.
 	VPNEndpoints []netip.Addr
 	VPNPorts     []uint16
-	// LocalCIDRs are reached over the pod interface instead of the exit.
+	// LocalCIDRs are reached over the pod interface instead of the exit. The routed
+	// pods may reach them, and the gateway itself.
 	LocalCIDRs []netip.Prefix
+	// OwnEgress are the destinations the gateway process itself reaches over the pod
+	// interface in vpn mode, the cluster DNS and the API server. The routed pods do
+	// not reach them through the tunnel, unlike LocalCIDRs.
+	OwnEgress []netip.Prefix
 
 	// Driver is the tunnel driver name.
 	Driver string

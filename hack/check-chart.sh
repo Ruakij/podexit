@@ -256,8 +256,9 @@ if helm template ci "$chart" -n "$release_ns" >/dev/null 2>&1; then
 fi
 
 # The built-in gateway and controller policies allow the API server on TCP 443 and 6443:
-# to cluster.apiServerCIDRs, and to cluster.localCIDRs while that is empty. The controller
-# rule is absent while it needs no API (evict off, tls.existingSecret set).
+# to cluster.apiServerCIDRs, and to the private ranges and cluster.localCIDRs while that is
+# empty. The controller rule is absent while it needs no API (evict off,
+# tls.existingSecret set).
 api_blocks() {
 	# prints the ipBlock cidrs of the egress rule with port 6443 of the policy named $2
 	printf '%s\n' "$1" | awk -v RS='---' -v name="$2" '/\nkind: NetworkPolicy\n/ && index($0, "name: " name "\n") {
@@ -275,15 +276,15 @@ for pol in ci-podexit-gateway ci-podexit-controller; do
 		echo "$pol: the API server egress does not follow cluster.apiServerCIDRs" >&2
 		fail=1
 	fi
-	# fou-vpn lists its own localCIDRs, ipip takes the default ones
+	# fou-vpn lists its own localCIDRs, ipip has none
 	none=$(helm template ci "$chart" -n "$release_ns" -f "$chart/ci/fou-vpn-values.yaml" --set cluster.apiServerCIDRs=null)
-	if [ "$(api_blocks "$none" "$pol")" != "10.0.0.0/8,192.168.0.0/16,100.64.0.0/10,fd42::/55,fd43::/108" ]; then
-		echo "$pol: the API server egress is not cluster.localCIDRs without cluster.apiServerCIDRs" >&2
+	if [ "$(api_blocks "$none" "$pol")" != "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7,100.64.0.0/10,fd42::/55,fd43::/108" ]; then
+		echo "$pol: the API server egress is not the private ranges and cluster.localCIDRs without cluster.apiServerCIDRs" >&2
 		fail=1
 	fi
 	none=$(helm template ci "$chart" -n "$release_ns" -f "$chart/ci/ipip-values.yaml" --set cluster.apiServerCIDRs=null)
 	if [ "$(api_blocks "$none" "$pol")" != "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7" ]; then
-		echo "$pol: the API server egress is not the default cluster.localCIDRs without cluster.apiServerCIDRs" >&2
+		echo "$pol: the API server egress is not the private ranges without cluster.apiServerCIDRs" >&2
 		fail=1
 	fi
 done
@@ -293,6 +294,24 @@ if [ -n "$(api_blocks "$(helm template ci "$chart" -n "$release_ns" -f "$chart/c
 fi
 if ! helm template ci "$chart" -n "$release_ns" -f "$chart/ci/fou-vpn-values.yaml" --set cluster.apiServerCIDRs=null --set networkPolicy.enabled=false >/dev/null 2>&1; then
 	echo "the chart needs the API server CIDRs while the NetworkPolicy is off" >&2
+	fail=1
+fi
+
+# The gateway reads default/kubernetes in vpn mode while cluster.apiServerCIDRs is empty:
+# a Role for these two objects in the namespace default, and the flag only otherwise.
+role_count() { printf '%s\n' "$1" | grep -c -- '-apiserver$'; }
+vpn=$(helm template ci "$chart" -n "$release_ns" -f "$chart/ci/fou-vpn-values.yaml" --set cluster.apiServerCIDRs=null)
+if [ "$(role_count "$vpn")" != 3 ] || printf '%s\n' "$vpn" | grep -q -- '-api-server-cidrs'; then
+	echo "the vpn gateway without cluster.apiServerCIDRs has no Role for default/kubernetes" >&2
+	fail=1
+fi
+vpn=$(helm template ci "$chart" -n "$release_ns" -f "$chart/ci/fou-vpn-values.yaml")
+if [ "$(role_count "$vpn")" != 0 ] || ! printf '%s\n' "$vpn" | grep -q -- '- -api-server-cidrs=100.64.0.0/10$'; then
+	echo "cluster.apiServerCIDRs does not replace the Role and render -api-server-cidrs" >&2
+	fail=1
+fi
+if [ "$(role_count "$(helm template ci "$chart" -n "$release_ns" -f "$chart/ci/gue-direct-values.yaml")")" != 0 ]; then
+	echo "the direct gateway has a Role for default/kubernetes" >&2
 	fail=1
 fi
 
