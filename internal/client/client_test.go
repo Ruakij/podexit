@@ -230,6 +230,8 @@ func testConfig() *config.ResolvedClient {
 		ResolvedClientArgs: config.ResolvedClientArgs{
 			LocalCIDRs:  []netip.Prefix{netip.MustParsePrefix("10.42.0.0/16"), netip.MustParsePrefix("fd42::/48")},
 			Addr:        a,
+			PodCIDRIPv4: netip.MustParsePrefix("10.42.0.0/16"),
+			PodCIDRIPv6: netip.MustParsePrefix("fd42::/56"),
 			OuterFamily: addr.IPv4,
 			Tunnel: tunnel.Config{
 				OuterFamily: tunnel.IPv4, Families: []tunnel.Family{tunnel.IPv4, tunnel.IPv6},
@@ -722,14 +724,19 @@ func TestOtherFamilyOutsideTheCIDRsIsIgnored(t *testing.T) {
 	}
 }
 
-// Gateway IPs of the outer family that are loopback or link-local, and more than one
-// per family, never reach the lock.
+// Gateway IPs of the outer family outside the pod CIDR or of a special kind, and more
+// than one per family, never reach the lock.
 func TestUnboundedGatewayIPsAreRefused(t *testing.T) {
 	loopback := netip.MustParseAddr("127.0.0.1")
 	linkLocal := netip.MustParseAddr("169.254.1.1")
 	for name, ips := range map[string][]netip.Addr{
 		"loopback":                {loopback},
 		"link-local":              {linkLocal},
+		"outside the pod CIDR":    {netip.MustParseAddr("192.168.1.1")},
+		"a service IP":            {clusterIP},
+		"unspecified":             {netip.IPv4Unspecified()},
+		"multicast":               {netip.MustParseAddr("224.0.0.1")},
+		"broadcast":               {netip.MustParseAddr("255.255.255.255")},
 		"outer one loopback":      {loopback, gwPod6},
 		"one inside, one outside": {gwPod1, linkLocal},
 		"two of one family":       {gwPod1, gwPod2},

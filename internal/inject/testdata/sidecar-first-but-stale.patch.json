@@ -8,6 +8,7 @@
       "args": [
         "client",
         "-pod-cidr-ipv4=10.42.0.0/16",
+        "-pod-cidr-ipv6=",
         "-tunnel-ipv4=198.18.0.0/15",
         "-tunnel-ipv6=fd00:172:16::/64",
         "-local-cidrs=10.0.0.0/8,fd42::/55",
@@ -101,7 +102,7 @@
     "path": "/metadata/annotations",
     "value": {
       "podexit.ruakij.github.io/admitted": "e3b0c44298fc1c149afbf4c8996fb924",
-      "podexit.ruakij.github.io/injected": "89d7c751e3cbe296"
+      "podexit.ruakij.github.io/injected": "8adc531fa1587090"
     }
   }
 ]

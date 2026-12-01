@@ -439,7 +439,8 @@ func TestOwnEgressIsDerived(t *testing.T) {
 	if err := r.a.discoverAPIServers(r.ctx); err != nil {
 		t.Fatal(err)
 	}
-	want := pfx("169.254.20.10/32", "fd99::a/128", "10.43.0.1/32", "192.168.1.10/32")
+	// The pod CIDR is the peer network of the tunnel and the home of the DNS pods.
+	want := pfx("10.42.0.0/16", "169.254.20.10/32", "fd99::a/128", "10.43.0.1/32", "192.168.1.10/32")
 	if got := r.a.ownEgress(); !slices.Equal(got, want) {
 		t.Errorf("ownEgress = %v, want %v", got, want)
 	}
@@ -463,9 +464,39 @@ func TestOwnEgressWithAPIServerCIDRs(t *testing.T) {
 	if err := r.a.discoverAPIServers(r.ctx); err != nil {
 		t.Fatal(err)
 	}
-	want := pfx("192.168.1.0/24", "10.43.0.10/32", "10.43.0.1/32")
+	want := pfx("192.168.1.0/24", "10.42.0.0/16", "10.43.0.10/32", "10.43.0.1/32")
 	if got := r.a.ownEgress(); !slices.Equal(got, want) {
 		t.Errorf("ownEgress = %v, want %v", got, want)
+	}
+}
+
+func TestOwnEgressHasBothPodCIDRs(t *testing.T) {
+	cfg := testConfig(t, "-pod-cidr-ipv6=fd42::/56", "-dns-kubernetes=10.43.0.10")
+	r := newRig(t, cfg)
+	got := r.a.ownEgress()
+	for _, want := range pfx("10.42.0.0/16", "fd42::/56") {
+		if !slices.Contains(got, want) {
+			t.Errorf("own egress %v misses the pod CIDR %s", got, want)
+		}
+	}
+}
+
+func TestReplyMarkIsVPNOnly(t *testing.T) {
+	r := newRig(t, testConfig(t))
+	r.reconcile(t)
+	if got := r.fw.last(t).ReplyMark; got != nft.ReplyMark {
+		t.Errorf("vpn table reply mark = %#x, want %#x", got, nft.ReplyMark)
+	}
+	if rc := r.rt.cfgs[len(r.rt.cfgs)-1]; rc.ReplyMark != nft.ReplyMark {
+		t.Errorf("vpn route reply mark = %#x, want %#x", rc.ReplyMark, nft.ReplyMark)
+	}
+	d := newRig(t, testConfig(t, "-exit=direct", "-vpn-interface=", "-vpn-endpoints=", "-vpn-ports="))
+	d.reconcile(t)
+	if got := d.fw.last(t).ReplyMark; got != 0 {
+		t.Errorf("direct table reply mark = %#x, want none", got)
+	}
+	if rc := d.rt.cfgs[len(d.rt.cfgs)-1]; rc.ReplyMark != 0 {
+		t.Errorf("direct route reply mark = %#x, want none", rc.ReplyMark)
 	}
 }
 

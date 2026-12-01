@@ -73,6 +73,14 @@ table inet podexit {
 			51820
 		}
 	}
+	chain reply_mark {
+		type filter hook prerouting priority -150; policy accept;
+		iifname "eth0" ct state new ct mark set ct mark | 0x01000000
+	}
+	chain reply_route {
+		type route hook output priority -150; policy accept;
+		ct mark & 0x01000000 != 0 meta mark set meta mark | 0x01000000
+	}
 	chain prerouting {
 		type nat hook prerouting priority -100;
 		iifname @tunnel_ifs ip daddr 198.19.0.1 udp dport 53 dnat ip to :5353

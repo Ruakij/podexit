@@ -125,7 +125,7 @@ for f in "$chart"/ci/*-values.yaml; do
 		fail=1
 	fi
 	# The gateway and the controller get the same shared flags.
-	shared='^ +- -(gateway-service|image|local-cidrs|pod-cidr-ipv4|tunnel-[a-z0-9-]+|fou-port-ipv[46]|gue-port|vxlan-[a-z]+|routed-namespaces|v)='
+	shared='^ +- -(gateway-service|image|local-cidrs|pod-cidr-ipv[46]|tunnel-[a-z0-9-]+|fou-port-ipv[46]|gue-port|vxlan-[a-z]+|routed-namespaces|v)='
 	g=$(awk -v RS='---' '/kind: Deployment/ && /- gateway\n/' "$out" | grep -E -- "$shared" | sort)
 	c=$(awk -v RS='---' '/kind: Deployment/ && /- controller\n/' "$out" | grep -E -- "$shared" | sort)
 	if [ -z "$g" ] || [ "$g" != "$c" ]; then

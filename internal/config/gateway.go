@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -64,9 +65,8 @@ type Gateway struct {
 	VPNPorts     List
 	ForwardAllow RepeatedList
 
-	// PodCIDRIPv6 and ServiceCIDRs only select the reverse DNS names that the
-	// Kubernetes DNS servers answer. The pod CIDR of IPv4 is -pod-cidr-ipv4.
-	PodCIDRIPv6  string
+	// ServiceCIDRs and the pod CIDRs select the reverse DNS names that the Kubernetes
+	// DNS servers answer.
 	ServiceCIDRs List
 
 	// APIServerCIDRs are the addresses of the API server the gateway may reach over
@@ -101,7 +101,6 @@ func (g *Gateway) Register(fs *flag.FlagSet) {
 	fs.Var(&g.VPNPorts, "vpn-ports", "comma separated ports on -vpn-endpoints; vpn mode only")
 	fs.Var(&g.ForwardAllow, "forward-allow", "grant a ServiceAccount inbound forwards, <namespace>/<serviceaccount>=<proto>/<port>[@4|@6][+...], repeatable")
 
-	fs.StringVar(&g.PodCIDRIPv6, "pod-cidr-ipv6", "", "cluster pod CIDR of IPv6, its reverse names are answered by -dns-kubernetes; optional")
 	fs.Var(&g.ServiceCIDRs, "service-cidr", "comma separated service CIDRs, their reverse names are answered by -dns-kubernetes; optional")
 
 	fs.Var(&g.APIServerCIDRs, "api-server-cidrs", "comma separated CIDRs of the API server that the gateway reaches over the pod network in vpn mode, read from default/kubernetes at startup if empty")
@@ -151,6 +150,9 @@ type ResolvedGateway struct {
 	// KubernetesReverse are the pod and service CIDRs whose reverse names the
 	// Kubernetes DNS servers answer.
 	KubernetesReverse []netip.Prefix
+	// PodCIDRs are the cluster pod CIDRs the flags name, of both families. The
+	// gateway reaches its peers in them.
+	PodCIDRs []netip.Prefix
 	// HealthPort is the port of -health-listen. The gateway nftables accept it.
 	HealthPort uint16
 }
@@ -191,7 +193,12 @@ func (g Gateway) Resolve() (*ResolvedGateway, error) {
 	r.NAT = g.resolveNAT(r.Addr, &errs)
 	r.ForwardAllow = g.resolveForwardAllow(r.Namespaces, &errs)
 
-	r.KubernetesReverse = g.resolveKubernetesReverse(&errs)
+	for _, p := range []netip.Prefix{r.PodCIDRIPv4, r.PodCIDRIPv6} {
+		if p.IsValid() {
+			r.PodCIDRs = append(r.PodCIDRs, p)
+		}
+	}
+	r.KubernetesReverse = g.resolveKubernetesReverse(r, &errs)
 	if len(r.KubernetesReverse) > 0 && len(r.DNSKubernetes) == 0 {
 		errs.addf("-dns-kubernetes is required while pod or service CIDRs are set")
 	}
@@ -208,15 +215,9 @@ func (g Gateway) Resolve() (*ResolvedGateway, error) {
 }
 
 // resolveKubernetesReverse returns the CIDRs of -pod-cidr-ipv4, -pod-cidr-ipv6 and
-// -service-cidr. -pod-cidr-ipv4 is checked by the Addressing.
-func (g Gateway) resolveKubernetesReverse(errs *errList) []netip.Prefix {
-	var out []netip.Prefix
-	if p, err := parsePrefix(g.PodCIDRIPv4); g.PodCIDRIPv4 != "" && err == nil {
-		out = append(out, p)
-	}
-	if p := parsePodCIDRIPv6(g.PodCIDRIPv6, errs); p.IsValid() {
-		out = append(out, p)
-	}
+// -service-cidr.
+func (g Gateway) resolveKubernetesReverse(r *ResolvedGateway, errs *errList) []netip.Prefix {
+	out := slices.Clone(r.PodCIDRs)
 	return append(out, parsePrefixes("service-cidr", g.ServiceCIDRs, errs)...)
 }
 

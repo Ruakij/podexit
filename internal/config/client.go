@@ -36,6 +36,11 @@ const DefaultTunnelTimeout = 30 * time.Second
 // same values.
 type ClientArgs struct {
 	Addressing
+	// PodCIDRIPv6 is the cluster pod CIDR of IPv6. The client takes the gateway pod IP
+	// of an IPv6 outer tunnel only from inside it, and the controller and the gateway
+	// keep the tunnel prefixes and the own egress of the gateway apart from it.
+	// Required with an IPv6 outer tunnel, optional otherwise.
+	PodCIDRIPv6 string
 	// LocalCIDRs are the networks the client keeps routes and lock holes for, so
 	// the pod reaches them over the pod interface. Empty leaves only what the pod
 	// needs itself: the gateway.
@@ -59,6 +64,7 @@ type ClientArgs struct {
 // Register adds the flags to fs, with the defaults as values.
 func (c *ClientArgs) Register(fs *flag.FlagSet) {
 	c.Addressing.Register(fs)
+	fs.StringVar(&c.PodCIDRIPv6, "pod-cidr-ipv6", "", "cluster pod CIDR of IPv6, required while -tunnel-outer-family is ipv6")
 	fs.Var(&c.LocalCIDRs, "local-cidrs", "comma separated CIDRs that stay on the pod network and never enter the VPN, none if empty")
 	fs.StringVar(&c.TunnelDriver, "tunnel-driver", tunnel.FOU, "tunnel driver: "+strings.Join(tunnel.Names(), ", "))
 	fs.StringVar(&c.TunnelOuterFamily, "tunnel-outer-family", "ipv4", "family of the outer packets, the pod IP family: ipv4 or ipv6")
@@ -107,6 +113,7 @@ func (c ClientArgs) WireDigest() string {
 func (c ClientArgs) Args() []string {
 	return []string{
 		"-pod-cidr-ipv4=" + c.PodCIDRIPv4,
+		"-pod-cidr-ipv6=" + c.PodCIDRIPv6,
 		"-tunnel-ipv4=" + c.TunnelIPv4,
 		"-tunnel-ipv6=" + c.TunnelIPv6,
 		"-local-cidrs=" + strings.Join(c.LocalCIDRs, ","),
@@ -126,6 +133,9 @@ func (c ClientArgs) Args() []string {
 type ResolvedClientArgs struct {
 	LocalCIDRs []netip.Prefix
 	Addr       addr.Config
+	// PodCIDRIPv4 and PodCIDRIPv6 are the cluster pod CIDRs, the zero prefix when a
+	// flag is empty.
+	PodCIDRIPv4, PodCIDRIPv6 netip.Prefix
 	// OuterFamily is the family of the outer packets.
 	OuterFamily addr.Family
 	// Tunnel is the driver configuration. Its Families are the families of Addr.
@@ -140,6 +150,23 @@ func (c ClientArgs) resolve(errs *errList) ResolvedClientArgs {
 	return r
 }
 
+// resolvePodCIDRs parses the pod CIDRs and requires the one of the outer family,
+// which the client holds the gateway pod IP against.
+func (c ClientArgs) resolvePodCIDRs(r *ResolvedClientArgs, errs *errList) {
+	r.PodCIDRIPv6 = parsePodCIDRIPv6(c.PodCIDRIPv6, errs)
+	// The addressing parses -pod-cidr-ipv4 while the IPv4 tunnel is on.
+	r.PodCIDRIPv4 = r.Addr.PodCIDRIPv4
+	if c.TunnelIPv4 == "" {
+		r.PodCIDRIPv4 = parsePodCIDRIPv4(c.PodCIDRIPv4, errs)
+	}
+	switch {
+	case r.OuterFamily == addr.IPv4 && c.PodCIDRIPv4 == "":
+		errs.addf("-pod-cidr-ipv4 is required while -tunnel-outer-family is ipv4")
+	case r.OuterFamily == addr.IPv6 && c.PodCIDRIPv6 == "":
+		errs.addf("-pod-cidr-ipv6 is required while -tunnel-outer-family is ipv6")
+	}
+}
+
 func (c ClientArgs) resolveTunnel(r *ResolvedClientArgs, errs *errList) {
 	driverOK := tunnel.IsName(c.TunnelDriver)
 	if !driverOK {
@@ -150,6 +177,7 @@ func (c ClientArgs) resolveTunnel(r *ResolvedClientArgs, errs *errList) {
 		errs.addf("-tunnel-outer-family: %w", err)
 	}
 	r.OuterFamily = outer
+	c.resolvePodCIDRs(r, errs)
 
 	for _, p := range []struct {
 		flag string

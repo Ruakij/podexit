@@ -507,6 +507,57 @@ func TestReconcileGateway(t *testing.T) {
 	}
 }
 
+// The reply rule sits above the suppress rule, so the answers to a connection that
+// arrived on eth0 find the pod network default route that the suppress rule ignores.
+func TestReconcileGatewayReplyTable(t *testing.T) {
+	const mark = 0x01000000
+	e := newEnv(t)
+	e.podNetwork()
+	e.vpn()
+	cfg := GatewayConfig{Device: "eth0", LocalCIDRs: cidrs("10.0.0.0/8"), Suppress: true, ReplyMark: mark}
+
+	e.must(e.r.ReconcileGateway(cfg))
+	reply := e.replyRoutes()
+	if gwOf(reply["default4"]) != "10.42.0.1" || gwOf(reply["default6"]) != "fe80::1" {
+		t.Errorf("reply defaults: %q %q", gwOf(reply["default4"]), gwOf(reply["default6"]))
+	}
+	if _, ok := reply["10.0.0.0/8"]; ok {
+		t.Error("a local CIDR route was copied into the reply table")
+	}
+	for _, fam := range []int{netlink.FAMILY_V4, netlink.FAMILY_V6} {
+		rules, err := e.h.RuleList(fam)
+		e.must(err)
+		var reply, suppress = -1, -1
+		for _, ru := range rules {
+			switch {
+			case isReplyRule(ru, mark):
+				reply = ru.Priority
+			case isSuppressRule(ru, DefaultRulePriority):
+				suppress = ru.Priority
+			}
+		}
+		if reply < 0 || suppress < 0 || reply >= suppress {
+			t.Errorf("family %d: reply rule priority %d, suppress rule priority %d, want the reply rule first", fam, reply, suppress)
+		}
+	}
+	// The route to the pod network gateway of the reply table survives a rerun.
+	e.must(e.r.ReconcileGateway(cfg))
+	if gwOf(e.replyRoutes()["default4"]) != "10.42.0.1" {
+		t.Error("reply default is gone after a rerun")
+	}
+
+	cfg.ReplyMark = 0
+	e.must(e.r.ReconcileGateway(cfg))
+	if n := len(e.replyRoutes()); n != 0 {
+		t.Errorf("%d reply routes without a mark", n)
+	}
+	for _, fam := range []int{netlink.FAMILY_V4, netlink.FAMILY_V6} {
+		if n := e.replyRules(fam); n != 0 {
+			t.Errorf("family %d: %d reply rules without a mark", fam, n)
+		}
+	}
+}
+
 func TestReconcileGatewayDirectExit(t *testing.T) {
 	e := newEnv(t)
 	e.podNetwork()

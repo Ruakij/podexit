@@ -61,12 +61,11 @@ type Controller struct {
 	// evicts. The namespace is the one of the service account if empty.
 	LeaseName      string
 	LeaseNamespace string
-	// PodCIDRIPv6, ServiceCIDRs, DNSKubernetes and APIServerCIDRs name networks of the
+	// ServiceCIDRs, DNSKubernetes and APIServerCIDRs name networks of the
 	// cluster for the startup check that the tunnel prefixes overlap none of them. The
 	// check reads what it can from the cluster itself, these only add to it. Empty
 	// DNSKubernetes takes the nameservers of the controller pod, and APIServerCIDRs
 	// replaces the read of default/kubernetes.
-	PodCIDRIPv6    string
 	ServiceCIDRs   List
 	DNSKubernetes  List
 	APIServerCIDRs List
@@ -91,7 +90,6 @@ func (w *Controller) Register(fs *flag.FlagSet) {
 	fs.StringVar(&w.EvictWindow, "evict-window", "", "daily UTC window HH:MM-HH:MM, may cross midnight, in which pods with a stale sidecar that still works with the gateway are evicted, any time if empty. Pods that cannot work with the gateway are evicted at any time")
 	fs.StringVar(&w.LeaseName, "lease-name", "podexit-controller", "name of the Lease that elects the replica that evicts")
 	fs.StringVar(&w.LeaseNamespace, "lease-namespace", "", "namespace of the Lease, the namespace of the service account if empty")
-	fs.StringVar(&w.PodCIDRIPv6, "pod-cidr-ipv6", "", "cluster pod CIDR of IPv6, no tunnel prefix may overlap it; optional")
 	fs.Var(&w.ServiceCIDRs, "service-cidr", "comma separated service CIDRs, no tunnel prefix may overlap them; optional, the ServiceCIDR objects of the cluster are read as well")
 	fs.Var(&w.DNSKubernetes, "dns-kubernetes", "comma separated kube-dns addresses, no tunnel prefix may overlap them, the nameservers of the controller pod if empty")
 	fs.Var(&w.APIServerCIDRs, "api-server-cidrs", "comma separated CIDRs of the API server, no tunnel prefix may overlap them, read from default/kubernetes at startup if empty")
@@ -110,8 +108,6 @@ type ResolvedController struct {
 	Namespaces []string
 	// EvictWindow is the parsed -evict-window.
 	EvictWindow Window
-	// PodCIDRIPv6 is the parsed -pod-cidr-ipv6, the zero prefix if unset.
-	PodCIDRIPv6 netip.Prefix
 	// ServiceCIDRs, DNSKubernetes and APIServerCIDRs are the parsed flags.
 	ServiceCIDRs   []netip.Prefix
 	DNSKubernetes  []netip.Addr
@@ -144,7 +140,6 @@ func (w Controller) Resolve() (*ResolvedController, error) {
 		seen[ns] = true
 	}
 	r.Namespaces = append([]string(nil), w.RoutedNamespaces...)
-	r.PodCIDRIPv6 = parsePodCIDRIPv6(w.PodCIDRIPv6, &errs)
 	r.ServiceCIDRs = parsePrefixes("service-cidr", w.ServiceCIDRs, &errs)
 	r.DNSKubernetes = parseAddrs("dns-kubernetes", w.DNSKubernetes, &errs)
 	r.APIServerCIDRs = parsePrefixes("api-server-cidrs", w.APIServerCIDRs, &errs)

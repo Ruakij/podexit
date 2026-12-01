@@ -1,6 +1,7 @@
 routedNamespaces: [vpn]
 cluster:
   podCIDRIPv4: 10.42.0.0/16
+  podCIDRIPv6: fd42::/56
   apiServerCIDRs: [10.43.0.1/32]
 tunnel:
   driver: vxlan

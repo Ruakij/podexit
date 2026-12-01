@@ -166,6 +166,7 @@ func TestContainer(t *testing.T) {
 	wantArgs := []string{
 		"client",
 		"-pod-cidr-ipv4=10.42.0.0/16",
+		"-pod-cidr-ipv6=",
 		"-tunnel-ipv4=198.18.0.0/15",
 		"-tunnel-ipv6=fd00:172:16::/64",
 		"-local-cidrs=10.0.0.0/8,fd42::/55",

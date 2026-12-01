@@ -20,6 +20,11 @@ import (
 // table is consulted first.
 const DefaultRulePriority = 100
 
+// ReplyRulePriority is the priority of the reply rule. It is above the suppress
+// rule, so the answers of marked connections find their route before the main
+// table is consulted without its default routes.
+const ReplyRulePriority = DefaultRulePriority - 1
+
 // Router changes routes and rules in one network namespace.
 type Router struct {
 	h *netlink.Handle
@@ -206,6 +211,10 @@ type GatewayConfig struct {
 	Families []addr.Family
 	// RulePriority is the priority of the rule, DefaultRulePriority when 0.
 	RulePriority int
+	// ReplyMark is the packet mark bit that sends the answers of connections arriving
+	// on Device to the routes of Device in ReplyTable, ahead of the VPN. Zero installs
+	// neither table nor rule.
+	ReplyMark uint32
 }
 
 // ReconcileGateway makes the routes of the local CIDRs and the policy rule match
@@ -229,6 +238,11 @@ func (r *Router) ReconcileGateway(cfg GatewayConfig) error {
 	}
 	wanted, err := r.cidrWanted(link, existing, cidrs)
 	if err != nil {
+		return err
+	}
+	// The reply routes and the rule come first, so no answer is without a route
+	// while the routes of the pod network change.
+	if err := r.reconcileReply(link, existing, cfg.ReplyMark); err != nil {
 		return err
 	}
 	del, add := diff(existing, wanted, func(e Route) bool { return e.owned && !e.isDefault() })
@@ -435,7 +449,7 @@ func (r *Router) ensureReplyRule(f addr.Family, mark uint32) error {
 	}
 	rule := netlink.NewRule()
 	rule.Family = nlf
-	rule.Priority = DefaultRulePriority
+	rule.Priority = ReplyRulePriority
 	rule.Table = ReplyTable
 	rule.Mark = mark
 	rule.Mask = &mark
@@ -469,6 +483,6 @@ func (r *Router) removeReplyRule(f addr.Family) error {
 // isReplyRule matches the rule ensureReplyRule adds and nothing with another
 // selector.
 func isReplyRule(ru netlink.Rule, mark uint32) bool {
-	return ru.Priority == DefaultRulePriority && ru.Table == ReplyTable && ru.Mark == mark && ru.Mask != nil &&
+	return ru.Priority == ReplyRulePriority && ru.Table == ReplyTable && ru.Mark == mark && ru.Mask != nil &&
 		*ru.Mask == mark && !ru.Invert && ru.Src == nil && ru.Dst == nil && ru.IifName == "" && ru.OifName == ""
 }

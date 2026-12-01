@@ -96,6 +96,23 @@ func parsePrefix(s string) (netip.Prefix, error) {
 	return p, nil
 }
 
+// parsePodCIDRIPv4 parses -pod-cidr-ipv4, the zero prefix if it is empty.
+func parsePodCIDRIPv4(s string, errs *errList) netip.Prefix {
+	if s == "" {
+		return netip.Prefix{}
+	}
+	p, err := parsePrefix(s)
+	switch {
+	case err != nil:
+		errs.addf("-pod-cidr-ipv4: %w", err)
+	case !p.Addr().Is4():
+		errs.addf("-pod-cidr-ipv4 %s is not an IPv4 prefix", p)
+	default:
+		return p
+	}
+	return netip.Prefix{}
+}
+
 // parsePodCIDRIPv6 parses -pod-cidr-ipv6, the zero prefix if it is empty.
 func parsePodCIDRIPv6(s string, errs *errList) netip.Prefix {
 	if s == "" {

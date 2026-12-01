@@ -131,6 +131,9 @@ func RenderGateway(s GatewaySpec) (Ruleset, error) {
 		return Ruleset{}, err
 	}
 	rs := Ruleset{Name: GatewayTable, Sets: g.sets}
+	if g.vpn && s.ReplyMark != 0 {
+		rs.Chains = append(rs.Chains, replyChains(g.pod, s.ReplyMark)...)
+	}
 	for _, c := range []Chain{g.prerouting(), g.forward(), g.input(), g.output(), g.postrouting()} {
 		if len(c.Rules) > 0 || c.Policy != "" {
 			rs.Chains = append(rs.Chains, c)

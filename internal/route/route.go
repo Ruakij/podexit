@@ -27,7 +27,7 @@ import (
 // 192 up are free for local use, and ip route shows the number.
 const ProtoPodexit netlink.RouteProtocol = 201
 
-// ReplyTable is the routing table of the client that holds the pod network routes
+// ReplyTable is the routing table of the client and the vpn gateway that holds the pod network routes
 // for the answers to connections arriving on the pod interface.
 const ReplyTable = 201
 

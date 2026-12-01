@@ -180,6 +180,12 @@ Always, in gateway.extraInitContainers), direct otherwise.
 {{- if and .Values.tunnel.ipv4 (not .Values.cluster.podCIDRIPv4) -}}
 {{- fail "cluster.podCIDRIPv4 is required while tunnel.ipv4 is set" -}}
 {{- end -}}
+{{- if and (eq .Values.tunnel.outerFamily "ipv4") (not .Values.cluster.podCIDRIPv4) -}}
+{{- fail "cluster.podCIDRIPv4 is required while tunnel.outerFamily is ipv4" -}}
+{{- end -}}
+{{- if and (eq .Values.tunnel.outerFamily "ipv6") (not .Values.cluster.podCIDRIPv6) -}}
+{{- fail "cluster.podCIDRIPv6 is required while tunnel.outerFamily is ipv6" -}}
+{{- end -}}
 {{- end -}}
 
 {{- /*
@@ -195,6 +201,7 @@ cluster DNS.
 - -cluster-domain={{ .Values.cluster.domain }}
 - -local-cidrs={{ join "," .Values.cluster.localCIDRs }}
 - -pod-cidr-ipv4={{ .Values.cluster.podCIDRIPv4 }}
+- -pod-cidr-ipv6={{ .Values.cluster.podCIDRIPv6 }}
 - -tunnel-ipv4={{ .Values.tunnel.ipv4 }}
 - -tunnel-ipv6={{ .Values.tunnel.ipv6 }}
 - -tunnel-driver={{ .Values.tunnel.driver }}

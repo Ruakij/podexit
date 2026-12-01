@@ -460,8 +460,10 @@ func (c *client) poll(ctx context.Context) (control.Config, error) {
 }
 
 // check refuses an answer from a gateway of another wire format, and one whose
-// gateway IP of the outer family is a loopback or link-local address, which the
-// lock must never open. It keeps only that IP: the other family is never used.
+// gateway IP of the outer family lies outside the pod CIDR of that family or is a
+// special address. The poll is unauthenticated and the lock opens for this IP, so
+// anyone who answers the poll must not be able to name an address outside the pod
+// network. It keeps only that IP: the other family is never used.
 func (c *client) check(gc control.Config) (control.Config, error) {
 	if gc.WireDigest != c.cfg.Flags.WireDigest {
 		return gc, fmt.Errorf("the gateway runs wireDigest %s, this sidecar was rendered for %s", gc.WireDigest, c.cfg.Flags.WireDigest)
@@ -474,11 +476,28 @@ func (c *client) check(gc control.Config) (control.Config, error) {
 	if !ip.IsValid() {
 		return gc, fmt.Errorf("the tunnel wants %s outer packets, the gateway has no %s address (it has %v)", outer, outer, gc.GatewayIPs)
 	}
-	if ip.IsLoopback() || ip.IsLinkLocalUnicast() {
-		return gc, fmt.Errorf("the gateway IP %s is a loopback or link-local address", ip)
+	if err := checkGatewayIP(ip, c.cfg.PodCIDRIPv4, c.cfg.PodCIDRIPv6); err != nil {
+		return gc, err
 	}
 	gc.GatewayIPs = []netip.Addr{ip}
 	return gc, nil
+}
+
+// checkGatewayIP accepts ip only inside the pod CIDR of its family, and never an
+// address that cannot be a pod: unspecified, multicast, broadcast, loopback or
+// link-local.
+func checkGatewayIP(ip netip.Addr, pod4, pod6 netip.Prefix) error {
+	if ip.IsUnspecified() || ip.IsMulticast() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip == netip.AddrFrom4([4]byte{255, 255, 255, 255}) {
+		return fmt.Errorf("the gateway IP %s is an unspecified, multicast, broadcast, loopback or link-local address", ip)
+	}
+	pod := pod4
+	if ip.Is6() {
+		pod = pod6
+	}
+	if !pod.IsValid() || !pod.Contains(ip) {
+		return fmt.Errorf("the gateway IP %s is outside the pod CIDR %s", ip, pod)
+	}
+	return nil
 }
 
 // configure builds the tunnel towards the gateway pod of gc: the device, the lock

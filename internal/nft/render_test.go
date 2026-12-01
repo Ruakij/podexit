@@ -57,6 +57,7 @@ func gatewaySpec() GatewaySpec {
 			pf("10.0.0.0/8"), pf("10.42.0.0/16"), pf("100.64.0.0/10"), pf("172.16.0.0/12"), pf("fd00::/8"),
 		},
 		OwnEgress:   []netip.Prefix{pf("169.254.20.10/32"), pf("192.168.1.10/32"), pf("fd12::53/128")},
+		ReplyMark:   ReplyMark,
 		Driver:      tunnel.FOU,
 		OuterFamily: addr.IPv4,
 		TunnelPorts: []tunnel.Port{

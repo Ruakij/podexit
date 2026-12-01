@@ -13,8 +13,8 @@ import (
 // DefaultPodInterface is the pod network interface when a spec leaves it empty.
 const DefaultPodInterface = "eth0"
 
-// ReplyMark is the bit of the packet and conntrack mark that the client uses for
-// the answers of connections arriving on the pod interface. The kernel clears the
+// ReplyMark is the bit of the packet and conntrack mark that the client and the
+// vpn gateway use for the answers of connections arriving on the pod interface. The kernel clears the
 // packet mark when a packet leaves the pod namespace, and the rules touch this bit
 // only, so the marks of a CNI plugin (Cilium 0x0f00 and the identity in the upper
 // 16 bits) never meet it.
@@ -61,6 +61,11 @@ type GatewaySpec struct {
 
 	ControlPort uint16
 	HealthPort  uint16
+	// ReplyMark is the bit of the packet and conntrack mark that sends the answers
+	// of connections arriving on the pod interface back over it, vpn mode only. The
+	// VPN owns the default route there, so the answers to kubelet probes and
+	// control port polls would otherwise enter the VPN. Zero switches it off.
+	ReplyMark uint32
 	// DNSPort is the port of the DNS forwarder on the gateway tunnel addresses.
 	// Port 53 is redirected there. Zero switches DNS off.
 	DNSPort uint16

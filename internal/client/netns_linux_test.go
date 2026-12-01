@@ -259,6 +259,8 @@ func (r *rig) start() {
 		Flags: config.Client{ClientArgs: config.ClientArgs{TunnelDriver: r.c.Driver}, WireDigest: "0123456789abcdef"},
 		ResolvedClientArgs: config.ResolvedClientArgs{
 			LocalCIDRs:  []netip.Prefix{podCIDR, netip.MustParsePrefix("fd99::/64")},
+			PodCIDRIPv4: podCIDR,
+			PodCIDRIPv6: netip.MustParsePrefix("fd99::/64"),
 			Addr:        r.ad,
 			OuterFamily: r.c.Outer,
 			Tunnel:      tcfg,

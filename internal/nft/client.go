@@ -152,22 +152,28 @@ func RenderClient(s ClientSpec) (Ruleset, error) {
 	}
 	rs.Chains = []Chain{out}
 	if s.ReplyMark != 0 {
-		// The mark is set before the routing decision of the reply, so the route
-		// chain makes the kernel look the route up again.
-		rs.Chains = append(rs.Chains,
-			Chain{Name: "reply_mark", Type: "filter", Hook: "prerouting", Priority: priorityMangle, Policy: "accept", Rules: []Rule{
-				rule(Is(IIfName, pod), CTMatch{Key: "state", Flags: []string{"new"}}, CTMarkSet{Bits: s.ReplyMark}),
-			}},
-			Chain{Name: "reply_route", Type: "route", Hook: "output", Priority: priorityMangle, Policy: "accept", Rules: []Rule{
-				rule(CTMarkHas{Bits: s.ReplyMark}, MarkSetBits{Bits: s.ReplyMark}),
-			}},
-		)
+		rs.Chains = append(rs.Chains, replyChains(pod, s.ReplyMark)...)
 	}
 	if in := clientInput(s, pod); len(in.Rules) > 0 {
 		rs.Chains = append(rs.Chains, in)
 	}
 	rs.Chains = append(rs.Chains, Chain{Name: "forward", Type: "filter", Hook: "forward", Policy: "drop"})
 	return rs, nil
+}
+
+// replyChains returns the chains that route the answers of marked connections
+// by the table of the reply mark.
+func replyChains(pod string, bits uint32) []Chain {
+	// The mark is set before the routing decision of the reply, so the route
+	// chain makes the kernel look the route up again.
+	return []Chain{
+		{Name: "reply_mark", Type: "filter", Hook: "prerouting", Priority: priorityMangle, Policy: "accept", Rules: []Rule{
+			rule(Is(IIfName, pod), CTMatch{Key: "state", Flags: []string{"new"}}, CTMarkSet{Bits: bits}),
+		}},
+		{Name: "reply_route", Type: "route", Hook: "output", Priority: priorityMangle, Policy: "accept", Rules: []Rule{
+			rule(CTMarkHas{Bits: bits}, MarkSetBits{Bits: bits}),
+		}},
+	}
 }
 
 // clientInput drops the tunnel packets that arrive on the pod interface from
