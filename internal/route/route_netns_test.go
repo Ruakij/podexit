@@ -507,6 +507,29 @@ func TestReconcileGateway(t *testing.T) {
 	}
 }
 
+// A VPN client that replaced the default route of eth0 before the gateway started leaves
+// no default route to copy. The reply table still gets one, from a route with the next hop.
+func TestReconcileGatewayReplyTableAfterDefaultReplaced(t *testing.T) {
+	const mark = 0x01000000
+	e := newEnv(t)
+	eth0 := e.podNetwork()
+	wg := e.dummy("wg0", 1420)
+	idx := eth0.Attrs().Index
+	e.must(e.h.RouteAdd(&netlink.Route{LinkIndex: idx, Gw: net.ParseIP("10.42.0.1"), Dst: ipnet("172.18.0.5/32")}))
+	e.must(e.h.RouteDel(&netlink.Route{LinkIndex: idx, Gw: net.ParseIP("10.42.0.1"), Dst: ipnet("0.0.0.0/0")}))
+	e.must(e.h.RouteAdd(&netlink.Route{LinkIndex: wg.Attrs().Index, Dst: ipnet("0.0.0.0/0"), Scope: netlink.SCOPE_LINK}))
+	cfg := GatewayConfig{Device: "eth0", LocalCIDRs: cidrs("10.0.0.0/8"), Suppress: true, ReplyMark: mark, Families: []addr.Family{addr.IPv4}}
+
+	e.must(e.r.ReconcileGateway(cfg))
+	if gw := gwOf(e.replyRoutes()["default4"]); gw != "10.42.0.1" {
+		t.Errorf("reply default = %q, want 10.42.0.1", gw)
+	}
+	e.must(e.r.ReconcileGateway(cfg))
+	if gw := gwOf(e.replyRoutes()["default4"]); gw != "10.42.0.1" {
+		t.Errorf("reply default after a rerun = %q", gw)
+	}
+}
+
 // The reply rule sits above the suppress rule, so the answers to a connection that
 // arrived on eth0 find the pod network default route that the suppress rule ignores.
 func TestReconcileGatewayReplyTable(t *testing.T) {

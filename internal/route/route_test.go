@@ -208,3 +208,44 @@ func TestIsSuppressRule(t *testing.T) {
 		t.Error("plain main lookup matched")
 	}
 }
+
+func TestReplyRoutesWithoutDefault(t *testing.T) {
+	gw := ip("10.42.0.1")
+	// A VPN client replaced the default route of the device: only a route with the
+	// next hop of the pod network is left.
+	existing := []Route{
+		{Dst: pfx("10.42.0.1/32"), LinkIndex: 2},
+		{Dst: pfx("172.18.0.5/32"), Gw: gw, LinkIndex: 2},
+		{Dst: pfx("0.0.0.0/0"), LinkIndex: 7},
+	}
+	var def *Route
+	got := replyRoutes(existing, nil, 2)
+	for i := range got {
+		if got[i].isDefault() {
+			def = &got[i]
+		}
+	}
+	if def == nil || def.Gw != gw || def.LinkIndex != 2 || def.table != ReplyTable || !def.OnLink {
+		t.Fatalf("reply routes %+v, want a default route via %s on device 2", got, gw)
+	}
+	if n := len(got); n != 3 {
+		t.Errorf("%d reply routes, want the two copies and the default", n)
+	}
+	// A default route of a former run is kept and not doubled.
+	prev := []Route{{Dst: pfx("0.0.0.0/0"), Gw: gw, LinkIndex: 2, table: ReplyTable}}
+	n := 0
+	for _, r := range replyRoutes(existing, prev, 2) {
+		if r.isDefault() {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Errorf("%d default routes with a former run, want 1", n)
+	}
+	// No next hop on the device, no default route.
+	for _, r := range replyRoutes([]Route{{Dst: pfx("10.42.0.1/32"), LinkIndex: 2}}, nil, 2) {
+		if r.isDefault() {
+			t.Errorf("default route %+v without a next hop", r)
+		}
+	}
+}

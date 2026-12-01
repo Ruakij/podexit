@@ -124,7 +124,10 @@ func (r *Router) reconcileReply(link netlink.Link, existing []Route, replyMark u
 
 // replyRoutes returns the routes of ReplyTable: a copy of every route of the
 // device in the main table that this package did not add, and the default routes
-// a former run already copied for the families that lost theirs.
+// a former run already copied for the families that lost theirs. A family that
+// has no default route on the device in either place gets one via the pod network
+// next hop that a route of the device still names. That is the case when a VPN
+// client replaced the default route before the gateway started.
 func replyRoutes(existing, replyExisting []Route, link int) []Route {
 	var out []Route
 	hasDefault := map[addr.Family]bool{}
@@ -140,6 +143,15 @@ func replyRoutes(existing, replyExisting []Route, link int) []Route {
 	for _, e := range replyExisting {
 		if e.isDefault() && e.LinkIndex == link && !hasDefault[e.family()] {
 			out = append(out, e.inTable(ReplyTable))
+			hasDefault[e.family()] = true
+		}
+	}
+	for _, f := range addr.Families {
+		if hasDefault[f] {
+			continue
+		}
+		if gw := findGateway(existing, link, f); gw.IsValid() {
+			out = append(out, Route{Dst: defaultPrefix(f), Gw: gw, LinkIndex: link, OnLink: true, table: ReplyTable})
 		}
 	}
 	return out
@@ -218,9 +230,9 @@ type GatewayConfig struct {
 }
 
 // ReconcileGateway makes the routes of the local CIDRs and the policy rule match
-// cfg. The pod network gateway comes from the default route of the device or
-// from a route of an earlier run, so it must run before anything replaces that
-// route, or again on a netns that already carries the routes. It is idempotent.
+// cfg. The pod network gateway comes from the default route of the device or from
+// any other route of the device that has a next hop, such as one of an earlier run
+// or one a VPN client added. It is idempotent.
 func (r *Router) ReconcileGateway(cfg GatewayConfig) error {
 	link, err := r.h.LinkByName(cfg.Device)
 	if err != nil {
