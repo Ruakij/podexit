@@ -13,7 +13,7 @@ traffic of the pod except the networks of `cluster.localCIDRs` and tunnels the r
 gateway. The gateway sends it out through a VPN container next to it, or through its own
 network interface.
 
-With it, pods use a VPN service or the egress of a specific node.
+With it, pods can use a VPN service or the egress of a specific node.
 
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/diagram-dark.svg"><img src="docs/images/diagram.svg" alt="Pods in routed namespaces reach the internet only through the tunnel to the gateway and its VPN client"></picture></p>
 
@@ -24,7 +24,7 @@ With it, pods use a VPN service or the egress of a specific node.
 - [Install](#install)
 - [Compatibility](#compatibility)
 - [Tunnel drivers](#tunnel-drivers)
-- [Configuration](#configuration): [Webhook certificate](#webhook-certificate)
+- [Configuration](#configuration)
 - [Leak protection](#leak-protection)
 - [Security](#security)
 - [Development](#development)
@@ -188,28 +188,7 @@ the tunnel packets are IPv6, which adds 20 bytes and needs `fou6` or `ip6_tunnel
 
 ## Configuration
 
-[values.yaml](charts/podexit/values.yaml) describes every value. [Install](#install) shows
-the ones a setup needs.
-
-### Webhook certificate
-
-While `tls.existingSecret` is empty, the controller creates a self-signed CA and a serving
-certificate in the Secret `<fullname>-controller-self-tls`, renews both before they expire
-and writes the CA into the `caBundle` of the webhook. The chart renders neither, so ArgoCD
-needs no `ignoreDifferences`. `tls.existingSecret` takes a certificate from elsewhere, e.g.
-cert-manager.
-
-A CA stays in the `caBundle` until it expires. To replace a leaked CA, empty both:
-
-```sh
-kubectl -n <namespace> patch secret <fullname>-controller-self-tls --type=json \
-  -p '[{"op":"remove","path":"/data"}]'
-kubectl patch mutatingwebhookconfiguration <fullname>-controller-<namespace> --type=json \
-  -p '[{"op":"remove","path":"/webhooks/0/clientConfig/caBundle"}]'
-```
-
-Within a minute the controller creates a new CA and certificate. Until then the webhook
-fails. If the controller copies the old CA back between the two commands, run both again.
+[values.yaml](charts/podexit/values.yaml) describes every value.
 
 ## Leak protection
 
