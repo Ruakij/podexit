@@ -160,7 +160,7 @@ chart entry of the same name.
 {{- $names := list -}}
 {{- range $e := $user -}}{{- $names = append $names $e.name -}}{{- end -}}
 {{- $out := list -}}
-{{- range $e := list (dict "name" "VPN_INTERFACE" "value" (toString .Values.exit.vpn.interface)) (dict "name" "FIREWALL" "value" "off") -}}
+{{- range $e := list (dict "name" "VPN_INTERFACE" "value" (toString .Values.exit.vpn.interface)) (dict "name" "FIREWALL_ENABLED_DISABLING_IT_SHOOTS_YOU_IN_YOUR_FOOT" "value" "off") -}}
 {{- if not (has $e.name $names) -}}{{- $out = append $out $e -}}{{- end -}}
 {{- end -}}
 {{- toJson (concat $out $user) -}}

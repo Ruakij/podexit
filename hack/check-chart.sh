@@ -437,14 +437,14 @@ if gateway_deploy -f "$chart/ci/ipip-values.yaml" | grep -q 'name: gluetun'; the
 	fail=1
 fi
 glue=$(gateway_deploy -f "$chart/ci/gluetun-values.yaml")
-for want in 'name: gluetun' 'image: "ghcr.io/qdm12/gluetun:v3' '- -exit=vpn' '- -vpn-interface=wg0' 'name: VPN_INTERFACE' 'value: wg0' 'name: FIREWALL' 'value: "off"' 'name: WIREGUARD_MTU' 'value: "1380"' 'add: \[NET_ADMIN\]' 'path: /dev/net/tun' 'name: gluetun-config' 'name: gluetun$'; do
+for want in 'name: gluetun' 'image: "ghcr.io/qdm12/gluetun:v3' '- -exit=vpn' '- -vpn-interface=wg0' 'name: VPN_INTERFACE' 'value: wg0' 'name: FIREWALL_ENABLED_DISABLING_IT_SHOOTS_YOU_IN_YOUR_FOOT' 'value: "off"' 'name: WIREGUARD_MTU' 'value: "1380"' 'add: \[NET_ADMIN\]' 'allowPrivilegeEscalation: false' 'path: /dev/net/tun' 'name: gluetun-config' 'name: gluetun$'; do
 	if ! printf '%s\n' "$glue" | grep -q -- "$want"; then
 		echo "gluetun deployment lacks: $want" >&2
 		fail=1
 	fi
 done
-glue=$(gateway_deploy -f "$chart/ci/gluetun-values.yaml" --set exit.vpn.gluetun.env.FIREWALL=on)
-if [ "$(printf '%s\n' "$glue" | grep -c 'name: FIREWALL')" != 1 ] || ! printf '%s\n' "$glue" | grep -A1 'name: FIREWALL' | grep -q 'value: "on"'; then
+glue=$(gateway_deploy -f "$chart/ci/gluetun-values.yaml" --set exit.vpn.gluetun.env.FIREWALL_ENABLED_DISABLING_IT_SHOOTS_YOU_IN_YOUR_FOOT=on)
+if [ "$(printf '%s\n' "$glue" | grep -c 'name: FIREWALL_ENABLED_DISABLING_IT_SHOOTS_YOU_IN_YOUR_FOOT')" != 1 ] || ! printf '%s\n' "$glue" | grep -A1 'name: FIREWALL_ENABLED_DISABLING_IT_SHOOTS_YOU_IN_YOUR_FOOT' | grep -q 'value: "on"'; then
 	echo "a user env entry does not replace the chart entry of gluetun" >&2
 	fail=1
 fi

@@ -90,10 +90,11 @@ exit:
     interface: tun0
     # Optional gluetun container in the gateway pod, as the VPN client. It puts the gateway
     # in vpn mode. The chart sets only what podexit depends on: VPN_INTERFACE (the exit
-    # interface above), FIREWALL=off, NET_ADMIN and /dev/net/tun. The gluetun firewall
-    # sets the FORWARD policy to DROP, which blocks the tunnel and the forwarded traffic,
-    # and needs the cluster CIDRs to let the cluster traffic through. The podexit forward
-    # chain and the NetworkPolicy do that job. An entry of env with the name of a chart
+    # interface above), FIREWALL_ENABLED_DISABLING_IT_SHOOTS_YOU_IN_YOUR_FOOT=off (the
+    # gluetun variable that switches its firewall off), NET_ADMIN and /dev/net/tun. The
+    # gluetun firewall sets the FORWARD policy to DROP, which blocks the tunnel and the
+    # forwarded traffic, and needs the cluster CIDRs to let the cluster traffic through.
+    # The podexit forward chain and the NetworkPolicy do that job. An entry of env with the name of a chart
     # entry replaces it (keep VPN_INTERFACE equal to the interface above).
     # The gateway NetworkPolicy has no egress to the VPN endpoint, so the policy needs a
     # rule for it (see networkPolicy.gateway), or the VPN fails to connect.

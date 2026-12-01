@@ -114,7 +114,8 @@ exit:
         - secretRef: {name: gluetun}
 ```
 
-The chart sets `VPN_INTERFACE` to `exit.vpn.interface`, `FIREWALL` to `off`, `NET_ADMIN` and
+The chart sets `VPN_INTERFACE` to `exit.vpn.interface`, switches the gluetun firewall off
+with `FIREWALL_ENABLED_DISABLING_IT_SHOOTS_YOU_IN_YOUR_FOOT=off`, and adds `NET_ADMIN` and
 the `/dev/net/tun` device. An entry of `env` with the same name replaces the chart entry.
 
 The gateway NetworkPolicy has no egress to the internet, so the VPN client needs a rule for
@@ -238,7 +239,7 @@ outside the pod.
 The gap: if the CNI does not enforce NetworkPolicy, the VPN client itself can reach the
 internet over `eth0` while the VPN is down. The traffic of routed pods is not affected.
 
-The gluetun firewall stays off. It sets the FORWARD policy to DROP, which blocks the
+The gluetun firewall stays off (`FIREWALL_ENABLED_DISABLING_IT_SHOOTS_YOU_IN_YOUR_FOOT=off`). It sets the FORWARD policy to DROP, which blocks the
 tunnel and the forwarded traffic, and it needs the cluster CIDRs to let the cluster
 traffic through. The forward chain of podexit and the NetworkPolicies cover what the
 firewall would do.

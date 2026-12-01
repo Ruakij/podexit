@@ -151,6 +151,7 @@ spec:
           {{- end }}
           {{- /* NET_ADMIN for the VPN client, the tun device comes from the node. */}}
           securityContext:
+            allowPrivilegeEscalation: false
             capabilities:
               add: [NET_ADMIN]
           volumeMounts:
