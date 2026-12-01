@@ -58,8 +58,8 @@ for f in "$chart"/ci/*-values.yaml; do
 		echo "$f: the webhook ClusterRole is not get and patch on the one MutatingWebhookConfiguration by name" >&2
 		fail=1
 	fi
-	if ! awk -v RS='---' '/\nkind: ClusterRole\n/ && /name: ci-podexit-controller-podexit-cluster\n/ { n++; if (gsub(/verbs:/, "&") == 2 && /resources: \[nodes\]/ && /verbs: \[get, list\]/ && /resources: \[servicecidrs\]/ && /verbs: \[list\]/ && !/watch|create|update|patch|delete|\*/) ok++ } END { exit !(n == 1 && ok == 1) }' "$out"; then
-		echo "$f: the startup check ClusterRole is not get and list on nodes and list on servicecidrs" >&2
+	if ! awk -v RS='---' '/\nkind: ClusterRole\n/ && /name: ci-podexit-controller-podexit-cluster\n/ { n++; if (gsub(/verbs:/, "&") == 2 && /resources: \[nodes\]/ && gsub(/verbs: \[list\]/, "&") == 2 && /resources: \[servicecidrs\]/ && !/watch|create|update|patch|delete|\*/) ok++ } END { exit !(n == 1 && ok == 1) }' "$out"; then
+		echo "$f: the startup check ClusterRole is not list on nodes and list on servicecidrs" >&2
 		fail=1
 	fi
 	# The controller gets and updates the one Secret by name and cannot create it: the chart
