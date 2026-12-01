@@ -7,6 +7,36 @@ entries:
       artifacthub.io/operator: "false"
       artifacthub.io/prerelease: "false"
     apiVersion: v2
+    appVersion: 0.2.1
+    created: "2026-12-01T21:03:24.827374339Z"
+    description: Routes all traffic of the pods in chosen namespaces through one gateway
+      pod, with a VPN or direct exit
+    digest: 8769750a49cb7bd8cabe5acf6432f59ce60a1ac3832f04334335b71ba00f6bcd
+    home: https://github.com/Ruakij/podexit
+    keywords:
+    - vpn
+    - gateway
+    - egress
+    - networking
+    - nftables
+    - admission-webhook
+    kubeVersion: '>=1.33.0-0'
+    maintainers:
+    - name: Ruakij
+      url: https://github.com/Ruakij
+    name: podexit
+    sources:
+    - https://github.com/Ruakij/podexit
+    type: application
+    urls:
+    - https://github.com/Ruakij/podexit/releases/download/v0.2.1/podexit-0.2.1.tgz
+    version: 0.2.1
+  - annotations:
+      artifacthub.io/category: networking
+      artifacthub.io/license: GPL-3.0-only
+      artifacthub.io/operator: "false"
+      artifacthub.io/prerelease: "false"
+    apiVersion: v2
     appVersion: 0.2.0
     created: "2026-12-01T20:30:46.840377908Z"
     description: Routes all traffic of the pods in chosen namespaces through one gateway
@@ -91,4 +121,4 @@ entries:
     urls:
     - https://github.com/Ruakij/podexit/releases/download/v0.1.1/podexit-0.1.1.tgz
     version: 0.1.1
-generated: "2026-12-01T20:30:46.838953466Z"
+generated: "2026-12-01T21:03:24.82592002Z"
