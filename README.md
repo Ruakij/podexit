@@ -27,6 +27,7 @@ address of one node.
 - [Upgrading](#upgrading)
 - [Tunnel drivers](#tunnel-drivers)
 - [Configuration](#configuration)
+- [Leak protection](#leak-protection)
 - [Security](#security)
 - [Development](#development)
 - [License](#license)
@@ -87,30 +88,55 @@ cluster:
 An entry that covers the in-tunnel resolver of a VPN provider (10.64.0.1, 10.2.0.1,
 172.16.0.1) or a LAN host sends that traffic around the VPN.
 
-A VPN container goes into `gateway.extraContainers`, for example gluetun:
+With the default `networkPolicy.clients`, the routed pods reach only the gateway, so each
+entry of `cluster.localCIDRs` also needs an egress rule in the policy of the routed
+namespaces. A separate NetworkPolicy does that, since policies add up.
+
+The chart runs gluetun as the VPN client with `exit.vpn.gluetun`:
 
 ```yaml
 routedNamespaces: [vpn]
 cluster:
   podCIDRIPv4: 10.244.0.0/16
-  localCIDRs: [10.244.0.0/16, 10.96.0.0/12]
 exit:
   vpn:
-    interface: tun0
-gateway:
-  extraContainers:
-    - name: gluetun
-      image: ghcr.io/qdm12/gluetun:v3
-      securityContext:
-        capabilities: {add: [NET_ADMIN]}
+    gluetun:
+      enabled: true
       env:
-        - {name: FIREWALL_ENABLED_DISABLING_IT_SHOOTS_YOU_IN_YOUR_FOOT, value: "off"}
+        VPN_SERVICE_PROVIDER: mullvad
+        VPN_TYPE: wireguard
       envFrom:
         - secretRef: {name: gluetun}
 ```
 
-The gluetun firewall drops the tunnel and the forwarded traffic, so it stays off. The
-nftables table of the gateway and the NetworkPolicies keep the traffic on the VPN.
+The chart sets `VPN_INTERFACE` to `exit.vpn.interface`, `FIREWALL` to `off`, `NET_ADMIN` and
+the `/dev/net/tun` device. An entry of `env` with the same name replaces the chart entry.
+
+The gateway NetworkPolicy has no egress to the internet, so the VPN client needs a rule for
+its endpoint, or it fails to connect. NetworkPolicies add up, so a separate one that
+selects the gateway pod does it without a copy of the default rules:
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: podexit-vpn-endpoint
+  namespace: podexit
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: podexit
+      app.kubernetes.io/component: gateway
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - ipBlock: {cidr: 203.0.113.10/32}
+      ports:
+        - {protocol: UDP, port: 51820}
+```
+
+Another VPN client container goes into `gateway.extraContainers` instead of
+`exit.vpn.gluetun`, with `NET_ADMIN` and the interface named in `exit.vpn.interface`.
 
 The routed namespaces must exist before the install. The release namespace cannot be
 routed.
@@ -180,6 +206,7 @@ Value|Description|Default
 `cluster.dnsServers` | Cluster DNS servers. Empty reads them from the gateway pod | `[]`
 `cluster.apiServerCIDRs` | API server networks. Empty reads the ClusterIP and the endpoints of `default/kubernetes` at startup, and the NetworkPolicy allows ports 443 and 6443 to the private ranges and `cluster.localCIDRs` | `[]`
 `exit.vpn.interface` | Interface of the VPN container | `tun0`
+`exit.vpn.gluetun.*` | Gluetun as the VPN client: `enabled`, `image`, `env`, `envFrom`, `resources`, `volumeMounts` | disabled
 `tunnel.driver` | `fou`, `gue`, `ipip` or `vxlan`, see [Tunnel drivers](#tunnel-drivers) | `fou`
 `tunnel.ipv4`, `tunnel.ipv6` | Tunnel address ranges. Empty switches the family off | `198.18.0.0/15`, `fdd1:f776:87a9::/64`
 `tunnel.outerFamily` | Family of the tunnel packets, `ipv4` or `ipv6` | `ipv4`
@@ -195,12 +222,36 @@ Value|Description|Default
 `guardPolicy.requireSidecar` | Admission policy that rejects routed pods without the sidecar | `true`
 `controller.denyPrivileged` | Reject routed pods with privileged containers or `NET_ADMIN` / `SYS_ADMIN` | `true`
 `networkPolicy.enabled` | Render the NetworkPolicies | `true`
+`networkPolicy.clients`, `networkPolicy.gateway`, `networkPolicy.controller` | NetworkPolicy specs of the routed pods (in every routed namespace), the gateway and the controller, rendered through `tpl`. A value replaces the default spec list by list, so a changed `egress` needs the default rules copied into it | -
 `tls.existingSecret` | Secret with the webhook certificate. Empty lets the controller create one, see [docs/webhook-certificate.md](docs/webhook-certificate.md) | -
 `tls.caBundle` | CA of `tls.existingSecret` | -
 `gateway.extraContainers`, `gateway.extraInitContainers`, `gateway.extraVolumes` | VPN container and its volumes. A container here enables VPN mode | `[]`
 `controller.*`, `gateway.*` | Resources, scheduling, annotations and labels | -
 
 [values.yaml](charts/podexit/values.yaml) describes every value.
+
+## Leak protection
+
+Two layers keep traffic off the wrong path. The nftables rules of podexit cover what
+depends on the routing inside a pod: which interface traffic leaves, forwarded and DNATed
+traffic, the DNS redirect. They need no knowledge of the environment. The NetworkPolicies
+cover which addresses a pod may reach. They need the environment (CIDRs, VPN endpoints),
+which the operator supplies, and they hold against a compromised pod, since the CNI
+enforces them outside the pod.
+
+| Traffic | Protection | Failure mode |
+|---|---|---|
+| Routed pods to the internet | The forward chain of the gateway accepts forwards only out of the exit interface | Fails closed: with a missing or broken VPN container the traffic has no exit |
+| Routed pods directly | The nftables rules of the sidecar and `networkPolicy.clients` | Both must be bypassed |
+| DNS of routed pods | The forwarder of the gateway binds its upstream sockets to the exit interface (`SO_BINDTODEVICE`). Queries for the cluster domains go to the cluster DNS over `eth0` | A query fails while the exit is down |
+| Own traffic of the gateway pod (VPN client IP checks, updater, API calls of podexit) | `networkPolicy.gateway` has no internet egress by default | A missing rule for the VPN endpoint makes the VPN fail to connect |
+
+The gap: with a CNI that does not enforce NetworkPolicy, the own traffic of the VPN client
+can leave over `eth0` while the VPN is down. It carries no data of routed pods.
+
+The gluetun firewall stays off. It sets the FORWARD policy to DROP, which blocks the
+tunnel and the forwarded traffic, and it needs the cluster CIDRs to let the cluster
+traffic through. The forward chain of podexit and the NetworkPolicies do its job.
 
 ## Security
 
