@@ -34,10 +34,13 @@ routedNamespaces: []
 cluster:
   # -- Cluster DNS domain, for the FQDN of the gateway Service that the controller resolves
   domain: cluster.local
-  # -- REQUIRED while tunnel.ipv4 is set (the default). Pod CIDR of IPv4, which the IPv4
-  # tunnel mirrors.
+  # -- REQUIRED while tunnel.ipv4 is set (the default) or tunnel.outerFamily is ipv4. Pod
+  # CIDR of IPv4, which the IPv4 tunnel mirrors. A client takes the gateway pod IP of an
+  # IPv4 outer tunnel only from inside it.
   podCIDRIPv4: ""
-  # -- Pod CIDR of IPv6. Only the reverse DNS names of the pod IPs depend on it, optional.
+  # -- REQUIRED while tunnel.outerFamily is ipv6, optional otherwise. Pod CIDR of IPv6. A
+  # client takes the gateway pod IP of an IPv6 outer tunnel only from inside it, and the
+  # reverse DNS names of the pod IPs depend on it.
   podCIDRIPv6: ""
   # -- Service CIDRs, optional. Their reverse DNS names go to the Kubernetes DNS servers.
   serviceCIDRs: []
@@ -49,9 +52,7 @@ cluster:
   # server, both derived. List what the pods must reach in the cluster: the pod and service
   # networks, the node network (a kubelet or a node-local service) and the LAN. A k3s
   # cluster with default networks lists [10.42.0.0/16, 10.43.0.0/16] and its node network.
-  # With Cilium socket load balancing or another CNI that resolves a Service before the
-  # packet leaves the pod, the cluster DNS pod IP is not derived, so the pod network of
-  # cluster.podCIDRIPv4 belongs in this list. Entries that cover the in-tunnel resolvers
+  # Entries that cover the in-tunnel resolvers
   # of VPN providers (Mullvad 10.64.0.1, ProtonVPN 10.2.0.1, IVPN 172.16.0.1) send their
   # queries around the VPN, so a wide private range such as 10.0.0.0/8 bypasses the VPN
   # for these resolvers. The tunnel prefixes must not overlap any entry, nor any network
@@ -393,8 +394,10 @@ networkPolicy:
           - {protocol: UDP, port: '{{ include "podexit.clientPort" (list . 1) }}'}
   # -- NetworkPolicy spec for the gateway pod: ingress from the routed namespaces on the
   # control and tunnel ports, from the controller on the control port and the health port,
-  # egress to the API server (cluster.apiServerCIDRs, for the pod watch), kube-dns, the routed namespaces on the tunnel ports and the VPN endpoints
-  # (anywhere in direct mode).
+  # egress to the API server, kube-dns, the routed namespaces on the tunnel ports and the
+  # VPN endpoints (anywhere in direct mode). The API server is cluster.apiServerCIDRs, for the
+  # pod watch. Without it the rule allows ports 443 and 6443 to the private ranges and
+  # cluster.localCIDRs.
   # Empty renders the built-in spec, a non-empty spec replaces it.
   gateway: {}
   # -- NetworkPolicy spec for the controller pods: egress to the gateway on the control port,

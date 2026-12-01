@@ -24,6 +24,7 @@ address of one node.
 - [How it works](#how-it-works)
 - [Install](#install)
 - [Compatibility](#compatibility)
+- [Upgrading](#upgrading)
 - [Tunnel drivers](#tunnel-drivers)
 - [Configuration](#configuration)
 - [Security](#security)
@@ -117,7 +118,7 @@ routed.
 ## Compatibility
 
 Tested with the e2e tests on Kubernetes 1.37 (kind 0.33.0), with Cilium 1.20.5, Calico
-3.33.1, flannel 0.28.11 and kube-router 2.12.0.
+3.33.1, flannel 0.28.11 and kube-router 2.12.0, in direct mode and in vpn mode.
 
 | | Cilium | Calico | flannel | kube-router | kindnet |
 |---|---|---|---|---|---|
@@ -139,13 +140,18 @@ Limits of the empty `cluster.localCIDRs`:
 
 - A routed pod with strict reverse path filtering (`rp_filter=1`) in its network
   namespace drops connections that arrive over `eth0` from a source its main routing table
-  does not route over `eth0`. The sidecar cannot set sysctls. The default of most CNIs is
-  loose (`2`), and a pod that sets `1` needs the source in `cluster.localCIDRs`.
-- A CNI with socket load balancing (Cilium) resolves a Service inside the pod, so the
-  gateway sees the CoreDNS pod IP and not the cluster DNS address. The pod network of the
-  cluster belongs in `cluster.localCIDRs` then.
-- The gateway reads the endpoints of `default/kubernetes` once at startup. A change of the
-  control plane addresses needs a gateway restart, or `cluster.apiServerCIDRs`.
+  does not route over `eth0`. The netns default is `0`, so the case needs a pod that sets
+  `1` itself. The sidecar cannot set sysctls, and such a pod needs the source in
+  `cluster.localCIDRs`.
+- The gateway in vpn mode reads the endpoints of `default/kubernetes` once at startup. A
+  change of the API server addresses needs a gateway restart, unless
+  `cluster.apiServerCIDRs` names them.
+
+## Upgrading
+
+Changing `tunnel.ipv6` changes the wire digest, so the controller replaces all routed pods
+at once, outside `evict.window`. Pinning `tunnel.ipv6` to `2001:2::/64`, the earlier
+default, keeps the digest and avoids the replacement.
 
 ## Tunnel drivers
 
@@ -167,8 +173,8 @@ the tunnel packets are IPv6, which adds 20 bytes and needs `fou6` or `ip6_tunnel
 Value|Description|Default
 -|-|-
 `routedNamespaces` | Namespaces whose pods are routed, required | `[]`
-`cluster.podCIDRIPv4` | IPv4 pod CIDR, required while `tunnel.ipv4` is set | -
-`cluster.podCIDRIPv6` | IPv6 pod CIDR, for reverse DNS of pod IPs | -
+`cluster.podCIDRIPv4` | IPv4 pod CIDR, required while `tunnel.ipv4` is set or `tunnel.outerFamily` is `ipv4`. A client takes the gateway pod IP of an IPv4 outer tunnel only from inside it | -
+`cluster.podCIDRIPv6` | IPv6 pod CIDR, required while `tunnel.outerFamily` is `ipv6`. A client takes the gateway pod IP of an IPv6 outer tunnel only from inside it. Also used for reverse DNS of pod IPs | -
 `cluster.serviceCIDRs` | Service CIDRs, for reverse DNS of service IPs | `[]`
 `cluster.localCIDRs` | Networks the routed pods reach directly, outside the tunnel and the VPN. Empty reaches nothing in the cluster or the LAN | `[]`
 `cluster.dnsServers` | Cluster DNS servers. Empty reads them from the gateway pod | `[]`
@@ -201,8 +207,8 @@ Value|Description|Default
 
 - A routed pod reaches nothing in the cluster or the LAN over `eth0` unless
   `cluster.localCIDRs` lists it, so a compromised pod cannot probe them. In vpn mode the
-  gateway alone keeps its way to the cluster DNS and the API server, derived from the
-  cluster. The controller refuses to start while a tunnel prefix overlaps a pod, service
+  gateway alone keeps its way to the pod networks, the cluster DNS and the API server,
+  derived from the cluster. The controller refuses to start while a tunnel prefix overlaps a pod, service
   or node network, the API server, the cluster DNS or `cluster.localCIDRs`.
 - The gateway needs the Pod Security level `privileged` in the release namespace. It sets
   sysctls and runs with `NET_ADMIN`.
