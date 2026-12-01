@@ -34,9 +34,6 @@ const (
 	setTunnelPorts = "tunnel_ports"
 	setVXLANSrc    = "vxlan_src"  // + family digit: outer saddr . inner saddr pairs
 	setLocal       = "local"      // + family digit
-	setOwnEgress   = "own_egress" // + family digit
-	setVPNEndpts   = "vpn_endpoints"
-	setVPNPorts    = "vpn_ports"
 	setPeerAllow   = "peer_allow" // + family digit: mark . daddr
 	setPeerPairs   = "peer_pairs" // + family digit: saddr . daddr
 	setPeerGroup   = "peer_"      // + scope + family digit: saddr -> mark
@@ -108,14 +105,12 @@ type gateway struct {
 	l3    bool
 	sets  []Set
 	local map[addr.Family]bool
-	// ownEgress marks the families with an own egress set.
-	ownEgress map[addr.Family]bool
 }
 
 // RenderGateway turns a spec into the rule set of table inet podexit. It is pure
 // and fails on a spec that cannot be rendered.
 func RenderGateway(s GatewaySpec) (Ruleset, error) {
-	g := &gateway{s: s, pod: s.PodInterface, exit: s.ExitInterface, local: map[addr.Family]bool{}, ownEgress: map[addr.Family]bool{}}
+	g := &gateway{s: s, pod: s.PodInterface, exit: s.ExitInterface, local: map[addr.Family]bool{}}
 	if g.pod == "" {
 		g.pod = DefaultPodInterface
 	}
@@ -151,8 +146,8 @@ func (g *gateway) check() error {
 			errs = append(errs, fmt.Errorf("exit interface %q is not a valid interface name", s.ExitInterface))
 		}
 	case config.ExitDirect:
-		if s.ExitInterface != "" || len(s.VPNEndpoints) > 0 || len(s.VPNPorts) > 0 || len(s.Forwards) > 0 {
-			errs = append(errs, errors.New("exit interface, VPN endpoints and ports and forwards need exit mode vpn"))
+		if s.ExitInterface != "" || len(s.Forwards) > 0 {
+			errs = append(errs, errors.New("exit interface and forwards need exit mode vpn"))
 		}
 	default:
 		errs = append(errs, fmt.Errorf("invalid exit mode %q", s.Exit))
@@ -283,59 +278,11 @@ func (g *gateway) buildSets() error {
 			g.local[f] = true
 		}
 	}
-	if g.vpn {
-		for _, f := range addr.Families {
-			var ps []netip.Prefix
-			for _, p := range g.s.OwnEgress {
-				if addr.FamilyOf(p.Addr()) == f {
-					ps = append(ps, p)
-				}
-			}
-			if len(ps) > 0 {
-				g.sets = append(g.sets, intervalSet(setOwnEgress+famDigit(f), keyType(f), ps))
-				g.ownEgress[f] = true
-			}
-		}
-		if err := g.vpnSets(); err != nil {
-			return err
-		}
-	}
 	return g.peerSets(add)
 }
 
 // usesPorts reports whether the driver is matched by UDP ports from the peers.
 func (g *gateway) usesPorts() bool { return g.s.Driver == tunnel.FOU || g.s.Driver == tunnel.GUE }
-
-func (g *gateway) vpnSets() error {
-	for _, f := range addr.Families {
-		var es []entry
-		for _, a := range g.s.VPNEndpoints {
-			if addr.FamilyOf(a) == f {
-				es = append(es, entry{key: []val{vAddr(a)}})
-			}
-		}
-		if len(es) == 0 {
-			continue
-		}
-		set, err := buildSet(setVPNEndpts+famDigit(f), []KeyType{keyType(f)}, "", es)
-		if err != nil {
-			return err
-		}
-		g.sets = append(g.sets, set)
-	}
-	if len(g.s.VPNPorts) > 0 {
-		var es []entry
-		for _, p := range g.s.VPNPorts {
-			es = append(es, entry{key: []val{vPort(p)}})
-		}
-		set, err := buildSet(setVPNPorts, []KeyType{TypePort}, "", es)
-		if err != nil {
-			return err
-		}
-		g.sets = append(g.sets, set)
-	}
-	return nil
-}
 
 // scopes are the group scopes in rule order.
 var scopes = []annot.Scope{annot.ScopeWorkload, annot.ScopeNamespace, annot.ScopeCluster}
@@ -595,24 +542,10 @@ func (g *gateway) output() Chain {
 		rule(CTMatch{Key: "state", Flags: []string{"established", "related"}}, Accept),
 	)
 	if g.vpn {
-		if g.hasSet(setVPNPorts) {
-			for _, f := range addr.Families {
-				if !g.hasSet(setVPNEndpts + famDigit(f)) {
-					continue
-				}
-				for _, p := range []Field{UDPDport, TCPDport} {
-					c.Rules = append(c.Rules, rule(Is(OIfName, g.pod), In(setVPNEndpts+famDigit(f), daddr(f)), In(setVPNPorts, p), Accept))
-				}
-			}
-		}
-		for _, f := range addr.Families {
-			if g.local[f] {
-				c.Rules = append(c.Rules, rule(Is(OIfName, g.pod), In(setLocal+famDigit(f), daddr(f)), Accept))
-			}
-			if g.ownEgress[f] {
-				c.Rules = append(c.Rules, rule(Is(OIfName, g.pod), In(setOwnEgress+famDigit(f), daddr(f)), Accept))
-			}
-		}
+		// The gateway itself is not filtered. Its routes decide which traffic leaves
+		// over the pod interface and which enters the VPN, and the NetworkPolicy of the
+		// pod limits where it may go.
+		c.Rules = append(c.Rules, rule(Is(OIfName, g.pod), Accept))
 	}
 	c.Rules = append(c.Rules, rule(Is(OIfName, g.exit), Accept), rule(toTunnel, Accept))
 	return c

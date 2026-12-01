@@ -31,8 +31,6 @@ var prodArgs = []string{
 	"-tunnel-timeout=45s",
 	"-local-cidrs=10.0.0.0/8,192.168.0.0/16,100.64.0.0/10,fd42::/55,fd43::/108",
 	"-dns-kubernetes=10.43.0.10,fd43::a",
-	"-vpn-endpoints=213.152.161.151",
-	"-vpn-ports=1637",
 	"-forward-allow=vpn/qbittorrent=tcp/6517+udp/6517",
 	"-pod-cidr-ipv6=fd42::/56",
 	"-service-cidr=10.43.0.0/16,fd43::/112",
@@ -71,9 +69,6 @@ func TestGatewayProd(t *testing.T) {
 	}
 	if r.DNSUpstream != netip.MustParseAddrPort("127.0.0.1:53") || r.PeerTraffic != annot.ScopeNone || r.NAT.Mode != NATMasquerade {
 		t.Errorf("defaults: %v %v %v", r.DNSUpstream, r.PeerTraffic, r.NAT)
-	}
-	if !reflect.DeepEqual(r.VPNEndpoints, []netip.Addr{netip.MustParseAddr("213.152.161.151")}) || !reflect.DeepEqual(r.VPNPorts, []uint16{1637}) {
-		t.Errorf("vpn egress: %v %v", r.VPNEndpoints, r.VPNPorts)
 	}
 	wantRev := []netip.Prefix{netip.MustParsePrefix("10.42.0.0/16"), netip.MustParsePrefix("fd42::/56"), netip.MustParsePrefix("10.43.0.0/16"), netip.MustParsePrefix("fd43::/112")}
 	if !reflect.DeepEqual(r.KubernetesReverse, wantRev) || r.HealthPort != 8081 {
@@ -169,16 +164,9 @@ func TestGatewayErrors(t *testing.T) {
 		{"timeout negative", []string{"-tunnel-timeout=-1s"}, "-tunnel-timeout -1s"},
 		// exit
 		{"vpn interface too long", []string{"-vpn-interface=averyveryverylongname"}, "not a valid interface name"},
-		{"vpn endpoint syntax", []string{"-vpn-endpoints=vpn.example.com"}, "invalid IP address"},
-		{"vpn port syntax", []string{"-vpn-ports=0"}, "invalid port"},
-		{"vpn port not a number", []string{"-vpn-ports=wg"}, "invalid port"},
-		{"endpoints without ports", []string{"-vpn-ports="}, "must be set together"},
-		{"ports without endpoints", []string{"-vpn-endpoints="}, "must be set together"},
 		// direct mode
-		{"direct with vpn interface", []string{"-exit=direct", "-dns-upstream=10.43.0.10", "-vpn-interface=wg0", "-vpn-endpoints=", "-vpn-ports="}, "-vpn-interface is set but -exit is direct"},
-		{"direct with vpn endpoints", []string{"-exit=direct", "-dns-upstream=10.43.0.10", "-vpn-interface=", "-vpn-ports="}, "-vpn-endpoints is set but -exit is direct"},
-		{"direct with vpn ports", []string{"-exit=direct", "-dns-upstream=10.43.0.10", "-vpn-interface=", "-vpn-endpoints="}, "-vpn-ports is set but -exit is direct"},
-		{"direct without dns upstream or kubernetes dns", []string{"-exit=direct", "-dns-kubernetes=", "-vpn-interface=", "-vpn-endpoints=", "-vpn-ports="}, "-dns-upstream is required with -exit direct"},
+		{"direct with vpn interface", []string{"-exit=direct", "-dns-upstream=10.43.0.10", "-vpn-interface=wg0"}, "-vpn-interface is set but -exit is direct"},
+		{"direct without dns upstream or kubernetes dns", []string{"-exit=direct", "-dns-kubernetes=", "-vpn-interface="}, "-dns-upstream is required with -exit direct"},
 		// dns
 		{"dns upstream is a name", []string{"-dns-upstream=dns.example.com:53"}, "must be an IP address"},
 		{"dns upstream syntax", []string{"-dns-upstream=::::"}, "-dns-upstream"},
@@ -236,7 +224,6 @@ func TestGatewayValid(t *testing.T) {
 		{"ipv4 off, the outer ipv4 still needs the pod cidr", []string{"-tunnel-ipv4="}},
 		{"ipv6 outer with its pod cidr", []string{"-tunnel-outer-family=ipv6", "-pod-cidr-ipv4=", "-tunnel-ipv4="}},
 		{"mtu from the exit interface", []string{"-tunnel-mtu=0"}},
-		{"no vpn egress allowed", []string{"-vpn-endpoints=", "-vpn-ports="}},
 		{"two forward-allow entries", []string{"-forward-allow=vpn/sonarr=tcp/8989@6+udp/53@4"}},
 		{"explicit upstream outside local cidrs", []string{"-dns-upstream=1.1.1.1"}},
 		{"upstream v6 with port", []string{"-dns-upstream=[2606:4700:4700::1111]:853"}},
@@ -246,10 +233,10 @@ func TestGatewayValid(t *testing.T) {
 		{"nat none", []string{"-nat=none"}},
 		{"peer traffic cluster", []string{"-peer-traffic=cluster"}},
 		{"empty forward-allow", []string{"-forward-allow="}},
-		{"dns kubernetes outside local cidrs in direct mode", []string{"-exit=direct", "-dns-kubernetes=169.254.20.10", "-dns-upstream=1.1.1.1", "-vpn-interface=", "-vpn-endpoints=", "-vpn-ports="}},
+		{"dns kubernetes outside local cidrs in direct mode", []string{"-exit=direct", "-dns-kubernetes=169.254.20.10", "-dns-upstream=1.1.1.1", "-vpn-interface="}},
 		{"node local dns in local cidrs in vpn mode", []string{"-dns-kubernetes=169.254.20.10", "-local-cidrs=10.0.0.0/8,169.254.20.10/32,fd42::/55,fd43::/108,100.64.0.0/10"}},
-		{"direct mode", []string{"-exit=direct", "-dns-upstream=1.1.1.1", "-vpn-interface=", "-vpn-endpoints=", "-vpn-ports="}},
-		{"dns upstream inside local cidrs in direct mode", []string{"-exit=direct", "-dns-upstream=10.43.0.10", "-vpn-interface=", "-vpn-endpoints=", "-vpn-ports="}},
+		{"direct mode", []string{"-exit=direct", "-dns-upstream=1.1.1.1", "-vpn-interface="}},
+		{"dns upstream inside local cidrs in direct mode", []string{"-exit=direct", "-dns-upstream=10.43.0.10", "-vpn-interface="}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -261,7 +248,7 @@ func TestGatewayValid(t *testing.T) {
 }
 
 func TestGatewayDirectResolved(t *testing.T) {
-	g := parseGateway(t, withArgs("-exit=direct", "-dns-upstream=10.43.0.10", "-vpn-interface=", "-vpn-endpoints=", "-vpn-ports=")...)
+	g := parseGateway(t, withArgs("-exit=direct", "-dns-upstream=10.43.0.10", "-vpn-interface=")...)
 	r, err := g.Resolve()
 	if err != nil {
 		t.Fatal(err)
@@ -557,7 +544,7 @@ func writeNameservers(t *testing.T, content string) string {
 
 func TestGatewayDNSFromFile(t *testing.T) {
 	file := writeNameservers(t, "10.43.0.10\nfd43::a\n")
-	direct := []string{"-exit=direct", "-vpn-interface=", "-vpn-endpoints=", "-vpn-ports="}
+	direct := []string{"-exit=direct", "-vpn-interface="}
 
 	// The file is read while -dns-kubernetes is empty.
 	r, err := parseGateway(t, withArgs("-dns-kubernetes=", "-dns-kubernetes-file="+file)...).Resolve()

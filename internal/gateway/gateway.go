@@ -448,7 +448,7 @@ func (a *Agent) routeConfig() route.GatewayConfig {
 	return route.GatewayConfig{
 		Device:      nft.DefaultPodInterface,
 		LocalCIDRs:  a.cfg.LocalCIDRs,
-		EgressCIDRs: a.ownEgress(),
+		EgressCIDRs: a.ownRoutes(),
 		Suppress:    a.cfg.Exit == config.ExitVPN,
 		Families:    a.cfg.Addr.Active(),
 		ReplyMark:   a.replyMark(),
@@ -465,12 +465,12 @@ func (a *Agent) replyMark() uint32 {
 	return nft.ReplyMark
 }
 
-// ownEgress are the destinations the gateway process reaches over the pod network
+// ownRoutes are the destinations the gateway process reaches over the pod network
 // itself in vpn mode, where the VPN owns the default route: the cluster DNS and the
 // API server, and the pod CIDRs, where it reaches its tunnel peers and, with a
 // Cilium socket load balancer, the DNS pods. -local-cidrs does not have to list
 // them. In direct mode the pod network is the exit, so there is nothing to add.
-func (a *Agent) ownEgress() []netip.Prefix {
+func (a *Agent) ownRoutes() []netip.Prefix {
 	if a.cfg.Exit != config.ExitVPN {
 		return nil
 	}
@@ -922,7 +922,6 @@ func (a *Agent) spec(carried, avail []addr.Family, _ *Table, peers []*Peer, forw
 	s := nft.GatewaySpec{
 		Exit:          cfg.Exit,
 		LocalCIDRs:    cfg.LocalCIDRs,
-		OwnEgress:     a.ownEgress(),
 		ReplyMark:     a.replyMark(),
 		Driver:        cfg.Flags.TunnelDriver,
 		OuterFamily:   cfg.OuterFamily,
@@ -941,8 +940,6 @@ func (a *Agent) spec(carried, avail []addr.Family, _ *Table, peers []*Peer, forw
 	}
 	if cfg.Exit == config.ExitVPN {
 		s.ExitInterface = cfg.VPNInterface
-		s.VPNEndpoints = cfg.VPNEndpoints
-		s.VPNPorts = cfg.VPNPorts
 	}
 	for _, f := range carried {
 		s.TunnelPrefixes = append(s.TunnelPrefixes, cfg.Addr.Prefix(f))

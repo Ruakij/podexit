@@ -414,22 +414,17 @@ if [ "$(exitmode -f "$chart/ci/ipip-values.yaml" --set-json 'gateway.extraInitCo
 fi
 # Direct mode: no VPN flags, the gateway egress is open (eth0 is the exit).
 dir=$(helm template ci "$chart" -n "$release_ns" -f "$chart/ci/ipip-values.yaml")
-if printf '%s\n' "$dir" | grep -q -E -- '- -vpn-(interface|endpoints|ports)='; then
+if printf '%s\n' "$dir" | grep -q -E -- '- -vpn-interface='; then
 	echo "direct mode renders VPN flags" >&2
 	fail=1
 fi
-if ! printf '%s\n' "$dir" | awk -v RS='---' '/\nkind: NetworkPolicy\n/ && /name: ci-podexit-gateway\n/ && /\n    - \{\}\n/ { ok = 1 } END { exit !ok }'; then
+if ! printf '%s\n' "$dir" | awk -v RS='---' '/\nkind: NetworkPolicy\n/ && /name: ci-podexit-gateway\n/ && /\n  - \{\}\n/ { ok = 1 } END { exit !ok }'; then
 	echo "direct mode: the gateway NetworkPolicy has no open egress rule" >&2
 	fail=1
 fi
 vpn=$(helm template ci "$chart" -n "$release_ns" -f "$chart/ci/fou-vpn-values.yaml")
-if printf '%s\n' "$vpn" | awk -v RS='---' '/\nkind: NetworkPolicy\n/ && /name: ci-podexit-gateway\n/ && /\n    - \{\}\n/ { bad = 1 } END { exit !bad }' || ! printf '%s\n' "$vpn" | grep -q -- '- -vpn-interface=wg0'; then
+if printf '%s\n' "$vpn" | awk -v RS='---' '/\nkind: NetworkPolicy\n/ && /name: ci-podexit-gateway\n/ && /\n  - \{\}\n/ { bad = 1 } END { exit !bad }' || ! printf '%s\n' "$vpn" | grep -q -- '- -vpn-interface=wg0'; then
 	echo "vpn mode: open gateway egress or no VPN flags" >&2
-	fail=1
-fi
-# VPN endpoints without a VPN container are an error, not a silent no-op.
-if helm template ci "$chart" -n "$release_ns" -f "$chart/ci/ipip-values.yaml" --set 'exit.vpn.endpoints={192.0.2.1}' --set 'exit.vpn.ports={1637}' >/dev/null 2>&1; then
-	echo "exit.vpn.endpoints is accepted without a VPN container" >&2
 	fail=1
 fi
 if helm template ci "$chart" -n "$release_ns" -f "$chart/ci/ipip-values.yaml" --set exit.vpn.interface=wg0 >/dev/null 2>&1; then

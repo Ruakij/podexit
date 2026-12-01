@@ -37,7 +37,6 @@ func testConfig(t testing.TB, extra ...string) *config.ResolvedGateway {
 		"-gateway-service=gw.vpn.svc.cluster.local", "-image=podexit:test", "-routed-namespaces=vpn", "-pod-cidr-ipv4=10.42.0.0/16",
 		"-tunnel-ipv4=198.18.0.0/15", "-tunnel-ipv6=fd00:172:16::/64", "-vpn-interface=wg0",
 		"-local-cidrs=10.0.0.0/8,100.64.0.0/10,fd42::/55", "-dns-kubernetes=10.43.0.10",
-		"-vpn-endpoints=213.152.161.151", "-vpn-ports=1637",
 	}, extra...)
 	var g config.Gateway
 	fs := flag.NewFlagSet("gateway", flag.ContinueOnError)

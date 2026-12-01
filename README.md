@@ -180,7 +180,6 @@ Value|Description|Default
 `cluster.dnsServers` | Cluster DNS servers. Empty reads them from the gateway pod | `[]`
 `cluster.apiServerCIDRs` | API server networks. Empty reads the ClusterIP and the endpoints of `default/kubernetes` at startup, and the NetworkPolicy allows ports 443 and 6443 to the private ranges and `cluster.localCIDRs` | `[]`
 `exit.vpn.interface` | Interface of the VPN container | `tun0`
-`exit.vpn.endpoints`, `exit.vpn.ports` | VPN servers the VPN container may reach outside the VPN. Empty allows none | `[]`
 `tunnel.driver` | `fou`, `gue`, `ipip` or `vxlan`, see [Tunnel drivers](#tunnel-drivers) | `fou`
 `tunnel.ipv4`, `tunnel.ipv6` | Tunnel address ranges. Empty switches the family off | `198.18.0.0/15`, `fdd1:f776:87a9::/64`
 `tunnel.outerFamily` | Family of the tunnel packets, `ipv4` or `ipv6` | `ipv4`

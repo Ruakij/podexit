@@ -76,10 +76,6 @@ spec:
             - -exit={{ include "podexit.exitMode" . }}
             {{- if eq (include "podexit.exitMode" .) "vpn" }}
             - -vpn-interface={{ .Values.exit.vpn.interface }}
-            {{- if .Values.exit.vpn.endpoints }}
-            - -vpn-endpoints={{ join "," .Values.exit.vpn.endpoints }}
-            - -vpn-ports={{ join "," .Values.exit.vpn.ports }}
-            {{- end }}
             {{- end }}
             {{- if .Values.cluster.dnsServers }}
             - -dns-kubernetes={{ join "," .Values.cluster.dnsServers }}

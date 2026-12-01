@@ -163,10 +163,9 @@ func TestApplyGatewayCases(t *testing.T) {
 	gw.run("nft", "add", "rule", "inet", "other", "c", "counter")
 
 	cases := map[string]func(*GatewaySpec){
-		"fou":          func(*GatewaySpec) {},
-		"no peers":     func(s *GatewaySpec) { s.Peers = nil },
-		"ipv6 off":     func(s *GatewaySpec) { s.IPv6Available = false },
-		"no endpoints": func(s *GatewaySpec) { s.VPNEndpoints, s.VPNPorts = nil, nil },
+		"fou":      func(*GatewaySpec) {},
+		"no peers": func(s *GatewaySpec) { s.Peers = nil },
+		"ipv6 off": func(s *GatewaySpec) { s.IPv6Available = false },
 		"gue outer v6": func(s *GatewaySpec) {
 			s.Driver, s.OuterFamily = tunnel.GUE, addr.IPv6
 			s.TunnelPorts = []tunnel.Port{{Proto: "udp", Number: 5557}}
@@ -199,7 +198,7 @@ func TestApplyGatewayCases(t *testing.T) {
 		},
 		"nat none": func(s *GatewaySpec) { s.NAT = config.NATNone },
 		"direct": func(s *GatewaySpec) {
-			s.Exit, s.ExitInterface, s.VPNEndpoints, s.VPNPorts = config.ExitDirect, "", nil, nil
+			s.Exit, s.ExitInterface = config.ExitDirect, ""
 		},
 		"peer traffic": func(s *GatewaySpec) { s.PeerTraffic = peerTrafficSample() },
 	}

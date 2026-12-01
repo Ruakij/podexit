@@ -675,8 +675,6 @@ func vpnValues(clientKey, serverPub string) string {
 	return fmt.Sprintf(`exit:
   vpn:
     interface: wg0
-    endpoints: [%[1]s]
-    ports: [%[2]s]
 gateway:
   extraContainers:
     - name: wireguard
@@ -721,6 +719,33 @@ func startVPNServer(t *testing.T) string {
 		vpnServerAddr, serverKey, vpnPort, clientPub, vpnClientAddr)
 	gen(setup)
 	t.Cleanup(func() { _, _ = run("docker", "exec", echoName, "ip", "link", "del", "wgsrv") })
+	// The default gateway NetworkPolicy has no egress to the VPN server, so the test adds it.
+	policy := fmt.Sprintf(`apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: e2e-vpn-endpoint
+  namespace: %s
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: podexit
+      app.kubernetes.io/component: gateway
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - ipBlock: {cidr: %s/32}
+      ports:
+        - {protocol: UDP, port: %s}
+`, releaseNS, echoIP, vpnPort)
+	if _, err := kubectl("create", "namespace", releaseNS); err != nil && !strings.Contains(err.Error(), "already exists") {
+		t.Fatal(err)
+	}
+	if _, err := create(policy); err != nil && !strings.Contains(err.Error(), "already exists") {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = kubectl("-n", releaseNS, "delete", "networkpolicy", "e2e-vpn-endpoint", "--ignore-not-found")
+	})
 	path := filepath.Join(t.TempDir(), "vpn-values.yaml")
 	if err := os.WriteFile(path, []byte(vpnValues(clientKey, serverPub)), 0o600); err != nil {
 		t.Fatal(err)

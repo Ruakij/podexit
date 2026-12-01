@@ -271,7 +271,7 @@ func TestReadinessFollowsReconcileAndExit(t *testing.T) {
 
 // Direct mode has no VPN interface, so the exit state does not gate readiness.
 func TestDirectModeIsReadyWithoutExitFamilies(t *testing.T) {
-	cfg := testConfig(t, "-exit=direct", "-vpn-interface=", "-vpn-endpoints=", "-vpn-ports=", "-dns-upstream=1.1.1.1")
+	cfg := testConfig(t, "-exit=direct", "-vpn-interface=", "-dns-upstream=1.1.1.1")
 	r := newRig(t, cfg, mkPod("a", "10.42.1.5", 0))
 	r.ex.set(exit.State{})
 	r.reconcile(t)
@@ -397,12 +397,12 @@ func TestForwardsNeedAGrant(t *testing.T) {
 }
 
 func TestDirectModeHasNoForwardsOrVPNEgress(t *testing.T) {
-	cfg := testConfig(t, "-exit=direct", "-vpn-interface=", "-vpn-endpoints=", "-vpn-ports=", "-dns-upstream=1.1.1.1", "-forward-allow=vpn/qb=tcp/6517")
+	cfg := testConfig(t, "-exit=direct", "-vpn-interface=", "-dns-upstream=1.1.1.1", "-forward-allow=vpn/qb=tcp/6517")
 	r := newRig(t, cfg, mkPod("a", "10.42.1.5", 0, withAnn(annot.KeyPorts, "tcp/6517"), func(p *corev1.Pod) { p.Spec.ServiceAccountName = "qb" }))
 	r.ex.set(exitState(true, true, 1500))
 	r.reconcile(t)
 	s := r.fw.last(t)
-	if s.Exit != config.ExitDirect || s.ExitInterface != "" || len(s.VPNEndpoints) != 0 || len(s.Forwards) != 0 {
+	if s.Exit != config.ExitDirect || s.ExitInterface != "" || len(s.Forwards) != 0 {
 		t.Errorf("spec: %+v", s)
 	}
 	if rc := r.rt.cfgs[len(r.rt.cfgs)-1]; rc.Suppress {
@@ -428,7 +428,7 @@ func pfx(ss ...string) []netip.Prefix {
 	return out
 }
 
-func TestOwnEgressIsDerived(t *testing.T) {
+func TestOwnRoutesIsDerived(t *testing.T) {
 	// The local CIDRs of the test configuration do not contain the discovered addresses.
 	cfg := testConfig(t, "-dns-kubernetes=169.254.20.10,fd99::a")
 	r := newRig(t, cfg)
@@ -441,19 +441,16 @@ func TestOwnEgressIsDerived(t *testing.T) {
 	}
 	// The pod CIDR is the peer network of the tunnel and the home of the DNS pods.
 	want := pfx("10.42.0.0/16", "169.254.20.10/32", "fd99::a/128", "10.43.0.1/32", "192.168.1.10/32")
-	if got := r.a.ownEgress(); !slices.Equal(got, want) {
-		t.Errorf("ownEgress = %v, want %v", got, want)
+	if got := r.a.ownRoutes(); !slices.Equal(got, want) {
+		t.Errorf("ownRoutes = %v, want %v", got, want)
 	}
 	r.reconcile(t)
-	if got := r.fw.last(t).OwnEgress; !slices.Equal(got, want) {
-		t.Errorf("table own egress = %v, want %v", got, want)
-	}
 	if rc := r.rt.cfgs[len(r.rt.cfgs)-1]; !slices.Equal(rc.EgressCIDRs, want) {
 		t.Errorf("route egress = %v, want %v", rc.EgressCIDRs, want)
 	}
 }
 
-func TestOwnEgressWithAPIServerCIDRs(t *testing.T) {
+func TestOwnRoutesWithAPIServerCIDRs(t *testing.T) {
 	cfg := testConfig(t, "-api-server-cidrs=192.168.1.0/24")
 	r := newRig(t, cfg)
 	r.a.apiAddrs = []netip.Addr{netip.MustParseAddr("10.43.0.1")}
@@ -465,18 +462,18 @@ func TestOwnEgressWithAPIServerCIDRs(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := pfx("192.168.1.0/24", "10.42.0.0/16", "10.43.0.10/32", "10.43.0.1/32")
-	if got := r.a.ownEgress(); !slices.Equal(got, want) {
-		t.Errorf("ownEgress = %v, want %v", got, want)
+	if got := r.a.ownRoutes(); !slices.Equal(got, want) {
+		t.Errorf("ownRoutes = %v, want %v", got, want)
 	}
 }
 
-func TestOwnEgressHasBothPodCIDRs(t *testing.T) {
+func TestOwnRoutesHasBothPodCIDRs(t *testing.T) {
 	cfg := testConfig(t, "-pod-cidr-ipv6=fd42::/56", "-dns-kubernetes=10.43.0.10")
 	r := newRig(t, cfg)
-	got := r.a.ownEgress()
+	got := r.a.ownRoutes()
 	for _, want := range pfx("10.42.0.0/16", "fd42::/56") {
 		if !slices.Contains(got, want) {
-			t.Errorf("own egress %v misses the pod CIDR %s", got, want)
+			t.Errorf("own routes %v misses the pod CIDR %s", got, want)
 		}
 	}
 }
@@ -490,7 +487,7 @@ func TestReplyMarkIsVPNOnly(t *testing.T) {
 	if rc := r.rt.cfgs[len(r.rt.cfgs)-1]; rc.ReplyMark != nft.ReplyMark {
 		t.Errorf("vpn route reply mark = %#x, want %#x", rc.ReplyMark, nft.ReplyMark)
 	}
-	d := newRig(t, testConfig(t, "-exit=direct", "-vpn-interface=", "-vpn-endpoints=", "-vpn-ports="))
+	d := newRig(t, testConfig(t, "-exit=direct", "-vpn-interface="))
 	d.reconcile(t)
 	if got := d.fw.last(t).ReplyMark; got != 0 {
 		t.Errorf("direct table reply mark = %#x, want none", got)
@@ -500,12 +497,12 @@ func TestReplyMarkIsVPNOnly(t *testing.T) {
 	}
 }
 
-func TestOwnEgressDirectMode(t *testing.T) {
-	cfg := testConfig(t, "-exit=direct", "-vpn-interface=", "-vpn-endpoints=", "-vpn-ports=")
+func TestOwnRoutesDirectMode(t *testing.T) {
+	cfg := testConfig(t, "-exit=direct", "-vpn-interface=")
 	r := newRig(t, cfg)
 	r.a.apiAddrs = []netip.Addr{netip.MustParseAddr("10.43.0.1")}
-	if got := r.a.ownEgress(); got != nil {
-		t.Errorf("direct mode own egress = %v, want none", got)
+	if got := r.a.ownRoutes(); got != nil {
+		t.Errorf("direct mode own routes = %v, want none", got)
 	}
 }
 
@@ -624,7 +621,7 @@ func TestTunnelMTU(t *testing.T) {
 		{"the device caps", nil, 1400, 1500, 1372, []addr.Family{addr.IPv4, addr.IPv6}},
 		{"tunnel-mtu replaces the exit MTU", []string{"-tunnel-mtu=1300"}, 1500, 1420, 1300, []addr.Family{addr.IPv4, addr.IPv6}},
 		{"vxlan overhead", []string{"-tunnel-driver=vxlan"}, 1400, 1500, 1350, []addr.Family{addr.IPv4, addr.IPv6}},
-		{"direct mode ignores the exit MTU", []string{"-exit=direct", "-vpn-interface=", "-vpn-endpoints=", "-vpn-ports=", "-dns-upstream=1.1.1.1"}, 1500, 1200, 1472, []addr.Family{addr.IPv4, addr.IPv6}},
+		{"direct mode ignores the exit MTU", []string{"-exit=direct", "-vpn-interface=", "-dns-upstream=1.1.1.1"}, 1500, 1200, 1472, []addr.Family{addr.IPv4, addr.IPv6}},
 		{"IPv6 needs 1280", []string{"-tunnel-driver=gue"}, 1300, 1500, 1268, []addr.Family{addr.IPv4}},
 	}
 	for _, tt := range tests {

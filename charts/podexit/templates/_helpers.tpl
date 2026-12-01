@@ -161,9 +161,6 @@ Always, in gateway.extraInitContainers), direct otherwise.
 {{- fail "exit.mode is removed: the chart runs the gateway in vpn mode with gateway.extraContainers (or a native sidecar in gateway.extraInitContainers) and in direct mode without. Remove exit.mode" -}}
 {{- end -}}
 {{- if eq (include "podexit.exitMode" .) "direct" -}}
-{{- if or .Values.exit.vpn.endpoints .Values.exit.vpn.ports -}}
-{{- fail "exit.vpn.endpoints and exit.vpn.ports need a VPN container: add gateway.extraContainers, or remove them for the direct exit" -}}
-{{- end -}}
 {{- if ne (toString .Values.exit.vpn.interface) "tun0" -}}
 {{- fail "exit.vpn.interface needs a VPN container: add gateway.extraContainers, or remove it for the direct exit" -}}
 {{- end -}}
@@ -279,11 +276,59 @@ of the range, "" past the last range. Call with (list $ N "port"|"endPort").
 {{- end -}}
 
 {{- /*
+The peers of the routed namespaces for the default networkPolicy.gateway, as a JSON array
+for a "json:" item.
+*/ -}}
+{{- define "podexit.routedPeers" -}}
+{{- $peers := list -}}
+{{- range $ns := .Values.routedNamespaces -}}
+{{- $peers = append $peers (dict "namespaceSelector" (dict "matchLabels" (dict "kubernetes.io/metadata.name" $ns))) -}}
+{{- end -}}
+{{- toJson $peers -}}
+{{- end -}}
+
+{{- /* The API server peers (cluster.apiServerCIDRs) as a JSON array for a "json:" item. */ -}}
+{{- define "podexit.apiServerPeers" -}}
+{{- $peers := list -}}
+{{- range $cidr := include "podexit.apiServerCIDRs" . | fromJsonArray -}}
+{{- $peers = append $peers (dict "ipBlock" (dict "cidr" $cidr)) -}}
+{{- end -}}
+{{- toJson $peers -}}
+{{- end -}}
+
+{{- /*
+The open egress rule of the direct exit for the default networkPolicy.gateway, as a JSON
+array for a "json:" item: in direct mode the gateway eth0 is the exit, so it needs any
+destination. Empty in vpn mode.
+*/ -}}
+{{- define "podexit.directEgress" -}}
+{{- ternary "[{}]" "[]" (eq (include "podexit.exitMode" .) "direct") -}}
+{{- end -}}
+
+{{- /*
+Replaces every item that is a string "json:" plus a JSON array by the items of the array,
+so a tpl-rendered list can have a variable length. Returns the list as JSON.
+*/ -}}
+{{- define "podexit.splice" -}}
+{{- $out := list -}}
+{{- range $item := . -}}
+{{- if and (kindIs "string" $item) (hasPrefix "json:" $item) -}}
+{{- $out = concat $out (trimPrefix "json:" $item | fromJsonArray) -}}
+{{- else -}}
+{{- $out = append $out $item -}}
+{{- end -}}
+{{- end -}}
+{{- toJson $out -}}
+{{- end -}}
+
+{{- /*
 Renders a NetworkPolicy spec from the values. The spec goes through tpl, so it can
 use the release and the values. A template in YAML has to be quoted, so it yields a
 string: every all-digit port and endPort becomes an integer again, a port that
 renders empty is dropped, and a port that renders "any" removes the ports of its
-rule. Call with (list $ spec).
+rule. An item of ingress, egress, from or to that is the string "json:" plus a JSON array
+is replaced by the items of the array. A rule whose from or to list ends up empty is
+dropped, since an empty list matches every peer. Call with (list $ spec).
 */ -}}
 {{- define "podexit.policySpec" -}}
 {{- $root := index . 0 -}}
@@ -294,8 +339,15 @@ rule. Call with (list $ spec).
 {{- range $dir := list "ingress" "egress" -}}
 {{- if hasKey $spec $dir -}}
 {{- $rules := list -}}
-{{- range $rule := get $spec $dir -}}
+{{- range $rule := include "podexit.splice" (get $spec $dir) | fromJsonArray -}}
 {{- $keep := true -}}
+{{- range $side := list "from" "to" -}}
+{{- if and (kindIs "map" $rule) (hasKey $rule $side) -}}
+{{- $peers := include "podexit.splice" (get $rule $side) | fromJsonArray -}}
+{{- if and (not $peers) (get $rule $side) -}}{{- $keep = false -}}{{- end -}}
+{{- $_ := set $rule $side $peers -}}
+{{- end -}}
+{{- end -}}
 {{- if hasKey $rule "ports" -}}
 {{- $ports := list -}}
 {{- $any := false -}}

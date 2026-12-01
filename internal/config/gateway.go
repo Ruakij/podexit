@@ -61,8 +61,6 @@ type Gateway struct {
 	PeerTraffic string
 	NAT         string
 
-	VPNEndpoints List
-	VPNPorts     List
 	ForwardAllow RepeatedList
 
 	// ServiceCIDRs and the pod CIDRs select the reverse DNS names that the Kubernetes
@@ -97,8 +95,6 @@ func (g *Gateway) Register(fs *flag.FlagSet) {
 	fs.StringVar(&g.PeerTraffic, "peer-traffic", string(annot.ScopeNone), "widest scope of pod to pod traffic through the tunnel: none, workload, namespace, cluster")
 	fs.StringVar(&g.NAT, "nat", NATMasquerade, "source NAT out of the exit: masquerade, none or snat:<ipv4>,<ipv6>")
 
-	fs.Var(&g.VPNEndpoints, "vpn-endpoints", "comma separated VPN server addresses that may be reached outside the VPN, empty blocks all egress outside the VPN; vpn mode only")
-	fs.Var(&g.VPNPorts, "vpn-ports", "comma separated ports on -vpn-endpoints; vpn mode only")
 	fs.Var(&g.ForwardAllow, "forward-allow", "grant a ServiceAccount inbound forwards, <namespace>/<serviceaccount>=<proto>/<port>[@4|@6][+...], repeatable")
 
 	fs.Var(&g.ServiceCIDRs, "service-cidr", "comma separated service CIDRs, their reverse names are answered by -dns-kubernetes; optional")
@@ -138,8 +134,6 @@ type ResolvedGateway struct {
 	Exit string
 	// VPNInterface is the exit interface in vpn mode, empty in direct mode.
 	VPNInterface string
-	VPNEndpoints []netip.Addr
-	VPNPorts     []uint16
 
 	DNSUpstream netip.AddrPort
 	PeerTraffic annot.Scope
@@ -258,8 +252,6 @@ func (g Gateway) resolveExit(r *ResolvedGateway, errs *errList) {
 			set  bool
 		}{
 			{"vpn-interface", g.VPNInterface != ""},
-			{"vpn-endpoints", len(g.VPNEndpoints) > 0},
-			{"vpn-ports", len(g.VPNPorts) > 0},
 		} {
 			if f.set {
 				errs.addf("-%s is set but -exit is %s, there is no VPN", f.name, ExitDirect)
@@ -274,19 +266,6 @@ func (g Gateway) resolveExit(r *ResolvedGateway, errs *errList) {
 	}
 	if len(r.VPNInterface) > 15 || strings.ContainsAny(r.VPNInterface, "/ \t\n") {
 		errs.addf("-vpn-interface %q is not a valid interface name", r.VPNInterface)
-	}
-
-	r.VPNEndpoints = parseAddrs("vpn-endpoints", g.VPNEndpoints, errs)
-	for _, s := range g.VPNPorts {
-		p, err := parsePort(s)
-		if err != nil {
-			errs.addf("-vpn-ports: %w", err)
-			continue
-		}
-		r.VPNPorts = append(r.VPNPorts, p)
-	}
-	if (len(g.VPNEndpoints) == 0) != (len(g.VPNPorts) == 0) {
-		errs.addf("-vpn-endpoints and -vpn-ports must be set together, both empty blocks all egress outside the VPN")
 	}
 }
 

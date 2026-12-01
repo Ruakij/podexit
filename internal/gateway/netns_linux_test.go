@@ -113,7 +113,7 @@ type env struct {
 }
 
 func directConfig(t *testing.T, driver string) *config.ResolvedGateway {
-	return testConfig(t, "-pod-cidr-ipv4=10.199.0.0/24", "-tunnel-ipv4=198.18.0.0/23", "-exit=direct", "-vpn-interface=", "-vpn-endpoints=", "-vpn-ports=",
+	return testConfig(t, "-pod-cidr-ipv4=10.199.0.0/24", "-tunnel-ipv4=198.18.0.0/23", "-exit=direct", "-vpn-interface=",
 		"-dns-upstream=1.1.1.1", "-peer-traffic=namespace", "-tunnel-driver="+driver)
 }
 

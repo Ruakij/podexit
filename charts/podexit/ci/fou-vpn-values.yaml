@@ -11,8 +11,6 @@ tunnel:
 exit:
   vpn:
     interface: wg0
-    endpoints: [213.152.161.151]
-    ports: [1637]
 forwardAllow:
   - vpn/qbittorrent=tcp/6517+udp/6517
 gateway:

@@ -51,12 +51,9 @@ func gatewaySpec() GatewaySpec {
 	return GatewaySpec{
 		Exit:          config.ExitVPN,
 		ExitInterface: "tun0",
-		VPNEndpoints:  []netip.Addr{a("203.0.113.7"), a("2001:db8::7")},
-		VPNPorts:      []uint16{51820, 1194},
 		LocalCIDRs: []netip.Prefix{
 			pf("10.0.0.0/8"), pf("10.42.0.0/16"), pf("100.64.0.0/10"), pf("172.16.0.0/12"), pf("fd00::/8"),
 		},
-		OwnEgress:   []netip.Prefix{pf("169.254.20.10/32"), pf("192.168.1.10/32"), pf("fd12::53/128")},
 		ReplyMark:   ReplyMark,
 		Driver:      tunnel.FOU,
 		OuterFamily: addr.IPv4,
@@ -125,7 +122,6 @@ func TestRenderGateway(t *testing.T) {
 			}
 		}},
 		{"vpn-ipv6-unavailable", func(s *GatewaySpec) { s.IPv6Available = false }},
-		{"vpn-no-endpoints", func(s *GatewaySpec) { s.VPNEndpoints, s.VPNPorts = nil, nil }},
 		{"vpn-forwards", func(s *GatewaySpec) {
 			s.Forwards = []Forward{
 				{Proto: "tcp", Port: 6517, Family: addr.IPv4, Target: a("198.18.0.5")},
@@ -139,7 +135,7 @@ func TestRenderGateway(t *testing.T) {
 		}},
 		{"vpn-nat-none", func(s *GatewaySpec) { s.NAT = config.NATNone }},
 		{"direct", func(s *GatewaySpec) {
-			s.Exit, s.ExitInterface, s.VPNEndpoints, s.VPNPorts = config.ExitDirect, "", nil, nil
+			s.Exit, s.ExitInterface = config.ExitDirect, ""
 		}},
 		{"peer-traffic", func(s *GatewaySpec) {
 			s.PeerTraffic = peerTrafficSample()
@@ -183,9 +179,12 @@ func TestRenderGatewayIsStable(t *testing.T) {
 
 func TestRenderGatewayErrors(t *testing.T) {
 	cases := map[string]func(*GatewaySpec){
-		"unknown exit":             func(s *GatewaySpec) { s.Exit = "x" },
-		"vpn without interface":    func(s *GatewaySpec) { s.ExitInterface = "" },
-		"direct with endpoints":    func(s *GatewaySpec) { s.Exit, s.ExitInterface = config.ExitDirect, "" },
+		"unknown exit":          func(s *GatewaySpec) { s.Exit = "x" },
+		"vpn without interface": func(s *GatewaySpec) { s.ExitInterface = "" },
+		"direct with forwards": func(s *GatewaySpec) {
+			s.Exit, s.ExitInterface = config.ExitDirect, ""
+			s.Forwards = []Forward{{Proto: "tcp", Port: 6517, Family: addr.IPv4, Target: a("198.18.0.5")}}
+		},
 		"unknown driver":           func(s *GatewaySpec) { s.Driver = "x" },
 		"no outer family":          func(s *GatewaySpec) { s.OuterFamily = 0 },
 		"fou without ports":        func(s *GatewaySpec) { s.TunnelPorts = nil },

@@ -6,10 +6,6 @@ cluster:
 tunnel:
   driver: vxlan
   outerFamily: ipv6
-exit:
-  vpn:
-    endpoints: [2001:db8::1]
-    ports: [51820]
 gateway:
   extraContainers:
     - name: gluetun
