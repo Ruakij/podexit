@@ -390,6 +390,16 @@ func diagnoseControl() {
 		"--previous", "--ignore-errors", "--tail=60", "--prefix")
 }
 
+// diagnoseGatewayNetwork prints the routes, rules, reverse path filters, counters and the
+// nft table in the network namespace of the gateway pod, read through its wireguard
+// container of the vpn mode case.
+func diagnoseGatewayNetwork() {
+	diagnoseStep("-n", releaseNS, "exec", "deploy/podexit-gateway", "-c", "wireguard", "--", "sh", "-c",
+		"ip -4 rule; ip -4 route show table all; ip -s link show eth0; "+
+			"sysctl net.ipv4.conf.all.rp_filter net.ipv4.conf.default.rp_filter net.ipv4.conf.eth0.rp_filter; "+
+			"nft list ruleset 2>&1 | head -150")
+}
+
 // diagnosePods prints what explains a routed pod that fails: its description with the
 // events, the logs of the client sidecar (current and previous run), the gateway and
 // the controller. selector is a pod name or "-l", "label=value". It must run before

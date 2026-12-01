@@ -763,6 +763,7 @@ func TestVPNModeEmptyLocalCIDRs(t *testing.T) {
 	t.Cleanup(func() { _ = helmPodexit() })
 	if err := helmPodexit("-f", values, "--set", "cluster.localCIDRs=null"); err != nil {
 		diagnoseControl()
+		diagnoseGatewayNetwork()
 		t.Fatal(err)
 	}
 	startPodYAML(t, routedNS, "vpn-empty", probedPodYAML(routedNS, "vpn-empty"))
