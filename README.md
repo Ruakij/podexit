@@ -47,6 +47,9 @@ It has pods use a VPN service or the egress on a specific node.
 - Linux nodes
 - The kernel module of the [tunnel driver](#tunnel-drivers) on every node. `fou` is not
   loaded automatically: `modprobe fou`, or add it to `/etc/modules-load.d/` for boot.
+- Linux 5.7 or newer in vpn mode with a `dns.upstream` that is not a loopback address (the
+  default is the loopback resolver of the VPN client). The gateway binds the upstream
+  sockets to the VPN interface, which older kernels allow only with `CAP_NET_RAW`.
 
 ## How it works
 

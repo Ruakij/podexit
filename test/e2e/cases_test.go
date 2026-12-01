@@ -665,6 +665,8 @@ func TestEmptyLocalCIDRs(t *testing.T) {
 const (
 	vpnServerAddr = "10.99.0.1"
 	vpnClientAddr = "10.99.0.2"
+	vpnDNSName    = "vpn-dns.example"
+	vpnDNSAddr    = "192.0.2.7"
 	vpnPort       = "51820"
 )
 
@@ -675,6 +677,8 @@ func vpnValues(clientKey, serverPub string) string {
 	return fmt.Sprintf(`exit:
   vpn:
     interface: wg0
+dns:
+  upstream: %[7]s
 gateway:
   extraContainers:
     - name: wireguard
@@ -697,7 +701,7 @@ gateway:
           ip link set wg0 up mtu 1380
           ip route replace default dev wg0
           exec sleep infinity
-`, echoIP, vpnPort, toolsImg, vpnClientAddr, clientKey, serverPub)
+`, echoIP, vpnPort, toolsImg, vpnClientAddr, clientKey, serverPub, vpnServerAddr)
 }
 
 // startVPNServer makes the echo container the VPN server and returns the values of the
@@ -719,6 +723,13 @@ func startVPNServer(t *testing.T) string {
 		vpnServerAddr, serverKey, vpnPort, clientPub, vpnClientAddr)
 	gen(setup)
 	t.Cleanup(func() { _, _ = run("docker", "exec", echoName, "ip", "link", "del", "wgsrv") })
+	// The resolver behind the VPN, as the gateway upstream: it is reached over the exit
+	// interface, to which the gateway binds its upstream sockets.
+	gen(fmt.Sprintf("echo '%s %s' > /tmp/dnsd.conf", vpnDNSName, vpnDNSAddr))
+	if _, err := run("docker", "exec", "-d", echoName, "dnsd", "-c", "/tmp/dnsd.conf", "-i", vpnServerAddr, "-p", "53"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = run("docker", "exec", echoName, "pkill", "dnsd") })
 	// The default gateway NetworkPolicy has no egress to the VPN server, so the test adds it.
 	policy := fmt.Sprintf(`apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -754,7 +765,8 @@ spec:
 }
 
 // The gateway in vpn mode with an empty cluster.localCIDRs: it becomes Ready, a routed pod
-// passes its kubelet probe, reaches the VPN server through the VPN and resolves a cluster DNS name. The
+// passes its kubelet probe, reaches the VPN server through the VPN, resolves a name from the
+// resolver behind the VPN and a cluster DNS name. The
 // gateway reaches the API server, the cluster DNS and the pod network over eth0 on its own,
 // since the VPN container owns the default route. It runs last, as it changes the chart
 // values.
@@ -777,6 +789,16 @@ func TestVPNModeEmptyLocalCIDRs(t *testing.T) {
 		got := strings.TrimSuffix(strings.TrimPrefix(out, "[::ffff:"), "]")
 		if got != vpnClientAddr {
 			return fmt.Errorf("echo saw %q, want the VPN address %s", got, vpnClientAddr)
+		}
+		return nil
+	})
+	pollUntil(t, time.Minute, "a name outside the cluster to resolve through the VPN", func() error {
+		out, err := exe(routedNS, "vpn-empty", "dig +short +time=3 +tries=1 A "+vpnDNSName)
+		if err != nil {
+			return err
+		}
+		if out != vpnDNSAddr {
+			return fmt.Errorf("%s resolved to %q, want %s", vpnDNSName, out, vpnDNSAddr)
 		}
 		return nil
 	})
