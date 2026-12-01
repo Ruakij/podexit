@@ -65,15 +65,27 @@ func Run(ctx context.Context, cfg *config.ResolvedController) error {
 	if err != nil {
 		return fmt.Errorf("controller: kubernetes client: %w", err)
 	}
-	// A tunnel prefix that overlaps the cluster would misroute traffic of every routed
-	// pod, so the controller refuses to start instead of injecting sidecars.
-	if err := checkOverlap(ctx, cs, cfg, resolvConf); err != nil {
-		return fmt.Errorf("controller: %w", err)
-	}
 	self := cfg.Flags.TLSMode == config.TLSModeSelf
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var wg sync.WaitGroup
+
+	// A tunnel prefix that overlaps the cluster would misroute traffic of every routed
+	// pod, so the controller refuses to inject sidecars and exits instead. The probes
+	// are served meanwhile: /healthz answers, /readyz fails until the check has
+	// passed. A slow API server so does not restart the controller before the check
+	// can finish.
+	startup := newStartupCheck()
+	hooks.Gate = startup.gate
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		err := checkOverlap(ctx, cs, cfg, resolvConf)
+		if err != nil && ctx.Err() == nil {
+			cancel()
+		}
+		startup.finish(err)
+	}()
 
 	if self {
 		// Every replica keeps the certificate, leader or not: each one serves it, and
@@ -108,7 +120,7 @@ func Run(ctx context.Context, cfg *config.ResolvedController) error {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if !pods.waitSynced(ctx, cacheSyncTimeout) {
+			if !startup.wait(ctx) || !pods.waitSynced(ctx, cacheSyncTimeout) {
 				return
 			}
 			// Only the replica that holds the Lease evicts, so the pace of one eviction
@@ -121,7 +133,56 @@ func Run(ctx context.Context, cfg *config.ResolvedController) error {
 	err = webhook.Run(ctx, cfg, hooks)
 	cancel()
 	wg.Wait()
+	if cerr := startup.failure(); cerr != nil && !errors.Is(cerr, context.Canceled) {
+		return fmt.Errorf("controller: %w", cerr)
+	}
 	return err
+}
+
+// startupCheck is the state of the startup overlap check.
+type startupCheck struct {
+	done chan struct{}
+	mu   sync.Mutex
+	err  error
+}
+
+func newStartupCheck() *startupCheck { return &startupCheck{done: make(chan struct{})} }
+
+// finish records the result of the check. A nil err opens the gate.
+func (c *startupCheck) finish(err error) {
+	c.mu.Lock()
+	c.err = err
+	c.mu.Unlock()
+	close(c.done)
+}
+
+// gate returns nil once the check has passed.
+func (c *startupCheck) gate() error {
+	select {
+	case <-c.done:
+		if err := c.failure(); err != nil {
+			return fmt.Errorf("the startup check failed: %w", err)
+		}
+		return nil
+	default:
+		return errors.New("the startup check has not passed yet")
+	}
+}
+
+// wait returns true once the check has passed and false when it failed or ctx ended.
+func (c *startupCheck) wait(ctx context.Context) bool {
+	select {
+	case <-c.done:
+		return c.failure() == nil
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (c *startupCheck) failure() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.err
 }
 
 func restConfig(kubeconfig string) (*rest.Config, error) {

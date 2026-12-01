@@ -4,11 +4,13 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
@@ -224,9 +226,76 @@ func TestCheckOverlapForbidden(t *testing.T) {
 				return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: resource}, "", nil)
 			})
 			err := checkOverlap(context.Background(), cs, overlapConfig(t, nil), resolvFile(t, ""))
-			if err == nil || !strings.Contains(err.Error(), "needs get and list on nodes") {
+			if err == nil || !strings.Contains(err.Error(), "needs list on nodes") {
 				t.Errorf("err = %v, want the RBAC hint", err)
 			}
 		})
+	}
+}
+
+func fastRetry(t *testing.T, timeout time.Duration) {
+	t.Helper()
+	oi, ot := retryInterval, retryTimeout
+	t.Cleanup(func() { retryInterval, retryTimeout = oi, ot })
+	retryInterval, retryTimeout = time.Millisecond, timeout
+}
+
+func TestCheckOverlapRetriesTransientErrors(t *testing.T) {
+	fastRetry(t, 5*time.Second)
+	cs := overlapCluster()
+	failures := 0
+	cs.PrependReactor("list", "nodes", func(k8stesting.Action) (bool, runtime.Object, error) {
+		if failures < 3 {
+			failures++
+			return true, nil, errors.New("connection refused")
+		}
+		return false, nil, nil
+	})
+	if err := checkOverlap(context.Background(), cs, overlapConfig(t, nil), resolvFile(t, "nameserver 10.43.0.10\n")); err != nil {
+		t.Fatalf("err = %v, want the check to pass after the API server answers", err)
+	}
+	if failures != 3 {
+		t.Errorf("failures = %d, want 3", failures)
+	}
+}
+
+func TestCheckOverlapGivesUpOnTransientErrors(t *testing.T) {
+	fastRetry(t, 50*time.Millisecond)
+	cs := overlapCluster()
+	calls := 0
+	cs.PrependReactor("list", "nodes", func(k8stesting.Action) (bool, runtime.Object, error) {
+		calls++
+		return true, nil, errors.New("connection refused")
+	})
+	err := checkOverlap(context.Background(), cs, overlapConfig(t, nil), resolvFile(t, ""))
+	if err == nil || !strings.Contains(err.Error(), "connection refused") || calls < 2 {
+		t.Errorf("err = %v after %d reads, want the last read error after retries", err, calls)
+	}
+}
+
+func TestCheckOverlapDoesNotRetryFatalErrors(t *testing.T) {
+	fastRetry(t, 5*time.Second)
+	cs := overlapCluster()
+	calls := 0
+	cs.PrependReactor("list", "nodes", func(k8stesting.Action) (bool, runtime.Object, error) {
+		calls++
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "nodes"}, "", nil)
+	})
+	if err := checkOverlap(context.Background(), cs, overlapConfig(t, nil), resolvFile(t, "")); err == nil || calls != 1 {
+		t.Errorf("err = %v after %d reads, want one read and the error", err, calls)
+	}
+
+	calls = 0
+	cs = overlapClusterAt("192.168.1.10")
+	cs.PrependReactor("list", "nodes", func(k8stesting.Action) (bool, runtime.Object, error) {
+		calls++
+		return false, nil, nil
+	})
+	cfg := overlapConfig(t, func(c *config.ResolvedController) {
+		c.DNSKubernetes = []netip.Addr{netip.MustParseAddr("fdd1:f776:87a9::53")}
+	})
+	err := checkOverlap(context.Background(), cs, cfg, resolvFile(t, ""))
+	if !errors.Is(err, errOverlap) || calls != 1 {
+		t.Errorf("err = %v after %d reads, want one read and errOverlap", err, calls)
 	}
 }

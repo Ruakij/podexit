@@ -679,3 +679,37 @@ func TestPrivilegedContainerCoversEveryContainerList(t *testing.T) {
 		})
 	}
 }
+
+// /healthz answers while the startup checks of the controller run, /readyz fails
+// until they have passed.
+func TestReadyzWaitsForTheGate(t *testing.T) {
+	s := testServer(t)
+	writeCert(t, filepath.Dir(s.certs.certFile), 1)
+	var passed atomic.Bool
+	s.hooks.Gate = func() error {
+		if !passed.Load() {
+			return errors.New("the startup check has not passed yet")
+		}
+		return nil
+	}
+	r := start(t, s)
+	c := tlsClient(0)
+	if code, _ := get(t, c, r.healthURL+"/healthz"); code != http.StatusOK {
+		t.Errorf("healthz = %d, want 200 before the gate opens", code)
+	}
+	if code, body := get(t, c, r.healthURL+"/readyz"); code != http.StatusServiceUnavailable || !strings.Contains(body, "startup check") {
+		t.Errorf("readyz = %d %q, want 503 with the reason", code, body)
+	}
+	passed.Store(true)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		code, body := get(t, c, r.healthURL+"/readyz")
+		if code == http.StatusOK {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("readyz = %d %s, want 200 after the gate opens", code, body)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}

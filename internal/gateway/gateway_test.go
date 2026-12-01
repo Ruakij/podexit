@@ -514,13 +514,19 @@ func TestDiscoveryFailureStopsTheStart(t *testing.T) {
 	r := newRig(t, cfg)
 	calls := 0
 	r.a.opts.Retry = time.Millisecond
+	t.Cleanup(func(old time.Duration) func() { return func() { apiDiscoveryBudget = old } }(apiDiscoveryBudget))
+	apiDiscoveryBudget = 100 * time.Millisecond
 	r.a.deps.DiscoverAPIServers = func(context.Context) ([]netip.Addr, error) {
 		calls++
 		return nil, errors.New("forbidden")
 	}
+	start := time.Now()
 	err := r.a.discoverAPIServers(r.ctx)
-	if err == nil || !strings.Contains(err.Error(), "cluster.apiServerCIDRs") || calls != apiDiscoveryAttempts {
-		t.Errorf("err = %v after %d reads, want the hint after %d", err, calls, apiDiscoveryAttempts)
+	if err == nil || !strings.Contains(err.Error(), "cluster.apiServerCIDRs") || calls < 2 {
+		t.Errorf("err = %v after %d reads, want the hint after several reads", err, calls)
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Errorf("the discovery took %v, want it bounded by the budget", d)
 	}
 }
 

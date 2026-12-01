@@ -536,3 +536,31 @@ func TestNoWindowEvictsCompatiblePods(t *testing.T) {
 		t.Errorf("evicted %v, want %v", names(r.evicted), want)
 	}
 }
+
+func TestStartupCheckGate(t *testing.T) {
+	c := newStartupCheck()
+	if c.gate() == nil {
+		t.Error("the gate is open before the check finished")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if c.wait(ctx) {
+		t.Error("wait returned true before the check finished")
+	}
+	c.finish(nil)
+	if err := c.gate(); err != nil {
+		t.Errorf("gate = %v after the check passed", err)
+	}
+	if !c.wait(context.Background()) {
+		t.Error("wait returned false after the check passed")
+	}
+
+	f := newStartupCheck()
+	f.finish(errOverlap)
+	if err := f.gate(); !errors.Is(err, errOverlap) {
+		t.Errorf("gate = %v, want the failure", err)
+	}
+	if f.wait(context.Background()) {
+		t.Error("wait returned true after the check failed")
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/netip"
 	"slices"
+	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
@@ -18,6 +19,10 @@ const (
 	// Namespace and Name identify the Service and the EndpointSlice of the API server.
 	Namespace = "default"
 	Name      = "kubernetes"
+
+	// callTimeout bounds each read, so an API server that accepts the connection and
+	// never answers cannot hold the caller.
+	callTimeout = 10 * time.Second
 )
 
 // Addrs returns the ClusterIPs of the kubernetes Service and the addresses of its
@@ -25,11 +30,15 @@ const (
 // depends on the CNI: kube-proxy translates the ClusterIP outside the pod network
 // namespace, a socket level load balancer inside it. Both are returned.
 func Addrs(ctx context.Context, cs kubernetes.Interface) ([]netip.Addr, error) {
-	svc, err := cs.CoreV1().Services(Namespace).Get(ctx, Name, metav1.GetOptions{})
+	svcCtx, cancelSvc := context.WithTimeout(ctx, callTimeout)
+	defer cancelSvc()
+	svc, err := cs.CoreV1().Services(Namespace).Get(svcCtx, Name, metav1.GetOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("read service %s/%s: %w", Namespace, Name, err)
 	}
-	eps, err := cs.DiscoveryV1().EndpointSlices(Namespace).Get(ctx, Name, metav1.GetOptions{})
+	epsCtx, cancelEps := context.WithTimeout(ctx, callTimeout)
+	defer cancelEps()
+	eps, err := cs.DiscoveryV1().EndpointSlices(Namespace).Get(epsCtx, Name, metav1.GetOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("read endpointslice %s/%s: %w", Namespace, Name, err)
 	}

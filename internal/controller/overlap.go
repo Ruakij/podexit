@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"net/netip"
 	"os"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/klog/v2"
 
@@ -22,6 +24,19 @@ import (
 
 // resolvConf is the file the nameservers of the controller pod come from.
 const resolvConf = "/etc/resolv.conf"
+
+// apiCallTimeout bounds each API call of the check.
+const apiCallTimeout = 10 * time.Second
+
+// The check retries a failed read of the cluster until retryTimeout, since the API
+// server may be unreachable while the cluster starts. They are variables for the tests.
+var (
+	retryInterval = 5 * time.Second
+	retryTimeout  = 2 * time.Minute
+)
+
+// errOverlap marks a tunnel prefix that overlaps the cluster. No retry changes it.
+var errOverlap = errors.New("the tunnel prefixes overlap the cluster, change them or the cluster")
 
 // claim is a network of the cluster, named for the error message.
 type claim struct {
@@ -39,9 +54,35 @@ func hostClaim(what string, a netip.Addr) claim {
 // address and routed over the pod network, or the other way round. The check runs
 // once at startup, so a cluster that changes later is not watched.
 //
+// An overlap or a refused read (RBAC) ends the check at once. Any other failed read
+// is retried until retryTimeout, then reported.
+//
 // Every overlap is reported, each naming both ranges. A failed read of the cluster
 // is an error as well, since the check would otherwise pass without having looked.
 func checkOverlap(ctx context.Context, cs kubernetes.Interface, cfg *config.ResolvedController, resolvConfPath string) error {
+	var last error
+	err := wait.PollUntilContextTimeout(ctx, retryInterval, retryTimeout, true, func(ctx context.Context) (bool, error) {
+		err := checkOverlapOnce(ctx, cs, cfg, resolvConfPath)
+		switch {
+		case err == nil:
+			return true, nil
+		case errors.Is(err, errOverlap) || apierrors.IsForbidden(err):
+			return false, err
+		}
+		last = err
+		klog.ErrorS(err, "the overlap check could not read the cluster, retrying", "after", retryInterval)
+		return false, nil
+	})
+	if err != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err != nil && last != nil && !errors.Is(err, errOverlap) && !apierrors.IsForbidden(err) {
+		return fmt.Errorf("read the cluster for the overlap check: %w", last)
+	}
+	return err
+}
+
+func checkOverlapOnce(ctx context.Context, cs kubernetes.Interface, cfg *config.ResolvedController, resolvConfPath string) error {
 	var tunnels []claim
 	if p := cfg.Addr.TunnelIPv4; p.IsValid() {
 		tunnels = append(tunnels, claim{"-tunnel-ipv4", p})
@@ -62,7 +103,7 @@ func checkOverlap(ctx context.Context, cs kubernetes.Interface, cfg *config.Reso
 		}
 	}
 	if err := errors.Join(errs...); err != nil {
-		return fmt.Errorf("the tunnel prefixes overlap the cluster, change them or the cluster: %w", err)
+		return fmt.Errorf("%w: %w", errOverlap, err)
 	}
 	return nil
 }
@@ -133,6 +174,8 @@ func readNameservers(path string) ([]netip.Addr, error) {
 
 // nodeClaims returns the pod CIDRs and the addresses of every node.
 func nodeClaims(ctx context.Context, cs kubernetes.Interface) ([]claim, error) {
+	ctx, cancel := context.WithTimeout(ctx, apiCallTimeout)
+	defer cancel()
 	nodes, err := cs.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("list nodes: %w%s", err, rbacHint(err))
@@ -160,6 +203,8 @@ func nodeClaims(ctx context.Context, cs kubernetes.Interface) ([]claim, error) {
 // (before Kubernetes 1.33 it is a beta API, off by default) has none, and its
 // service network comes from -service-cidr and the ClusterIP of default/kubernetes.
 func serviceCIDRClaims(ctx context.Context, cs kubernetes.Interface) ([]claim, error) {
+	ctx, cancel := context.WithTimeout(ctx, apiCallTimeout)
+	defer cancel()
 	list, err := cs.NetworkingV1().ServiceCIDRs().List(ctx, metav1.ListOptions{})
 	if apierrors.IsNotFound(err) {
 		klog.InfoS("the cluster serves no ServiceCIDR objects, the service networks come from -service-cidr and default/kubernetes")
@@ -184,5 +229,5 @@ func rbacHint(err error) string {
 	if !apierrors.IsForbidden(err) {
 		return ""
 	}
-	return " (the controller service account needs get and list on nodes and list on servicecidrs.networking.k8s.io cluster-wide, and get on the Service and the EndpointSlice kubernetes in the namespace default unless -api-server-cidrs is set)"
+	return " (the controller service account needs list on nodes and servicecidrs.networking.k8s.io cluster-wide, and get on the Service and the EndpointSlice kubernetes in the namespace default unless -api-server-cidrs is set)"
 }

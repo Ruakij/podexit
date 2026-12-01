@@ -48,6 +48,10 @@ type Hooks struct {
 	// Ready returns nil while the gateway answers with the configDigest of this
 	// controller. It runs on every readiness probe.
 	Ready func(ctx context.Context) error
+	// Gate, if set, returns nil once the startup checks of the controller have
+	// passed. Until then /readyz fails, so the webhook has no Service endpoint, while
+	// /healthz answers.
+	Gate func() error
 	// Observe, if set, gets the pod digest of every admission that renders a
 	// sidecar.
 	Observe func(podDigest string)
@@ -181,6 +185,12 @@ func (s *server) healthHandler() http.Handler {
 		_, _ = w.Write([]byte("ok\n"))
 	})
 	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+		if s.hooks.Gate != nil {
+			if err := s.hooks.Gate(); err != nil {
+				http.Error(w, err.Error(), http.StatusServiceUnavailable)
+				return
+			}
+		}
 		if !s.certs.loaded() {
 			http.Error(w, "no certificate loaded", http.StatusServiceUnavailable)
 			return

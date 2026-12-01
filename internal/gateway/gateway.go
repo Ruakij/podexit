@@ -379,8 +379,10 @@ func (a *Agent) applyBase() error {
 	return nil
 }
 
-// apiDiscoveryAttempts bounds the reads of discoverAPIServers.
-const apiDiscoveryAttempts = 12
+// apiDiscoveryBudget bounds the reads of discoverAPIServers in time. The startup
+// probe of the chart kills the container after 60s, and the failure with its hint
+// must be logged before that.
+var apiDiscoveryBudget = 45 * time.Second
 
 // discoverAPIServers adds the addresses of default/kubernetes to the API server
 // addresses in vpn mode, unless -api-server-cidrs names them. It runs before the
@@ -395,16 +397,21 @@ func (a *Agent) discoverAPIServers(ctx context.Context) error {
 	}
 	var found []netip.Addr
 	var err error
-	for i := 0; i < apiDiscoveryAttempts; i++ {
-		if found, err = a.deps.DiscoverAPIServers(ctx); err == nil {
+	budget, cancel := context.WithTimeout(ctx, apiDiscoveryBudget)
+	defer cancel()
+	for i := 1; ; i++ {
+		if found, err = a.deps.DiscoverAPIServers(budget); err == nil {
 			break
 		}
-		klog.ErrorS(err, "reading the API server addresses failed", "attempt", i+1)
+		klog.ErrorS(err, "reading the API server addresses failed", "attempt", i)
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-budget.Done():
 		case <-time.After(a.opts.Retry):
+			continue
 		}
+		break
 	}
 	if err != nil {
 		return fmt.Errorf("find the API server addresses, set cluster.apiServerCIDRs or let the gateway read default/kubernetes: %w", err)
