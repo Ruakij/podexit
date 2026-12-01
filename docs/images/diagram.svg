@@ -1,52 +1,50 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 889.5 117.5" width="889.5" height="117.5" role="img" aria-label="podexit overview: the controller injects the sidecar of an app pod, the sidecar registers with and tunnels to the gateway, which forwards through gluetun and the VPN to the internet, other egress is dropped">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="1.25 0 664.46 117.5" width="830" height="146.77" role="img" aria-label="podexit overview: the controller injects the sidecar of an app pod, the sidecar registers with and tunnels to the gateway, which forwards through gluetun and the VPN to the internet, other egress is dropped">
 <title>podexit overview: the controller injects the sidecar of an app pod, the sidecar registers with and tunnels to the gateway, which forwards through gluetun and the VPN to the internet, other egress is dropped</title>
 <defs></defs>
-<rect x="1.75" y="1.75" width="188.0" height="114.0" rx="6" fill="#ffffff" stroke="#666666" stroke-width="1"/>
-<rect x="385.75" y="1.75" width="310.0" height="114.0" rx="6" fill="#ffffff" stroke="#666666" stroke-width="1"/>
-<rect x="11.75" y="29.75" width="168.0" height="80.0" rx="6" fill="#ffffff" stroke="#666666" stroke-width="1"/>
-<rect x="395.75" y="29.75" width="290.0" height="80.0" rx="6" fill="#ffffff" stroke="#666666" stroke-width="1"/>
-<text x="11.75" y="15.53" text-anchor="start" font-family='Helvetica,Arial,sans-serif' font-size="10.5" font-weight="700" fill="#000">routed namespaces</text>
-<text x="685.75" y="15.53" text-anchor="end" font-family='Helvetica,Arial,sans-serif' font-size="10.5" font-weight="700" fill="#000">podexit namespace</text>
-<text x="19.75" y="42.53" text-anchor="start" font-family='Helvetica,Arial,sans-serif' font-size="10.5" font-weight="700" fill="#000">app pod</text>
-<text x="403.75" y="42.53" text-anchor="start" font-family='Helvetica,Arial,sans-serif' font-size="10.5" font-weight="700" fill="#000">gateway pod</text>
-<rect x="395.75" y="6.75" width="84.1" height="16" rx="5" fill="#fff2cc" stroke="#d6b656" stroke-width="1"/>
-<text x="437.8" y="18.89" text-anchor="middle" font-family='Helvetica,Arial,sans-serif' font-size="11.5" font-weight="400" fill="#000">controller</text>
-<rect x="19.75" y="46.75" width="56" height="46" rx="6" fill="#f5f5f5" stroke="#666666" stroke-width="1"/>
-<text x="47.75" y="73.89" text-anchor="middle" font-family='Helvetica,Arial,sans-serif' font-size="11.5" font-weight="400" fill="#000">app</text>
-<rect x="83.75" y="46.75" width="88" height="46" rx="6" fill="#dae8fc" stroke="#6c8ebf" stroke-width="1"/>
-<text x="127.75" y="68.75" text-anchor="middle" font-family='Helvetica,Arial,sans-serif' font-size="11.5" font-weight="400" fill="#000">podexit</text>
-<text x="127.75" y="81.25" text-anchor="middle" font-family='Helvetica,Arial,sans-serif' font-size="10.5" font-weight="400" fill="#000">sidecar</text>
-<rect x="403.75" y="46.75" width="120" height="46" rx="6" fill="#dae8fc" stroke="#6c8ebf" stroke-width="1"/>
-<text x="463.75" y="73.89" text-anchor="middle" font-family='Helvetica,Arial,sans-serif' font-size="11.5" font-weight="400" fill="#000">gateway</text>
-<rect x="589.75" y="46.75" width="88" height="46" rx="6" fill="#d5e8d4" stroke="#82b366" stroke-width="1"/>
-<text x="633.75" y="68.75" text-anchor="middle" font-family='Helvetica,Arial,sans-serif' font-size="11.5" font-weight="400" fill="#000">gluetun</text>
-<text x="633.75" y="81.25" text-anchor="middle" font-family='Helvetica,Arial,sans-serif' font-size="10.5" font-weight="400" fill="#000">VPN client</text>
-<path d="M797.75 51.75C773.75 51.75 767.75 70.75 786.95 74.55C767.75 85.95 789.35 101.15 804.95 93.55C815.75 108.75 851.75 108.75 863.75 93.55C887.75 93.55 887.75 78.35 872.75 70.75C887.75 55.55 863.75 40.35 842.75 47.95C827.75 36.55 803.75 36.55 797.75 51.75Z" fill="#f5f5f5" stroke="#666666" stroke-width="1" stroke-linejoin="round"/>
-<text x="831.75" y="75.07" text-anchor="middle" font-family='Helvetica,Arial,sans-serif' font-size="12" font-weight="400" fill="#000">internet</text>
-<path d="M395.75 14.75L335.85 14.75" fill="none" stroke="#c88500" stroke-width="1.6" stroke-linejoin="round" stroke-dasharray="6 4"/>
-<text x="287.75" y="18.53" text-anchor="middle" font-family='Helvetica,Arial,sans-serif' font-size="10.5" font-weight="700" fill="#c88500">inject sidecar</text>
-<path d="M239.65 14.75L127.75 14.75L127.75 45.45" fill="none" stroke="#c88500" stroke-width="1.6" stroke-linejoin="round" stroke-dasharray="6 4"/>
-<path d="M131.98 37.5L127.75 45.45L123.52 37.5" fill="none" stroke="#c88500" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
-<path d="M171.75 56.75L258.55 56.75" fill="none" stroke="#c88500" stroke-width="1.6" stroke-linejoin="round" stroke-dasharray="6 4"/>
-<text x="287.75" y="60.53" text-anchor="middle" font-family='Helvetica,Arial,sans-serif' font-size="10.5" font-weight="700" fill="#c88500">register</text>
-<path d="M316.95 56.75L402.45 56.75" fill="none" stroke="#c88500" stroke-width="1.6" stroke-linejoin="round" stroke-dasharray="6 4"/>
-<path d="M394.5 52.52L402.45 56.75L394.5 60.98" fill="none" stroke="#c88500" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
-<path d="M171.75 70.75L264.85 70.75" fill="none" stroke="#6c8ebf" stroke-width="2.0" stroke-linejoin="round"/>
-<text x="287.75" y="74.53" text-anchor="middle" font-family='Helvetica,Arial,sans-serif' font-size="10.5" font-weight="700" fill="#6c8ebf">tunnel</text>
-<path d="M310.65 70.75L396.95 70.75" fill="none" stroke="#6c8ebf" stroke-width="2.0" stroke-linejoin="round"/>
-<path d="M403.25 70.75 L392.75 75.15 L395.06 70.75 L392.75 66.35Z" fill="#6c8ebf" stroke="none"/>
-<path d="M523.75 70.75L582.95 70.75" fill="none" stroke="#6c8ebf" stroke-width="2.0" stroke-linejoin="round"/>
-<path d="M589.25 70.75 L578.75 75.15 L581.06 70.75 L578.75 66.35Z" fill="#6c8ebf" stroke="none"/>
-<path d="M677.75 70.75L718.3 70.75" fill="none" stroke="#5d9c47" stroke-width="2.0" stroke-linejoin="round"/>
-<text x="731.75" y="74.53" text-anchor="middle" font-family='Helvetica,Arial,sans-serif' font-size="10.5" font-weight="700" fill="#5d9c47">VPN</text>
-<path d="M745.2 70.75L770.7 70.75" fill="none" stroke="#5d9c47" stroke-width="2.0" stroke-linejoin="round"/>
-<path d="M777 70.75 L766.5 75.15 L768.81 70.75 L766.5 66.35Z" fill="#5d9c47" stroke="none"/>
-<path d="M171.75 84.75H280.75" fill="none" stroke="#b85450" stroke-width="2.0"/>
-<path d="M280.75 77.75L294.75 91.75M294.75 77.75L280.75 91.75" stroke="#b85450" stroke-width="2.6" stroke-linecap="butt" fill="none"/>
-<text x="287.75" y="107.75" text-anchor="middle" font-family='Helvetica,Arial,sans-serif' font-size="11" font-weight="700" fill="#b85450"></text>
-<text x="287.75" y="105.85" text-anchor="middle" font-family='Helvetica,Arial,sans-serif' font-size="10.5" font-weight="700" fill="#b85450">no tunnel: dropped</text>
-<path d="M523.75 84.75H549.75" fill="none" stroke="#b85450" stroke-width="2.0"/>
-<path d="M549.75 77.75L563.75 91.75M563.75 77.75L549.75 91.75" stroke="#b85450" stroke-width="2.6" stroke-linecap="butt" fill="none"/>
-<text x="556.75" y="107.75" text-anchor="middle" font-family='Helvetica,Arial,sans-serif' font-size="11" font-weight="700" fill="#b85450"></text>
-<text x="556.75" y="105.85" text-anchor="middle" font-family='Helvetica,Arial,sans-serif' font-size="10.5" font-weight="700" fill="#b85450">not via VPN: dropped</text>
+<rect x="1.75" y="1.75" width="150" height="114" rx="6" fill="#ffffff" stroke="#666666" stroke-width="1"/>
+<rect x="277.75" y="1.75" width="240" height="114" rx="6" fill="#ffffff" stroke="#666666" stroke-width="1"/>
+<rect x="9.75" y="29.75" width="134" height="80" rx="6" fill="#ffffff" stroke="#666666" stroke-width="1"/>
+<rect x="285.75" y="29.75" width="224" height="80" rx="6" fill="#ffffff" stroke="#666666" stroke-width="1"/>
+<text x="9.75" y="15.53" text-anchor="start" font-family='Helvetica,Arial,sans-serif' font-size="10.5" font-weight="700" fill="#000">routed namespaces</text>
+<text x="509.75" y="15.53" text-anchor="end" font-family='Helvetica,Arial,sans-serif' font-size="10.5" font-weight="700" fill="#000">podexit namespace</text>
+<text x="15.75" y="42.53" text-anchor="start" font-family='Helvetica,Arial,sans-serif' font-size="10.5" font-weight="700" fill="#000">app pod</text>
+<text x="291.75" y="42.53" text-anchor="start" font-family='Helvetica,Arial,sans-serif' font-size="10.5" font-weight="700" fill="#000">gateway pod</text>
+<rect x="285.75" y="6.75" width="72" height="16" rx="5" fill="#fff2cc" stroke="#d6b656" stroke-width="1"/>
+<text x="321.75" y="18.89" text-anchor="middle" font-family='Helvetica,Arial,sans-serif' font-size="11.5" font-weight="400" fill="#000">controller</text>
+<rect x="15.75" y="46.75" width="46" height="46" rx="6" fill="#f5f5f5" stroke="#666666" stroke-width="1"/>
+<text x="38.75" y="73.89" text-anchor="middle" font-family='Helvetica,Arial,sans-serif' font-size="11.5" font-weight="400" fill="#000">app</text>
+<rect x="67.75" y="46.75" width="70" height="46" rx="6" fill="#dae8fc" stroke="#6c8ebf" stroke-width="1"/>
+<text x="102.75" y="68.75" text-anchor="middle" font-family='Helvetica,Arial,sans-serif' font-size="11.5" font-weight="400" fill="#000">podexit</text>
+<text x="102.75" y="81.25" text-anchor="middle" font-family='Helvetica,Arial,sans-serif' font-size="10.5" font-weight="400" fill="#000">sidecar</text>
+<rect x="291.75" y="46.75" width="84" height="46" rx="6" fill="#dae8fc" stroke="#6c8ebf" stroke-width="1"/>
+<text x="333.75" y="73.89" text-anchor="middle" font-family='Helvetica,Arial,sans-serif' font-size="11.5" font-weight="400" fill="#000">gateway</text>
+<rect x="427.75" y="46.75" width="76" height="46" rx="6" fill="#d5e8d4" stroke="#82b366" stroke-width="1"/>
+<text x="465.75" y="68.75" text-anchor="middle" font-family='Helvetica,Arial,sans-serif' font-size="11.5" font-weight="400" fill="#000">gluetun</text>
+<text x="465.75" y="81.25" text-anchor="middle" font-family='Helvetica,Arial,sans-serif' font-size="10.5" font-weight="400" fill="#000">VPN client</text>
+<path d="M588.42 51.75C566.83 51.75 561.42 70.75 578.71 74.55C561.42 85.95 580.87 101.15 594.91 93.55C604.62 108.75 637.02 108.75 647.83 93.55C669.42 93.55 669.42 78.35 655.92 70.75C669.42 55.55 647.83 40.35 628.92 47.95C615.42 36.55 593.83 36.55 588.42 51.75Z" fill="#f5f5f5" stroke="#666666" stroke-width="1" stroke-linejoin="round"/>
+<text x="619.02" y="75.07" text-anchor="middle" font-family='Helvetica,Arial,sans-serif' font-size="12" font-weight="400" fill="#000">internet</text>
+<path d="M285.75 14.75L258.3 14.75" fill="none" stroke="#c88500" stroke-width="1.6" stroke-linejoin="round" stroke-dasharray="6 4"/>
+<text x="214.75" y="18.53" text-anchor="middle" font-family='Helvetica,Arial,sans-serif' font-size="10.5" font-weight="700" fill="#c88500">inject sidecar</text>
+<path d="M171.2 14.75L122.35 14.75L122.35 45.45" fill="none" stroke="#c88500" stroke-width="1.6" stroke-linejoin="round" stroke-dasharray="6 4"/>
+<path d="M126.58 37.5L122.35 45.45L118.12 37.5" fill="none" stroke="#c88500" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M137.75 56.75L185.5 56.75" fill="none" stroke="#c88500" stroke-width="1.6" stroke-linejoin="round" stroke-dasharray="6 4"/>
+<text x="214.75" y="60.53" text-anchor="middle" font-family='Helvetica,Arial,sans-serif' font-size="10.5" font-weight="700" fill="#c88500">register</text>
+<path d="M244 56.75L290.45 56.75" fill="none" stroke="#c88500" stroke-width="1.6" stroke-linejoin="round" stroke-dasharray="6 4"/>
+<path d="M282.5 52.52L290.45 56.75L282.5 60.98" fill="none" stroke="#c88500" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M137.75 70.75L189 70.75" fill="none" stroke="#6c8ebf" stroke-width="2.0" stroke-linejoin="round"/>
+<text x="214.75" y="74.53" text-anchor="middle" font-family='Helvetica,Arial,sans-serif' font-size="10.5" font-weight="700" fill="#6c8ebf">tunnel</text>
+<path d="M240.5 70.75L284.95 70.75" fill="none" stroke="#6c8ebf" stroke-width="2.0" stroke-linejoin="round"/>
+<path d="M291.25 70.75 L280.75 75.15 L283.06 70.75 L280.75 66.35Z" fill="#6c8ebf" stroke="none"/>
+<path d="M375.75 70.75L420.95 70.75" fill="none" stroke="#6c8ebf" stroke-width="2.0" stroke-linejoin="round"/>
+<path d="M427.25 70.75 L416.75 75.15 L419.06 70.75 L416.75 66.35Z" fill="#6c8ebf" stroke="none"/>
+<path d="M503.75 70.75L519.95 70.75" fill="none" stroke="#5d9c47" stroke-width="2.0" stroke-linejoin="round"/>
+<text x="537.75" y="74.53" text-anchor="middle" font-family='Helvetica,Arial,sans-serif' font-size="10.5" font-weight="700" fill="#5d9c47">VPN</text>
+<path d="M555.55 70.75L563.45 70.75" fill="none" stroke="#5d9c47" stroke-width="2.0" stroke-linejoin="round"/>
+<path d="M569.75 70.75 L559.25 75.15 L561.56 70.75 L559.25 66.35Z" fill="#5d9c47" stroke="none"/>
+<path d="M137.75 84.75H207.75" fill="none" stroke="#b85450" stroke-width="2.0"/>
+<path d="M207.75 77.75L221.75 91.75M221.75 77.75L207.75 91.75" stroke="#b85450" stroke-width="2.6" stroke-linecap="butt" fill="none"/>
+<text x="214.75" y="105.85" text-anchor="middle" font-family='Helvetica,Arial,sans-serif' font-size="10.5" font-weight="700" fill="#b85450">no tunnel: dropped</text>
+<path d="M375.75 84.75H391.75" fill="none" stroke="#b85450" stroke-width="2.0"/>
+<path d="M391.75 77.75L405.75 91.75M405.75 77.75L391.75 91.75" stroke="#b85450" stroke-width="2.6" stroke-linecap="butt" fill="none"/>
+<text x="398.75" y="105.85" text-anchor="middle" font-family='Helvetica,Arial,sans-serif' font-size="10.5" font-weight="700" fill="#b85450">not via VPN: dropped</text>
 </svg>
