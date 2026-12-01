@@ -13,7 +13,7 @@ traffic of the pod except the networks of `cluster.localCIDRs` and tunnels the r
 gateway. The gateway sends it out through a VPN container next to it, or through its own
 network interface.
 
-Use it to have pods use a VPN service, or the egress on a specific node.
+It has pods use a VPN service or the egress on a specific node.
 
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/diagram-dark.svg"><img src="docs/images/diagram.svg" alt="Pods in routed namespaces reach the internet only through the tunnel to the gateway and its VPN client"></picture></p>
 
@@ -89,7 +89,7 @@ An entry that covers the in-tunnel resolver of a VPN provider (10.64.0.1, 10.2.0
 `cluster.localCIDRs` should list the local networks of the cluster. podexit also works with
 it empty, with two catches. A routed pod that sets strict reverse path filtering
 (`rp_filter=1`, not the default) drops connections that arrive over `eth0` from a source
-outside its routes, so that source needs an entry. And in vpn mode the gateway reads the
+outside its routes, so that source needs an entry. In vpn mode the gateway reads the
 addresses of the API server once at startup, so a change of them needs a gateway restart,
 unless `cluster.apiServerCIDRs` names them.
 
@@ -228,11 +228,11 @@ pod may reach. They need the pod and service CIDRs and the VPN endpoint, which t
 operator sets. They still hold when a pod is compromised, since the CNI enforces them
 outside the pod.
 
-| Traffic | Kept in check by | If something is missing |
+| Traffic | Protected by | If something is missing |
 |---|---|---|
 | Routed pods to the internet | The forward chain of the gateway accepts forwards only out of the exit interface | Without a working VPN container the traffic has no way out, so nothing leaks |
 | Routed pods to anything else | The nftables rules of the sidecar and `networkPolicy.clients` | A leak needs both to be bypassed |
-| DNS of routed pods | The forwarder of the gateway binds its upstream sockets to the exit interface (`SO_BINDTODEVICE`). Queries for the cluster domains go to the cluster DNS over `eth0` | A query fails while the exit is down, it does not leave over `eth0` |
+| DNS of routed pods | The forwarder of the gateway binds its upstream sockets to the exit interface (`SO_BINDTODEVICE`). Queries for the cluster domains go to the cluster DNS over `eth0` | A query fails while the exit is down. It never leaves over `eth0` |
 | The gateway pod itself (the VPN client checking its IP, its updater, the API calls of podexit) | `networkPolicy.gateway` has no internet egress by default | Without a rule for the VPN endpoint the VPN cannot connect, so it stays down |
 
 The gap: if the CNI does not enforce NetworkPolicy, the VPN client itself can reach the
