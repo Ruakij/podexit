@@ -114,9 +114,17 @@ covers a private node network without a value.
 {{- end -}}
 {{- end -}}
 
-{{- /* "true" while the controller pods need the API: it keeps the certificate or evicts. */ -}}
-{{- define "podexit.controllerAPI" -}}
-{{- or .Values.evict.enabled (not .Values.tls.existingSecret) -}}
+{{- /*
+The Role in the namespace default that reads the API server addresses, and the
+ClusterRole of the controller, are cluster-scoped by their place, so their names carry
+the release namespace.
+*/ -}}
+{{- define "podexit.apiServerRoleName" -}}
+{{- printf "%s-%s-apiserver" (include "podexit.gatewayName" .) .Release.Namespace -}}
+{{- end -}}
+
+{{- define "podexit.clusterRoleName" -}}
+{{- printf "%s-%s-cluster" (include "podexit.controllerName" .) .Release.Namespace -}}
 {{- end -}}
 
 {{- /*

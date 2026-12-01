@@ -50,12 +50,16 @@ for f in "$chart"/ci/*-values.yaml; do
 		echo "$f: the controller does not run with -tls-mode=self" >&2
 		fail=1
 	fi
-	if [ "$(grep -c '^kind: ClusterRole$' "$out")" != 1 ] || [ "$(grep -c '^kind: ClusterRoleBinding$' "$out")" != 1 ]; then
-		echo "$f: want exactly one ClusterRole and one ClusterRoleBinding, for the webhook configuration" >&2
+	if [ "$(grep -c '^kind: ClusterRole$' "$out")" != 2 ] || [ "$(grep -c '^kind: ClusterRoleBinding$' "$out")" != 2 ]; then
+		echo "$f: want two ClusterRoles and two ClusterRoleBindings, one for the webhook configuration and one for the startup check" >&2
 		fail=1
 	fi
-	if ! awk -v RS='---' '/\nkind: ClusterRole\n/ { n++; if (gsub(/verbs:/, "&") == 1 && /resources: \[mutatingwebhookconfigurations\]/ && /resourceNames: \[ci-podexit-controller-podexit\]/ && /verbs: \[get, patch\]/) ok++ } END { exit !(n == 1 && ok == 1) }' "$out"; then
-		echo "$f: the ClusterRole is not get and patch on the one MutatingWebhookConfiguration by name" >&2
+	if ! awk -v RS='---' '/\nkind: ClusterRole\n/ && /resources: \[mutatingwebhookconfigurations\]/ { n++; if (gsub(/verbs:/, "&") == 1 && /resourceNames: \[ci-podexit-controller-podexit\]/ && /verbs: \[get, patch\]/) ok++ } END { exit !(n == 1 && ok == 1) }' "$out"; then
+		echo "$f: the webhook ClusterRole is not get and patch on the one MutatingWebhookConfiguration by name" >&2
+		fail=1
+	fi
+	if ! awk -v RS='---' '/\nkind: ClusterRole\n/ && /name: ci-podexit-controller-podexit-cluster\n/ { n++; if (gsub(/verbs:/, "&") == 2 && /resources: \[nodes\]/ && /verbs: \[get, list\]/ && /resources: \[servicecidrs\]/ && /verbs: \[list\]/ && !/watch|create|update|patch|delete|\*/) ok++ } END { exit !(n == 1 && ok == 1) }' "$out"; then
+		echo "$f: the startup check ClusterRole is not get and list on nodes and list on servicecidrs" >&2
 		fail=1
 	fi
 	# The controller gets and updates the one Secret by name and cannot create it: the chart
@@ -90,7 +94,7 @@ for f in "$chart"/ci/*-values.yaml; do
 		echo "$f: want the guard binding, the require-sidecar binding and the webhook configuration binding" >&2
 		fail=1
 	fi
-	# The controller mounts its token while it evicts or keeps its certificate.
+	# The controller mounts its token: the startup check reads the cluster.
 	if ! awk -v RS='---' '/kind: ServiceAccount/ && /podexit-controller/ && index($0, "automountServiceAccountToken: true") { ok = 1 } END { exit !ok }' "$out"; then
 		echo "$f: the controller ServiceAccount does not mount its token without tls.existingSecret" >&2
 		fail=1
@@ -99,8 +103,9 @@ for f in "$chart"/ci/*-values.yaml; do
 		echo "$f: the webhook is not failurePolicy Fail with reinvocation" >&2
 		fail=1
 	fi
-	if grep -q 'resources: \[services\]' "$out"; then
-		echo "$f: a Role reads Services, the gateway Service is found by DNS" >&2
+	# Only the Service kubernetes of the namespace default is read, by name.
+	if awk -v RS='---' '/resources: \[services\]/ && !/namespace: default\n/ { bad = 1 } /resources: \[services\]/ && !/resourceNames: \[kubernetes\]/ { bad = 1 } END { exit !bad }' "$out"; then
+		echo "$f: a Role reads Services other than default/kubernetes, the gateway Service is found by DNS" >&2
 		fail=1
 	fi
 	if awk -v RS='---' '/kind: Role\n/ && /pods\/eviction/ && !/name: ci-podexit-controller/ { bad = 1 } END { exit !bad }' "$out"; then
@@ -136,7 +141,8 @@ done
 
 # tls.existingSecret mounts that Secret and runs the controller with
 # -tls-mode=files. The chart renders no Secret, no cert-manager object or annotation, no
-# ClusterRole and no Secret RBAC, and the controller mounts its token only while it evicts.
+# webhook ClusterRole and no Secret RBAC. The controller keeps its token and its API server
+# egress for the startup check.
 for evict in true false; do
 	sdir=$(mktemp -d)
 	sec=$sdir/out.yaml
@@ -149,12 +155,12 @@ for evict in true false; do
 			fail=1
 		fi
 	done
-	if grep -q -E 'cert-manager|^kind: (Certificate|Issuer|ClusterRole|Secret)$|resources: \[secrets\]|-tls-mode=self|-tls-secret=|caBundle|userInfo.username' "$sec"; then
-		echo "tls.existingSecret (evict $evict) renders a cert-manager object or annotation, a caBundle, a ClusterRole, a Secret, Secret RBAC, a TLS policy or a self mode flag" >&2
+	if grep -q -E 'cert-manager|^kind: (Certificate|Issuer|Secret)$|resources: \[(secrets|mutatingwebhookconfigurations)\]|-tls-mode=self|-tls-secret=|caBundle|userInfo.username' "$sec"; then
+		echo "tls.existingSecret (evict $evict) renders a cert-manager object or annotation, a caBundle, the webhook ClusterRole, a Secret, Secret RBAC, a TLS policy or a self mode flag" >&2
 		fail=1
 	fi
-	if ! awk -v RS='---' -v want="$evict" '/kind: ServiceAccount/ && /podexit-controller/ && index($0, "automountServiceAccountToken: " want) { ok = 1 } END { exit !ok }' "$sec"; then
-		echo "tls.existingSecret: the controller token mount does not follow evict.enabled ($evict)" >&2
+	if ! awk -v RS='---' '/kind: ServiceAccount/ && /podexit-controller/ && index($0, "automountServiceAccountToken: true") { ok = 1 } END { exit !ok }' "$sec"; then
+		echo "tls.existingSecret (evict $evict): the controller ServiceAccount does not mount its token" >&2
 		fail=1
 	fi
 	rm -rf "$sdir"
@@ -257,8 +263,8 @@ fi
 
 # The built-in gateway and controller policies allow the API server on TCP 443 and 6443:
 # to cluster.apiServerCIDRs, and to the private ranges and cluster.localCIDRs while that is
-# empty. The controller rule is absent while it needs no API (evict off,
-# tls.existingSecret set).
+# empty. The controller rule stays with evict off and tls.existingSecret set, since the
+# startup check reads the cluster.
 api_blocks() {
 	# prints the ipBlock cidrs of the egress rule with port 6443 of the policy named $2
 	printf '%s\n' "$1" | awk -v RS='---' -v name="$2" '/\nkind: NetworkPolicy\n/ && index($0, "name: " name "\n") {
@@ -288,8 +294,8 @@ for pol in ci-podexit-gateway ci-podexit-controller; do
 		fail=1
 	fi
 done
-if [ -n "$(api_blocks "$(helm template ci "$chart" -n "$release_ns" -f "$chart/ci/fou-vpn-values.yaml" --set evict.enabled=false --set tls.existingSecret=x)" ci-podexit-controller)" ]; then
-	echo "the controller policy has an API server rule while it needs no API" >&2
+if [ -z "$(api_blocks "$(helm template ci "$chart" -n "$release_ns" -f "$chart/ci/fou-vpn-values.yaml" --set evict.enabled=false --set tls.existingSecret=x)" ci-podexit-controller)" ]; then
+	echo "the controller policy has no API server rule for the startup check" >&2
 	fail=1
 fi
 if ! helm template ci "$chart" -n "$release_ns" -f "$chart/ci/fou-vpn-values.yaml" --set cluster.apiServerCIDRs=null --set networkPolicy.enabled=false >/dev/null 2>&1; then
@@ -297,12 +303,19 @@ if ! helm template ci "$chart" -n "$release_ns" -f "$chart/ci/fou-vpn-values.yam
 	fail=1
 fi
 
-# The gateway reads default/kubernetes in vpn mode while cluster.apiServerCIDRs is empty:
-# a Role for these two objects in the namespace default, and the flag only otherwise.
+# The controller, and the gateway in vpn mode, read default/kubernetes while
+# cluster.apiServerCIDRs is empty: a Role for these two objects in the namespace default,
+# bound to the controller and, in vpn mode, to the gateway. The flag is rendered only
+# otherwise.
 role_count() { printf '%s\n' "$1" | grep -c -- '-apiserver$'; }
+role_subjects() { printf '%s\n' "$1" | awk -v RS='---' '/\nkind: RoleBinding\n/ && /-apiserver\n/ { n = split($0, l, "\n"); for (i = 1; i <= n; i++) if (l[i] ~ /^    name: /) { s = l[i]; sub(/.*name: /, "", s); printf "%s ", s } }'; }
 vpn=$(helm template ci "$chart" -n "$release_ns" -f "$chart/ci/fou-vpn-values.yaml" --set cluster.apiServerCIDRs=null)
 if [ "$(role_count "$vpn")" != 3 ] || printf '%s\n' "$vpn" | grep -q -- '-api-server-cidrs'; then
-	echo "the vpn gateway without cluster.apiServerCIDRs has no Role for default/kubernetes" >&2
+	echo "the vpn release without cluster.apiServerCIDRs has no Role for default/kubernetes" >&2
+	fail=1
+fi
+if [ "$(role_subjects "$vpn")" != "ci-podexit-controller ci-podexit-gateway " ]; then
+	echo "the Role for default/kubernetes is not bound to the controller and the vpn gateway" >&2
 	fail=1
 fi
 vpn=$(helm template ci "$chart" -n "$release_ns" -f "$chart/ci/fou-vpn-values.yaml")
@@ -310,8 +323,9 @@ if [ "$(role_count "$vpn")" != 0 ] || ! printf '%s\n' "$vpn" | grep -q -- '- -ap
 	echo "cluster.apiServerCIDRs does not replace the Role and render -api-server-cidrs" >&2
 	fail=1
 fi
-if [ "$(role_count "$(helm template ci "$chart" -n "$release_ns" -f "$chart/ci/gue-direct-values.yaml")")" != 0 ]; then
-	echo "the direct gateway has a Role for default/kubernetes" >&2
+direct=$(helm template ci "$chart" -n "$release_ns" -f "$chart/ci/gue-direct-values.yaml")
+if [ "$(role_count "$direct")" != 3 ] || [ "$(role_subjects "$direct")" != "ci-podexit-controller " ]; then
+	echo "the direct release does not bind the Role for default/kubernetes to the controller alone" >&2
 	fail=1
 fi
 

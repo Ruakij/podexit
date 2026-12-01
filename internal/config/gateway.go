@@ -214,14 +214,8 @@ func (g Gateway) resolveKubernetesReverse(errs *errList) []netip.Prefix {
 	if p, err := parsePrefix(g.PodCIDRIPv4); g.PodCIDRIPv4 != "" && err == nil {
 		out = append(out, p)
 	}
-	if g.PodCIDRIPv6 != "" {
-		if p, err := parsePrefix(g.PodCIDRIPv6); err != nil {
-			errs.addf("-pod-cidr-ipv6: %w", err)
-		} else if !p.Addr().Is6() {
-			errs.addf("-pod-cidr-ipv6 %s is not an IPv6 prefix", p)
-		} else {
-			out = append(out, p)
-		}
+	if p := parsePodCIDRIPv6(g.PodCIDRIPv6, errs); p.IsValid() {
+		out = append(out, p)
 	}
 	return append(out, parsePrefixes("service-cidr", g.ServiceCIDRs, errs)...)
 }

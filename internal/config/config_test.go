@@ -425,25 +425,35 @@ func TestController(t *testing.T) {
 	if r, err := parseController(t, extra("-deny-privileged=false")...).Resolve(); err != nil || r.Flags.DenyPrivileged {
 		t.Errorf("-deny-privileged=false: %+v, %v", r, err)
 	}
+	cluster := extra("-pod-cidr-ipv6=fd42::/56", "-service-cidr=10.43.0.0/16,fd43::/112", "-dns-kubernetes=10.43.0.10", "-api-server-cidrs=192.168.1.10/32")
+	if r, err := parseController(t, cluster...).Resolve(); err != nil || r.PodCIDRIPv6.String() != "fd42::/56" || len(r.ServiceCIDRs) != 2 ||
+		len(r.DNSKubernetes) != 1 || len(r.APIServerCIDRs) != 1 {
+		t.Errorf("cluster flags: %+v, %v", r, err)
+	}
 	for name, tt := range map[string]struct {
 		args []string
 		want string
 	}{
-		"no namespaces":     {extra("-routed-namespaces="), "-routed-namespaces is required"},
-		"namespace invalid": {extra("-routed-namespaces=A"), "not a namespace name"},
-		"no image":          {extra("-image="), "-image is required"},
-		"no tls dir":        {extra("-tls-dir="), "-tls-dir"},
-		"bad listen":        {extra("-listen=9443"), "-listen"},
-		"bad health listen": {extra("-health-listen=8081"), "-health-listen"},
-		"same listen":       {extra("-listen=:8081"), "must differ"},
-		"listen port":       {extra("-listen=:0"), "-listen"},
-		"tunnel shape":      {extra("-tunnel-ipv4=198.16.0.0/14"), "one bit shorter"},
-		"tunnel overlap":    {extra("-local-cidrs=198.18.0.0/16"), "overlaps -local-cidrs"},
-		"tunnel v6 size":    {extra("-tunnel-ipv6=fd00::/48"), "must be a /64"},
-		"both off":          {extra("-tunnel-ipv4=", "-tunnel-ipv6="), "both tunnel families are off"},
-		"no gateway":        {extra("-gateway-service="), "-gateway-service is required"},
-		"window malformed":  {extra("-evict-window=25:00-01:00"), "-evict-window"},
-		"window empty span": {extra("-evict-window=03:00-03:00"), "-evict-window"},
+		"pod cidr v6 family": {extra("-pod-cidr-ipv6=10.0.0.0/8"), "not an IPv6 prefix"},
+		"pod cidr v6 syntax": {extra("-pod-cidr-ipv6=x"), "-pod-cidr-ipv6"},
+		"service cidr":       {extra("-service-cidr=x"), "-service-cidr"},
+		"dns":                {extra("-dns-kubernetes=x"), "-dns-kubernetes"},
+		"api server cidrs":   {extra("-api-server-cidrs=x"), "-api-server-cidrs"},
+		"no namespaces":      {extra("-routed-namespaces="), "-routed-namespaces is required"},
+		"namespace invalid":  {extra("-routed-namespaces=A"), "not a namespace name"},
+		"no image":           {extra("-image="), "-image is required"},
+		"no tls dir":         {extra("-tls-dir="), "-tls-dir"},
+		"bad listen":         {extra("-listen=9443"), "-listen"},
+		"bad health listen":  {extra("-health-listen=8081"), "-health-listen"},
+		"same listen":        {extra("-listen=:8081"), "must differ"},
+		"listen port":        {extra("-listen=:0"), "-listen"},
+		"tunnel shape":       {extra("-tunnel-ipv4=198.16.0.0/14"), "one bit shorter"},
+		"tunnel overlap":     {extra("-local-cidrs=198.18.0.0/16"), "overlaps -local-cidrs"},
+		"tunnel v6 size":     {extra("-tunnel-ipv6=fd00::/48"), "must be a /64"},
+		"both off":           {extra("-tunnel-ipv4=", "-tunnel-ipv6="), "both tunnel families are off"},
+		"no gateway":         {extra("-gateway-service="), "-gateway-service is required"},
+		"window malformed":   {extra("-evict-window=25:00-01:00"), "-evict-window"},
+		"window empty span":  {extra("-evict-window=03:00-03:00"), "-evict-window"},
 	} {
 		if err := parseController(t, tt.args...).Validate(); err == nil || !strings.Contains(err.Error(), tt.want) {
 			t.Errorf("%s: error = %v, want it to contain %q", name, err, tt.want)

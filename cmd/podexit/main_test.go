@@ -6,7 +6,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -104,12 +107,29 @@ func TestControllerStopsWithContext(t *testing.T) {
 		defer ln.Close()
 		return ln.Addr().String()
 	}
+	// The startup overlap check lists the nodes and the ServiceCIDRs of this API server.
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		kind := "NodeList"
+		version := "v1"
+		if strings.HasSuffix(r.URL.Path, "/servicecidrs") {
+			kind, version = "ServiceCIDRList", "networking.k8s.io/v1"
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"kind":%q,"apiVersion":%q,"items":[]}`, kind, version)
+	}))
+	defer api.Close()
+	kubeconfig := filepath.Join(t.TempDir(), "kubeconfig")
+	cfg := fmt.Sprintf("apiVersion: v1\nkind: Config\nclusters:\n- name: c\n  cluster: {server: %q}\ncontexts:\n- name: x\n  context: {cluster: c, user: u}\ncurrent-context: x\nusers:\n- name: u\n  user: {}\n", api.URL)
+	if err := os.WriteFile(kubeconfig, []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	e, _, errOut := testEnv(nil)
 	done := make(chan int, 1)
 	go func() {
 		done <- run(ctx, []string{
 			"controller", "-gateway-service=gw.vpn.svc.cluster.local", "-evict-stale=false", "-local-cidrs=10.0.0.0/8",
+			"-api-server-cidrs=10.43.0.1/32", "-kubeconfig=" + kubeconfig,
 			"-routed-namespaces=vpn", "-pod-cidr-ipv4=10.42.0.0/16", "-image=example.com/podexit:1",
 			"-tls-dir=" + t.TempDir(), "-listen=" + free(), "-health-listen=" + free(),
 		}, e)

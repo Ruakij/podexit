@@ -82,9 +82,10 @@ again. Deleting the Secret and letting the chart render it again works the same 
 
 ## Access
 
-The controller needs the API server for this, so `cluster.apiServerCIDRs` is required while
-`networkPolicy.enabled` is on. An install with `networkPolicy.enabled`, `evict.enabled:
-false` and no `cluster.apiServerCIDRs` sets `cluster.apiServerCIDRs` or `tls.existingSecret`.
+The controller reaches the API server for this, so its NetworkPolicy allows the API server
+ports to `cluster.apiServerCIDRs`, or to the private ranges and `cluster.localCIDRs` while
+that is empty. The API server is reached for the startup overlap check as well, which runs
+with `tls.existingSecret` too.
 
 The RBAC is a Role in the release namespace with `get` and `update` on that one Secret by
 name, and a ClusterRole with `get` and `patch` on the one MutatingWebhookConfiguration by

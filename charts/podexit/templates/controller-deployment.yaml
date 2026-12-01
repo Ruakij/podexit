@@ -28,8 +28,8 @@ spec:
       {{- end }}
     spec:
       serviceAccountName: {{ include "podexit.controllerName" . }}
-      {{- /* The token serves the eviction with its leader Lease and the self-managed certificate, nothing else needs the API. */}}
-      automountServiceAccountToken: {{ include "podexit.controllerAPI" . }}
+      {{- /* The token serves the startup overlap check, the eviction with its leader Lease and the self-managed certificate. */}}
+      automountServiceAccountToken: true
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -50,6 +50,14 @@ spec:
           args:
             - controller
             {{- include "podexit.sharedArgs" . | nindent 12 }}
+            - -pod-cidr-ipv6={{ .Values.cluster.podCIDRIPv6 }}
+            - -service-cidr={{ join "," .Values.cluster.serviceCIDRs }}
+            {{- with .Values.cluster.dnsServers }}
+            - -dns-kubernetes={{ join "," . }}
+            {{- end }}
+            {{- with .Values.cluster.apiServerCIDRs }}
+            - -api-server-cidrs={{ join "," . }}
+            {{- end }}
             - -evict-stale={{ .Values.evict.enabled }}
             - -evict-interval={{ .Values.evict.interval }}
             {{- if .Values.evict.window }}

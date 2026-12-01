@@ -13,16 +13,56 @@ certificate, which the chart creates, and the caBundle of its MutatingWebhookCon
 get and update are limited to that Secret by name, and a Role of the release namespace
 grants them. The MutatingWebhookConfiguration is cluster-scoped, so get and patch on that
 one object by name are the only ClusterRole of the chart.
-The gateway in vpn mode reads the addresses of the API server at startup, unless
-cluster.apiServerCIDRs names them: get on the Service kubernetes and on the EndpointSlice
-kubernetes of the namespace default, limited to these two objects by name.
+The controller checks at startup that the tunnel prefixes overlap no network of the
+cluster. It lists nodes and ServiceCIDRs, which are cluster-scoped, so the only
+ClusterRole besides the webhook one is read-only. Unless cluster.apiServerCIDRs names
+the addresses of the API server, the controller and the gateway in vpn mode read them:
+get on the Service kubernetes and on the EndpointSlice kubernetes of the namespace
+default, limited to these two objects by name.
 */ -}}
-{{- if and (eq (include "podexit.exitMode" .) "vpn") (not .Values.cluster.apiServerCIDRs) }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "podexit.clusterRoleName" . }}
+  labels:
+    {{- include "podexit.labels" . | nindent 4 }}
+  {{- with (include "podexit.annotations" (list .)) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+rules:
+  - apiGroups: [""]
+    resources: [nodes]
+    verbs: [get, list]
+  - apiGroups: [networking.k8s.io]
+    resources: [servicecidrs]
+    verbs: [list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "podexit.clusterRoleName" . }}
+  labels:
+    {{- include "podexit.labels" . | nindent 4 }}
+  {{- with (include "podexit.annotations" (list .)) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "podexit.clusterRoleName" . }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "podexit.controllerName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- if not .Values.cluster.apiServerCIDRs }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
-  name: {{ include "podexit.gatewayName" . }}-apiserver
+  name: {{ include "podexit.apiServerRoleName" . }}
   namespace: default
   labels:
     {{- include "podexit.labels" . | nindent 4 }}
@@ -43,7 +83,7 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: {{ include "podexit.gatewayName" . }}-apiserver
+  name: {{ include "podexit.apiServerRoleName" . }}
   namespace: default
   labels:
     {{- include "podexit.labels" . | nindent 4 }}
@@ -54,11 +94,16 @@ metadata:
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
-  name: {{ include "podexit.gatewayName" . }}-apiserver
+  name: {{ include "podexit.apiServerRoleName" . }}
 subjects:
+  - kind: ServiceAccount
+    name: {{ include "podexit.controllerName" . }}
+    namespace: {{ .Release.Namespace }}
+  {{- if eq (include "podexit.exitMode" .) "vpn" }}
   - kind: ServiceAccount
     name: {{ include "podexit.gatewayName" . }}
     namespace: {{ .Release.Namespace }}
+  {{- end }}
 {{- end }}
 {{- range $ns := .Values.routedNamespaces }}
 ---

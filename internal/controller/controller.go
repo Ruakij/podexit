@@ -3,7 +3,8 @@
 // Package controller runs the podexit controller: the admission webhook that
 // injects the client sidecar and the eviction of pods whose sidecar is stale. Both
 // resolve the gateway Service through cluster DNS, so the controller holds no
-// Service RBAC and no cache of the cluster IPs.
+// Service RBAC for it and no cache of the cluster IPs. At startup it checks that the
+// tunnel prefixes overlap no network of the cluster.
 package controller
 
 import (
@@ -56,10 +57,6 @@ func Run(ctx context.Context, cfg *config.ResolvedController) error {
 	tr := &tracker{now: time.Now}
 	hooks := webhook.Hooks{Resolve: g.clusterIPs, Ready: g.ready, Observe: func(d string) { tr.observe(d) }}
 
-	self := cfg.Flags.TLSMode == config.TLSModeSelf
-	if !cfg.Flags.EvictStale && !self {
-		return webhook.Run(ctx, cfg, hooks)
-	}
 	rc, err := restConfig(cfg.Flags.Kubeconfig)
 	if err != nil {
 		return fmt.Errorf("controller: kubernetes client: %w", err)
@@ -68,6 +65,12 @@ func Run(ctx context.Context, cfg *config.ResolvedController) error {
 	if err != nil {
 		return fmt.Errorf("controller: kubernetes client: %w", err)
 	}
+	// A tunnel prefix that overlaps the cluster would misroute traffic of every routed
+	// pod, so the controller refuses to start instead of injecting sidecars.
+	if err := checkOverlap(ctx, cs, cfg, resolvConf); err != nil {
+		return fmt.Errorf("controller: %w", err)
+	}
+	self := cfg.Flags.TLSMode == config.TLSModeSelf
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var wg sync.WaitGroup

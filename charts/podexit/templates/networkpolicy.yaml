@@ -151,8 +151,7 @@ spec:
       ports:
         - {protocol: UDP, port: 53}
         - {protocol: TCP, port: 53}
-    {{- if eq (include "podexit.controllerAPI" .) "true" }}
-    {{- /* Without this rule the pod watch, the eviction and the certificate Secret time out. */}}
+    {{- /* Without this rule the overlap check, the pod watch, the eviction and the certificate Secret time out. */}}
     - to:
         {{- range $apiServer }}
         - ipBlock: {cidr: {{ . | quote }}}
@@ -160,6 +159,5 @@ spec:
       ports:
         - {protocol: TCP, port: 443}
         - {protocol: TCP, port: 6443}
-    {{- end }}
   {{- end }}
 {{- end }}
