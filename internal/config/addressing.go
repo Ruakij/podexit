@@ -10,12 +10,12 @@ import (
 )
 
 // Defaults of the tunnel prefixes. 198.18.0.0/15 is the RFC 2544 benchmarking range
-// and fits the k3s default pod CIDR 10.42.0.0/16. 2001:2::/48 is its IPv6 counterpart
-// (RFC 5180). Neither lies in the private ranges that -local-cidrs usually lists, which
-// include fc00::/7, so a tunnel prefix never counts as local.
+// and fits the k3s default pod CIDR 10.42.0.0/16. fdd1:f776:87a9::/64 is an RFC 4193
+// unique local prefix with a random global ID, fixed here so every release agrees on it.
+// The controller checks at startup that the prefixes overlap no network of the cluster.
 const (
 	DefaultTunnelIPv4 = "198.18.0.0/15"
-	DefaultTunnelIPv6 = "2001:2::/64"
+	DefaultTunnelIPv6 = "fdd1:f776:87a9::/64"
 )
 
 // Addressing are the flags of the tunnel address scheme. The gateway and the

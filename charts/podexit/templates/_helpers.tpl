@@ -110,7 +110,7 @@ covers a private node network without a value.
 {{- if .Values.cluster.apiServerCIDRs -}}
 {{- toJson .Values.cluster.apiServerCIDRs -}}
 {{- else -}}
-{{- toJson (uniq (concat (list "10.0.0.0/8" "172.16.0.0/12" "192.168.0.0/16" "fc00::/7") .Values.cluster.localCIDRs)) -}}
+{{- toJson (uniq (concat (list "10.0.0.0/8" "172.16.0.0/12" "192.168.0.0/16" "fc00::/7") (.Values.cluster.localCIDRs | default list))) -}}
 {{- end -}}
 {{- end -}}
 
@@ -176,9 +176,6 @@ Always, in gateway.extraInitContainers), direct otherwise.
 {{- end -}}
 {{- if and .Values.evict.window (not (regexMatch "^([01][0-9]|2[0-3]):[0-5][0-9]-([01][0-9]|2[0-3]):[0-5][0-9]$" (toString .Values.evict.window))) -}}
 {{- fail (printf "evict.window must be HH:MM-HH:MM in UTC, got %q" .Values.evict.window) -}}
-{{- end -}}
-{{- if not .Values.cluster.localCIDRs -}}
-{{- fail "cluster.localCIDRs must not be empty: it lists the cluster networks that stay outside the exit, including the pod, service and node networks. Remove the value for the private ranges" -}}
 {{- end -}}
 {{- if and .Values.tunnel.ipv4 (not .Values.cluster.podCIDRIPv4) -}}
 {{- fail "cluster.podCIDRIPv4 is required while tunnel.ipv4 is set" -}}

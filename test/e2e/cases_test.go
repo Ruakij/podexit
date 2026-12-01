@@ -71,6 +71,12 @@ var readyTimedOut atomic.Bool
 // startPod creates a pod and removes it at the end of the test.
 func startPod(t *testing.T, ns, name string) {
 	t.Helper()
+	startPodYAML(t, ns, name, podYAML(ns, name, false))
+}
+
+// startPodYAML creates the pod of the manifest and removes it at the end of the test.
+func startPodYAML(t *testing.T, ns, name, manifest string) {
+	t.Helper()
 	if ns == routedNS && readyTimedOut.Load() {
 		t.Fatal("an earlier routed pod did not become Ready, so this test does not wait for another one")
 	}
@@ -78,7 +84,7 @@ func startPod(t *testing.T, ns, name string) {
 	_, _ = kubectl("-n", ns, "delete", "pod", name, "--now", "--ignore-not-found")
 	// The controller pods can still be settling after a chart upgrade.
 	pollUntil(t, time.Minute, "the pod to be admitted", func() error {
-		_, err := create(podYAML(ns, name, false))
+		_, err := create(manifest)
 		if err != nil && !strings.Contains(err.Error(), "failed calling webhook") {
 			t.Fatal(err)
 		}
@@ -620,6 +626,35 @@ func TestCompatibleStalePodWaitsForTheWindow(t *testing.T) {
 		name, digest := stalePod(t)
 		if name == "" || name == oldName || digest == "" {
 			return fmt.Errorf("pod %s still runs, digest %s", oldName, oldDigest)
+		}
+		return nil
+	})
+}
+
+// probedPodYAML renders a pod whose readiness probe is a kubelet TCP probe, which arrives
+// over eth0 from the node.
+func probedPodYAML(ns, name string) string {
+	return strings.Replace(podYAML(ns, name, false), "      command: [sleep, infinity]\n",
+		"      command: [httpd, -f, -p, \"8080\"]\n      readinessProbe:\n        tcpSocket: {port: 8080}\n        periodSeconds: 2\n", 1)
+}
+
+// With cluster.localCIDRs empty, a routed pod still passes its kubelet probe, since the
+// reply leaves over eth0, and reaches the internet through the gateway. It runs last, as
+// it changes the chart values.
+func TestEmptyLocalCIDRs(t *testing.T) {
+	t.Cleanup(func() { _ = helmPodexit() })
+	if err := helmPodexit("--set", "cluster.localCIDRs=null"); err != nil {
+		t.Fatal(err)
+	}
+	startPodYAML(t, routedNS, "empty", probedPodYAML(routedNS, "empty"))
+	gwHost, gwPod := gatewayPod(t, "hostIP"), gatewayPod(t, "podIP")
+	pollUntil(t, time.Minute, "the echo server to see the gateway", func() error {
+		got, err := seenBy(routedNS, "empty")
+		if err != nil {
+			return err
+		}
+		if got != gwHost && got != gwPod {
+			return fmt.Errorf("echo saw %q, want the gateway %s or its node %s", got, gwPod, gwHost)
 		}
 		return nil
 	})

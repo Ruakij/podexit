@@ -88,7 +88,7 @@ func TestGatewayProd(t *testing.T) {
 func TestGatewayDefaults(t *testing.T) {
 	g := parseGateway(t)
 	if g.Exit != "vpn" || g.TunnelDriver != "fou" || g.TunnelOuterFamily != "ipv4" || g.TunnelIPv4 != "198.18.0.0/15" ||
-		g.TunnelIPv6 != "2001:2::/64" || g.FOUPortIPv4 != 5555 || g.FOUPortIPv6 != 5556 || g.GUEPort != 5557 ||
+		g.TunnelIPv6 != "fdd1:f776:87a9::/64" || g.FOUPortIPv4 != 5555 || g.FOUPortIPv6 != 5556 || g.GUEPort != 5557 ||
 		g.VXLANID != 42 || g.VXLANPort != 4789 || g.PeerTraffic != "none" || g.NAT != "masquerade" ||
 		g.DNSZone != "podexit.internal" ||
 		g.DNSLocalDomains.String() != "cluster.local" || g.TunnelMTU != 0 || g.TunnelTimeout != 30*time.Second {
@@ -597,14 +597,20 @@ func TestGatewayDNSFromFile(t *testing.T) {
 	}
 }
 
-// The chart default of cluster.localCIDRs must not overlap the default tunnel prefixes.
-func TestDefaultTunnelOutsideDefaultLocalCIDRs(t *testing.T) {
-	args := []string{
+// The default tunnel prefixes validate with no local CIDRs and with the networks of a
+// typical cluster, and a ULA range that holds the IPv6 default is refused.
+func TestDefaultTunnelWithLocalCIDRs(t *testing.T) {
+	base := []string{
 		"-gateway-service=gw.vpn.svc.cluster.local", "-image=example.com/podexit:1", "-routed-namespaces=vpn",
-		"-pod-cidr-ipv4=10.244.0.0/16", "-dns-kubernetes=10.96.0.10",
-		"-local-cidrs=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7",
+		"-pod-cidr-ipv4=10.42.0.0/16", "-dns-kubernetes=10.43.0.10",
 	}
-	if err := parseGateway(t, args...).Validate(); err != nil {
-		t.Errorf("default tunnel prefixes with the default local CIDRs: %v", err)
+	for _, local := range []string{"", "10.42.0.0/16,10.43.0.0/16,192.168.1.0/24"} {
+		if err := parseGateway(t, append(append([]string(nil), base...), "-local-cidrs="+local)...).Validate(); err != nil {
+			t.Errorf("default tunnel prefixes with -local-cidrs=%q: %v", local, err)
+		}
+	}
+	err := parseGateway(t, append(append([]string(nil), base...), "-local-cidrs=fc00::/7")...).Validate()
+	if err == nil || !strings.Contains(err.Error(), "overlaps -local-cidrs") {
+		t.Errorf("-local-cidrs=fc00::/7: err = %v, want an overlap with the IPv6 default", err)
 	}
 }

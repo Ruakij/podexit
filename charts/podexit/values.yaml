@@ -41,23 +41,28 @@ cluster:
   podCIDRIPv6: ""
   # -- Service CIDRs, optional. Their reverse DNS names go to the Kubernetes DNS servers.
   serviceCIDRs: []
-  # -- Networks that stay on the pod network and never enter the exit. They must cover the
-  # pod, service and node networks of both families, and the API server address the gateway
-  # reaches (with Cilium socket load balancing the node address of the API server, which is
-  # 100.64.0.0/10 with NetBird). Must not be empty. The default is the private ranges of
-  # RFC 1918 and the unique local addresses of IPv6. It also covers the in-tunnel resolvers
-  # of VPN providers (Mullvad 10.64.0.1, ProtonVPN 10.2.0.1, IVPN 172.16.0.1) and LAN hosts,
-  # which then bypass the VPN. Set a narrower list (the pod, service and node ranges) when
-  # that matters. Add 100.64.0.0/10 (CGNAT, NetBird, Tailscale), a public pod or node range
-  # or a routed network the pods must reach. The tunnel prefixes must not overlap any entry.
-  localCIDRs: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, fc00::/7]
+  # -- Networks that stay on the pod network and never enter the exit. Empty by default: a
+  # routed pod reaches nothing in the cluster or the LAN over eth0 except what podexit
+  # needs itself, the gateway pod IPs, the replies to connections that arrive over eth0 (probes,
+  # a Service) and the link of eth0, and every other destination enters the exit. The
+  # gateway pod in vpn mode additionally keeps its way to the cluster DNS and the API
+  # server, both derived. List what the pods must reach in the cluster: the pod and service
+  # networks, the node network (a kubelet or a node-local service) and the LAN. A k3s
+  # cluster with default networks lists [10.42.0.0/16, 10.43.0.0/16] and its node network.
+  # With Cilium socket load balancing or another CNI that resolves a Service before the
+  # packet leaves the pod, the cluster DNS pod IP is not derived, so the pod network of
+  # cluster.podCIDRIPv4 belongs in this list. Entries that cover the in-tunnel resolvers
+  # of VPN providers (Mullvad 10.64.0.1, ProtonVPN 10.2.0.1, IVPN 172.16.0.1) send their
+  # queries around the VPN, so a wide private range such as 10.0.0.0/8 bypasses the VPN
+  # for these resolvers. The tunnel prefixes must not overlap any entry, nor any network
+  # of the cluster: the controller checks that at startup and exits otherwise.
+  localCIDRs: []
   # -- Addresses of kube-dns of both families, optional. Empty takes the nameservers of the
   # /etc/resolv.conf of the gateway pod (dnsPolicy ClusterFirst, so kube-dns or NodeLocal
   # DNSCache), which the first init container copies before a VPN container can rewrite the
   # file. The pod fails to start if there is none or one is a loopback address. In vpn mode
-  # every address must lie inside cluster.localCIDRs, or its queries would enter the VPN, so
-  # the gateway refuses to start otherwise. NodeLocal DNSCache (169.254.20.10 by default)
-  # needs its address in cluster.localCIDRs.
+  # the gateway keeps these addresses outside the VPN on its own, so they need no entry in
+  # cluster.localCIDRs. Routed pods reach the cluster DNS through the gateway anyway.
   dnsServers: []
   # -- Networks of the API server, optional. The gateway in vpn mode reaches the API server over
   # the pod network and has no VPN route for it. Empty makes the gateway read the ClusterIP of
@@ -118,11 +123,10 @@ tunnel:
   # -- IPv4 tunnel prefix, exactly one bit shorter than cluster.podCIDRIPv4. Empty switches
   # IPv4 off.
   ipv4: 198.18.0.0/15
-  # -- IPv6 tunnel prefix, a /64 that overlaps no cluster.localCIDRs entry. The default is
-  # from the benchmarking range 2001:2::/48 (RFC 5180), as the IPv4 one is from RFC 2544,
-  # since the default cluster.localCIDRs contain the unique local range fc00::/7. Empty
-  # switches IPv6 off.
-  ipv6: 2001:2::/64
+  # -- IPv6 tunnel prefix, a /64. The default is an RFC 4193 ULA with a random global ID, so it
+  # collides with no routable network. The controller checks at startup that it overlaps no
+  # network of the cluster. Empty switches IPv6 off.
+  ipv6: fdd1:f776:87a9::/64
   fou:
     # -- UDP port for inner IPv4
     portIPv4: 5555
@@ -394,9 +398,8 @@ networkPolicy:
   # Empty renders the built-in spec, a non-empty spec replaces it.
   gateway: {}
   # -- NetworkPolicy spec for the controller pods: egress to the gateway on the control port,
-  # kube-dns and the API server (cluster.apiServerCIDRs, for the
-  # pod watch, the eviction, the leader lease and the certificate Secret). The API rule is
-  # absent while evict is off and tls.existingSecret is set. Ingress stays open, since the
-  # API server calls the webhook from the node network.
+  # kube-dns and the API server (cluster.apiServerCIDRs, for the startup overlap check,
+  # the pod watch, the eviction, the leader lease and the certificate Secret). Ingress stays
+  # open, since the API server calls the webhook from the node network.
   # Empty renders the built-in spec, a non-empty spec replaces it.
   controller: {}

@@ -9,7 +9,8 @@
 IPv4 and IPv6, with VPN support such as gluetun.**
 
 A webhook adds a sidecar to every pod of the routed namespaces. The sidecar blocks all
-traffic of the pod except cluster traffic and tunnels the rest to the gateway. The gateway
+traffic of the pod except the networks of `cluster.localCIDRs` and tunnels the rest to the
+gateway. The gateway
 sends it out through a VPN container next to it, or through its own interface.
 
 Use it to send pods through a VPN service, or to give pods on any node the egress
@@ -51,7 +52,8 @@ address of one node.
 
 1. The webhook adds the `podexit-client` sidecar as the first container of each pod in a
    routed namespace.
-2. The sidecar blocks all traffic of the pod except to `cluster.localCIDRs`.
+2. The sidecar blocks all traffic of the pod except to the gateway pod, the replies to
+   connections that arrive over `eth0` and `cluster.localCIDRs`, which is empty by default.
 3. It builds the tunnel to the gateway. The pod starts only once the tunnel is up.
 4. The gateway sets up one tunnel peer and its firewall rules per routed pod.
 5. Traffic leaves through the VPN interface, or through the gateway `eth0` without a VPN
@@ -70,12 +72,27 @@ This routes the pods of namespace `vpn` through the gateway, which sends the tra
 without a VPN. `cluster.podCIDRIPv4` is the IPv4 pod CIDR of the cluster. The Helm
 repository `https://ruakij.github.io/podexit` works as well.
 
+The routed pods reach nothing in the cluster or the LAN, only the internet through the
+gateway. Probes and Services still work, since replies to connections that arrive over
+`eth0` leave over `eth0`. `cluster.localCIDRs` lists the networks the pods reach directly.
+A k3s cluster with its default networks and a node network of `192.168.1.0/24`:
+
+```yaml
+cluster:
+  podCIDRIPv4: 10.42.0.0/16
+  localCIDRs: [10.42.0.0/16, 10.43.0.0/16, 192.168.1.0/24]
+```
+
+An entry that covers the in-tunnel resolver of a VPN provider (10.64.0.1, 10.2.0.1,
+172.16.0.1) or a LAN host sends that traffic around the VPN.
+
 A VPN container goes into `gateway.extraContainers`, for example gluetun:
 
 ```yaml
 routedNamespaces: [vpn]
 cluster:
   podCIDRIPv4: 10.244.0.0/16
+  localCIDRs: [10.244.0.0/16, 10.96.0.0/12]
 exit:
   vpn:
     interface: tun0
@@ -118,6 +135,18 @@ Tested with the e2e tests on Kubernetes 1.37 (kind 0.33.0), with Cilium 1.20.5, 
 4. flannel does not enforce NetworkPolicy. The sidecar still blocks traffic outside the
    tunnel.
 
+Limits of the empty `cluster.localCIDRs`:
+
+- A routed pod with strict reverse path filtering (`rp_filter=1`) in its network
+  namespace drops connections that arrive over `eth0` from a source its main routing table
+  does not route over `eth0`. The sidecar cannot set sysctls. The default of most CNIs is
+  loose (`2`), and a pod that sets `1` needs the source in `cluster.localCIDRs`.
+- A CNI with socket load balancing (Cilium) resolves a Service inside the pod, so the
+  gateway sees the CoreDNS pod IP and not the cluster DNS address. The pod network of the
+  cluster belongs in `cluster.localCIDRs` then.
+- The gateway reads the endpoints of `default/kubernetes` once at startup. A change of the
+  control plane addresses needs a gateway restart, or `cluster.apiServerCIDRs`.
+
 ## Tunnel drivers
 
 `tunnel.driver` sets how pods reach the gateway. The overhead per packet lowers the MTU
@@ -141,13 +170,13 @@ Value|Description|Default
 `cluster.podCIDRIPv4` | IPv4 pod CIDR, required while `tunnel.ipv4` is set | -
 `cluster.podCIDRIPv6` | IPv6 pod CIDR, for reverse DNS of pod IPs | -
 `cluster.serviceCIDRs` | Service CIDRs, for reverse DNS of service IPs | `[]`
-`cluster.localCIDRs` | Networks that bypass the VPN. Must cover the pod, service and node networks and the API server | private ranges (1)
+`cluster.localCIDRs` | Networks the routed pods reach directly, outside the tunnel and the VPN. Empty reaches nothing in the cluster or the LAN | `[]`
 `cluster.dnsServers` | Cluster DNS servers. Empty reads them from the gateway pod | `[]`
-`cluster.apiServerCIDRs` | API server networks for the NetworkPolicy. Empty allows ports 443 and 6443 to `cluster.localCIDRs` | `[]`
+`cluster.apiServerCIDRs` | API server networks. Empty reads the ClusterIP and the endpoints of `default/kubernetes` at startup, and the NetworkPolicy allows ports 443 and 6443 to the private ranges and `cluster.localCIDRs` | `[]`
 `exit.vpn.interface` | Interface of the VPN container | `tun0`
 `exit.vpn.endpoints`, `exit.vpn.ports` | VPN servers the VPN container may reach outside the VPN. Empty allows none | `[]`
 `tunnel.driver` | `fou`, `gue`, `ipip` or `vxlan`, see [Tunnel drivers](#tunnel-drivers) | `fou`
-`tunnel.ipv4`, `tunnel.ipv6` | Tunnel address ranges. Empty switches the family off | `198.18.0.0/15`, `2001:2::/64`
+`tunnel.ipv4`, `tunnel.ipv6` | Tunnel address ranges. Empty switches the family off | `198.18.0.0/15`, `fdd1:f776:87a9::/64`
 `tunnel.outerFamily` | Family of the tunnel packets, `ipv4` or `ipv6` | `ipv4`
 `tunnel.mtu` | MTU limit of the tunnel, 0 derives it | `0`
 `dns.upstream` | DNS server for names outside the cluster. Empty uses the VPN container (`127.0.0.1:53`), or the cluster DNS without VPN | -
@@ -166,13 +195,15 @@ Value|Description|Default
 `gateway.extraContainers`, `gateway.extraInitContainers`, `gateway.extraVolumes` | VPN container and its volumes. A container here enables VPN mode | `[]`
 `controller.*`, `gateway.*` | Resources, scheduling, annotations and labels | -
 
-1. `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7`. LAN addresses in these ranges
-   bypass the VPN. Set a narrower list to send them through the VPN.
-
 [values.yaml](charts/podexit/values.yaml) describes every value.
 
 ## Security
 
+- A routed pod reaches nothing in the cluster or the LAN over `eth0` unless
+  `cluster.localCIDRs` lists it, so a compromised pod cannot probe them. In vpn mode the
+  gateway alone keeps its way to the cluster DNS and the API server, derived from the
+  cluster. The controller refuses to start while a tunnel prefix overlaps a pod, service
+  or node network, the API server, the cluster DNS or `cluster.localCIDRs`.
 - The gateway needs the Pod Security level `privileged` in the release namespace. It sets
   sysctls and runs with `NET_ADMIN`.
 - The sidecar runs as root with `NET_ADMIN`. Routed namespaces need the Pod Security level

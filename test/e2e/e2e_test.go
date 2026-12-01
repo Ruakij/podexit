@@ -334,9 +334,9 @@ func installPodexit() error {
 		return err
 	}
 	kubeDNS = dns
-	// The echo server is on the kind network 172.18.0.0/16, inside the default
-	// cluster.localCIDRs, so the local CIDRs and the API server are set. The cluster DNS,
-	// the exit and the DNS upstream take the chart defaults.
+	// The echo server is on the kind network 172.18.0.0/16, outside the local CIDRs below,
+	// so the routed pods reach it through the gateway. The cluster DNS, the exit and the
+	// DNS upstream take the chart defaults.
 	baseSets = []string{
 		"--set", "routedNamespaces={" + routedNS + "}",
 		"--set", "cluster.podCIDRIPv4=" + podCIDR,

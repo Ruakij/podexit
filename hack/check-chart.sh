@@ -245,13 +245,6 @@ if printf '%s\n' "$off" | grep -q 'ephemeralContainers' || ! printf '%s\n' "$off
 fi
 
 # Settings that must not render.
-# An empty cluster.localCIDRs (null or a list) is refused, not replaced by the default.
-for empty in --set=cluster.localCIDRs=null '--set-json=cluster.localCIDRs=[]'; do
-	if helm template ci "$chart" -n "$release_ns" -f "$chart/ci/ipip-values.yaml" "$empty" >/dev/null 2>&1; then
-		echo "the chart accepts an empty cluster.localCIDRs ($empty)" >&2
-		fail=1
-	fi
-done
 if helm template ci "$chart" -n "$release_ns" -f "$chart/ci/fou-vpn-values.yaml" --set routedNamespaces='{podexit}' >/dev/null 2>&1; then
 	echo "the release namespace is accepted as routed" >&2
 	fail=1
@@ -379,15 +372,22 @@ if ! printf '%s\n' "$withdns" | grep -q -- '- -dns-kubernetes=10.43.0.10,fd43::a
 	fail=1
 fi
 
-# cluster.localCIDRs defaults to the private ranges, and the default tunnel prefixes lie
-# outside them (the gateway and the controller reject an overlap).
+# cluster.localCIDRs defaults to empty and an empty list renders as well, on the gateway
+# and the controller alike.
 defs=$(helm template ci "$chart" -n "$release_ns" -f "$chart/ci/ipip-values.yaml")
-if [ "$(printf '%s\n' "$defs" | grep -c -- '- -local-cidrs=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7$')" != 2 ]; then
-	echo "cluster.localCIDRs does not default to the private ranges on the gateway and the controller" >&2
+for empty in --set=cluster.localCIDRs=null '--set-json=cluster.localCIDRs=[]'; do
+	e=$(helm template ci "$chart" -n "$release_ns" -f "$chart/ci/ipip-values.yaml" "$empty") || e=
+	if [ "$(printf '%s\n' "$e" | grep -c -- '- -local-cidrs=$')" != 2 ]; then
+		echo "cluster.localCIDRs ($empty) does not render empty on the gateway and the controller" >&2
+		fail=1
+	fi
+done
+if [ "$(printf '%s\n' "$defs" | grep -c -- '- -local-cidrs=$')" != 2 ]; then
+	echo "cluster.localCIDRs does not default to empty on the gateway and the controller" >&2
 	fail=1
 fi
-if ! printf '%s\n' "$defs" | grep -q -- '- -tunnel-ipv6=2001:2::/64$' || ! printf '%s\n' "$defs" | grep -q -- '- -tunnel-ipv4=198.18.0.0/15$'; then
-	echo "the default tunnel prefixes are not 198.18.0.0/15 and 2001:2::/64" >&2
+if ! printf '%s\n' "$defs" | grep -q -- '- -tunnel-ipv6=fdd1:f776:87a9::/64$' || ! printf '%s\n' "$defs" | grep -q -- '- -tunnel-ipv4=198.18.0.0/15$'; then
+	echo "the default tunnel prefixes are not 198.18.0.0/15 and fdd1:f776:87a9::/64" >&2
 	fail=1
 fi
 
@@ -445,10 +445,10 @@ if ! helm template ci "$chart" -n "$release_ns" -f "$chart/ci/fou-vpn-values.yam
 	fail=1
 fi
 # The minimal install: routedNamespaces and cluster.podCIDRIPv4. Direct mode, the resolver of
-# the gateway pod for the cluster DNS and the upstream, and the API server egress to the
-# local networks.
+# the gateway pod for the cluster DNS and the upstream, no local networks and the API server
+# egress to the private ranges.
 min=$(helm template ci "$chart" -n "$release_ns" --set 'routedNamespaces={vpn}' --set cluster.podCIDRIPv4=10.244.0.0/16) || min=
-for want in '- -exit=direct' '- -dns-kubernetes-file=/run/podexit/nameservers' '- -local-cidrs=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7$'; do
+for want in '- -exit=direct' '- -dns-kubernetes-file=/run/podexit/nameservers' '- -local-cidrs=$'; do
 	if ! printf '%s\n' "$min" | grep -q -- "$want"; then
 		echo "the minimal install does not render: $want" >&2
 		fail=1
