@@ -385,6 +385,9 @@ func diagnose() {
 func diagnoseControl() {
 	diagnoseStep("-n", releaseNS, "logs", "-l", "app.kubernetes.io/instance=podexit", "--all-containers",
 		"--tail=60", "--prefix")
+	// A container killed by its probe has its failure in the previous run.
+	diagnoseStep("-n", releaseNS, "logs", "-l", "app.kubernetes.io/instance=podexit", "--all-containers",
+		"--previous", "--ignore-errors", "--tail=60", "--prefix")
 }
 
 // diagnosePods prints what explains a routed pod that fails: its description with the
