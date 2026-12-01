@@ -54,8 +54,9 @@ func hostClaim(what string, a netip.Addr) claim {
 // address and routed over the pod network, or the other way round. The check runs
 // once at startup, so a cluster that changes later is not watched.
 //
-// An overlap or a refused read (RBAC) ends the check at once. Any other failed read
-// is retried until retryTimeout, then reported.
+// An overlap ends the check at once. Any failed read is retried until retryTimeout, then
+// reported, a refused one (RBAC) included: on a fresh install the authorizer may not
+// see the ClusterRoleBinding yet.
 //
 // Every overlap is reported, each naming both ranges. A failed read of the cluster
 // is an error as well, since the check would otherwise pass without having looked.
@@ -66,7 +67,7 @@ func checkOverlap(ctx context.Context, cs kubernetes.Interface, cfg *config.Reso
 		switch {
 		case err == nil:
 			return true, nil
-		case errors.Is(err, errOverlap) || apierrors.IsForbidden(err):
+		case errors.Is(err, errOverlap):
 			return false, err
 		}
 		last = err
@@ -76,7 +77,7 @@ func checkOverlap(ctx context.Context, cs kubernetes.Interface, cfg *config.Reso
 	if err != nil && ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if err != nil && last != nil && !errors.Is(err, errOverlap) && !apierrors.IsForbidden(err) {
+	if err != nil && last != nil && !errors.Is(err, errOverlap) {
 		return fmt.Errorf("read the cluster for the overlap check: %w", last)
 	}
 	return err

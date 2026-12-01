@@ -219,6 +219,7 @@ func TestCheckOverlapWithoutServiceCIDRAPI(t *testing.T) {
 }
 
 func TestCheckOverlapForbidden(t *testing.T) {
+	fastRetry(t, 50*time.Millisecond)
 	for _, resource := range []string{"nodes", "servicecidrs", "services"} {
 		t.Run(resource, func(t *testing.T) {
 			cs := overlapCluster()
@@ -273,20 +274,31 @@ func TestCheckOverlapGivesUpOnTransientErrors(t *testing.T) {
 	}
 }
 
-func TestCheckOverlapDoesNotRetryFatalErrors(t *testing.T) {
+// A refused read is retried, since a fresh ClusterRoleBinding may not be visible to the
+// authorizer yet.
+func TestCheckOverlapRetriesForbidden(t *testing.T) {
 	fastRetry(t, 5*time.Second)
 	cs := overlapCluster()
-	calls := 0
+	refused := 0
 	cs.PrependReactor("list", "nodes", func(k8stesting.Action) (bool, runtime.Object, error) {
-		calls++
-		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "nodes"}, "", nil)
+		if refused < 3 {
+			refused++
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "nodes"}, "", nil)
+		}
+		return false, nil, nil
 	})
-	if err := checkOverlap(context.Background(), cs, overlapConfig(t, nil), resolvFile(t, "")); err == nil || calls != 1 {
-		t.Errorf("err = %v after %d reads, want one read and the error", err, calls)
+	if err := checkOverlap(context.Background(), cs, overlapConfig(t, nil), resolvFile(t, "nameserver 10.43.0.10\n")); err != nil {
+		t.Fatalf("err = %v, want the check to pass once the read is allowed", err)
 	}
+	if refused != 3 {
+		t.Errorf("refused = %d, want 3", refused)
+	}
+}
 
-	calls = 0
-	cs = overlapClusterAt("192.168.1.10")
+func TestCheckOverlapDoesNotRetryAnOverlap(t *testing.T) {
+	fastRetry(t, 5*time.Second)
+	calls := 0
+	cs := overlapClusterAt("192.168.1.10")
 	cs.PrependReactor("list", "nodes", func(k8stesting.Action) (bool, runtime.Object, error) {
 		calls++
 		return false, nil, nil
