@@ -13,7 +13,7 @@ traffic of the pod except the networks of `cluster.localCIDRs` and tunnels the r
 gateway. The gateway sends it out through a VPN container next to it, or through its own
 network interface.
 
-It has pods use a VPN service or the egress on a specific node.
+With it, pods use a VPN service or the egress of a specific node.
 
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/diagram-dark.svg"><img src="docs/images/diagram.svg" alt="Pods in routed namespaces reach the internet only through the tunnel to the gateway and its VPN client"></picture></p>
 
@@ -24,7 +24,7 @@ It has pods use a VPN service or the egress on a specific node.
 - [Install](#install)
 - [Compatibility](#compatibility)
 - [Tunnel drivers](#tunnel-drivers)
-- [Configuration](#configuration)
+- [Configuration](#configuration): [Webhook certificate](#webhook-certificate)
 - [Leak protection](#leak-protection)
 - [Security](#security)
 - [Development](#development)
@@ -188,39 +188,28 @@ the tunnel packets are IPv6, which adds 20 bytes and needs `fou6` or `ip6_tunnel
 
 ## Configuration
 
-Value|Description|Default
--|-|-
-`routedNamespaces` | Namespaces whose pods are routed, required | `[]`
-`cluster.podCIDRIPv4` | IPv4 pod CIDR, required while `tunnel.ipv4` is set or `tunnel.outerFamily` is `ipv4`. A client takes the gateway pod IP of an IPv4 outer tunnel only from inside it | -
-`cluster.podCIDRIPv6` | IPv6 pod CIDR, required while `tunnel.outerFamily` is `ipv6`. A client takes the gateway pod IP of an IPv6 outer tunnel only from inside it. Also used for reverse DNS of pod IPs | -
-`cluster.serviceCIDRs` | Service CIDRs, for reverse DNS of service IPs | `[]`
-`cluster.localCIDRs` | Networks the routed pods reach directly, outside the tunnel and the VPN. Empty reaches nothing in the cluster or the LAN | `[]`
-`cluster.dnsServers` | Cluster DNS servers. Empty reads them from the gateway pod | `[]`
-`cluster.apiServerCIDRs` | API server networks. Empty reads the ClusterIP and the endpoints of `default/kubernetes` at startup, and the NetworkPolicy allows ports 443 and 6443 to the private ranges and `cluster.localCIDRs` | `[]`
-`exit.vpn.interface` | Interface of the VPN container | `tun0`
-`exit.vpn.gluetun.*` | Gluetun as the VPN client: `enabled`, `image`, `env`, `envFrom`, `resources`, `volumeMounts` | disabled
-`tunnel.driver` | `fou`, `gue`, `ipip` or `vxlan`, see [Tunnel drivers](#tunnel-drivers) | `fou`
-`tunnel.ipv4`, `tunnel.ipv6` | Tunnel address ranges. Empty switches the family off | `198.18.0.0/15`, `fdd1:f776:87a9::/64`
-`tunnel.outerFamily` | Family of the tunnel packets, `ipv4` or `ipv6` | `ipv4`
-`tunnel.mtu` | MTU limit of the tunnel, 0 derives it | `0`
-`dns.upstream` | DNS server for names outside the cluster. Empty uses the VPN container (`127.0.0.1:53`), or the cluster DNS without VPN | -
-`dns.zone` | Zone of the pod names | `podexit.internal`
-`nat` | `masquerade`, `none` or `snat:<ipv4>,<ipv6>` | `masquerade`
-`peerTraffic` | Pod to pod traffic through the tunnel: `none`, `workload`, `namespace` or `cluster` | `none`
-`forwardAllow` | Port forwards a ServiceAccount may request, `<ns>/<sa>=<proto>/<port>` | `[]`
-`evict.enabled` | Replace pods with an outdated sidecar | `true`
-`evict.window` | Time window in UTC for replacing pods whose old sidecar still works, e.g. `01:00-05:00`. Pods cut off by an incompatible change are replaced at any time. Empty allows any time | -
-`guardPolicy.enabled` | Admission policy that blocks changes to podexit annotations and privileged ephemeral containers | `true`
-`guardPolicy.requireSidecar` | Admission policy that rejects routed pods without the sidecar | `true`
-`controller.denyPrivileged` | Reject routed pods with privileged containers or `NET_ADMIN` / `SYS_ADMIN` | `true`
-`networkPolicy.enabled` | Render the NetworkPolicies | `true`
-`networkPolicy.clients`, `networkPolicy.gateway`, `networkPolicy.controller` | NetworkPolicy specs of the routed pods (in every routed namespace), the gateway and the controller, rendered through `tpl`. A value replaces the default spec list by list, so a changed `egress` needs the default rules copied into it | -
-`tls.existingSecret` | Secret with the webhook certificate. Empty lets the controller create one, see [docs/webhook-certificate.md](docs/webhook-certificate.md) | -
-`tls.caBundle` | CA of `tls.existingSecret` | -
-`gateway.extraContainers`, `gateway.extraInitContainers`, `gateway.extraVolumes` | VPN container and its volumes. A container here enables VPN mode | `[]`
-`controller.*`, `gateway.*` | Resources, scheduling, annotations and labels | -
+[values.yaml](charts/podexit/values.yaml) describes every value. [Install](#install) shows
+the ones a setup needs.
 
-[values.yaml](charts/podexit/values.yaml) describes every value.
+### Webhook certificate
+
+While `tls.existingSecret` is empty, the controller creates a self-signed CA and a serving
+certificate in the Secret `<fullname>-controller-self-tls`, renews both before they expire
+and writes the CA into the `caBundle` of the webhook. The chart renders neither, so ArgoCD
+needs no `ignoreDifferences`. `tls.existingSecret` takes a certificate from elsewhere, e.g.
+cert-manager.
+
+A CA stays in the `caBundle` until it expires. To replace a leaked CA, empty both:
+
+```sh
+kubectl -n <namespace> patch secret <fullname>-controller-self-tls --type=json \
+  -p '[{"op":"remove","path":"/data"}]'
+kubectl patch mutatingwebhookconfiguration <fullname>-controller-<namespace> --type=json \
+  -p '[{"op":"remove","path":"/webhooks/0/clientConfig/caBundle"}]'
+```
+
+Within a minute the controller creates a new CA and certificate. Until then the webhook
+fails. If the controller copies the old CA back between the two commands, run both again.
 
 ## Leak protection
 
@@ -242,10 +231,11 @@ outside the pod.
 The gap: if the CNI does not enforce NetworkPolicy, the VPN client itself can reach the
 internet over `eth0` while the VPN is down. The traffic of routed pods is not affected.
 
-The gluetun firewall stays off (`FIREWALL_ENABLED_DISABLING_IT_SHOOTS_YOU_IN_YOUR_FOOT=off`). It sets the FORWARD policy to DROP, which blocks the
-tunnel and the forwarded traffic, and it needs the cluster CIDRs to let the cluster
-traffic through. The forward chain of podexit and the NetworkPolicies cover what the
-firewall would do.
+The gluetun firewall stays off
+(`FIREWALL_ENABLED_DISABLING_IT_SHOOTS_YOU_IN_YOUR_FOOT=off`). It sets the FORWARD policy
+to DROP, which blocks the tunnel and the forwarded traffic, and it needs the cluster CIDRs
+to let the cluster traffic through. The forward chain of podexit and the NetworkPolicies
+cover what the firewall would do.
 
 ## Security
 
