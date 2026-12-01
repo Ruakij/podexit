@@ -118,8 +118,9 @@ exit:
 ```
 
 The chart sets `VPN_INTERFACE` to `exit.vpn.interface`, switches the gluetun firewall off
-with `FIREWALL_ENABLED_DISABLING_IT_SHOOTS_YOU_IN_YOUR_FOOT=off`, and adds `NET_ADMIN` and
-the `/dev/net/tun` device. An entry of `env` with the same name replaces the chart entry.
+with `FIREWALL_ENABLED_DISABLING_IT_SHOOTS_YOU_IN_YOUR_FOOT=off`, and adds `NET_ADMIN`.
+gluetun creates `/dev/net/tun` itself where the node has none. An entry of `env` with the
+same name replaces the chart entry.
 
 The gateway NetworkPolicy has no egress to the internet, so the VPN client needs a rule for
 its endpoint, or it fails to connect. NetworkPolicies add up, so a separate one that

@@ -149,16 +149,15 @@ spec:
           envFrom:
             {{- toYaml . | nindent 12 }}
           {{- end }}
-          {{- /* NET_ADMIN for the VPN client, the tun device comes from the node. */}}
+          {{- /* NET_ADMIN for the VPN client. gluetun creates /dev/net/tun itself where it is missing. */}}
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
               add: [NET_ADMIN]
+          {{- with .volumeMounts }}
           volumeMounts:
-            - {name: podexit-tun, mountPath: /dev/net/tun}
-            {{- with .volumeMounts }}
             {{- toYaml . | nindent 12 }}
-            {{- end }}
+          {{- end }}
           {{- with .resources }}
           resources:
             {{- toYaml . | nindent 12 }}
@@ -168,12 +167,8 @@ spec:
         {{- with .Values.gateway.extraContainers }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
-      {{- if or (not .Values.cluster.dnsServers) .Values.gateway.extraVolumes .Values.exit.vpn.gluetun.enabled }}
+      {{- if or (not .Values.cluster.dnsServers) .Values.gateway.extraVolumes }}
       volumes:
-        {{- if .Values.exit.vpn.gluetun.enabled }}
-        - name: podexit-tun
-          hostPath: {path: /dev/net/tun, type: CharDevice}
-        {{- end }}
         {{- if not .Values.cluster.dnsServers }}
         - name: podexit-nameservers
           emptyDir: {medium: Memory, sizeLimit: 1Mi}
