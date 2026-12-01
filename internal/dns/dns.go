@@ -59,7 +59,7 @@ type Config struct {
 	Upstream netip.AddrPort
 	// UpstreamDevice binds the upstream sockets to this interface, so a query fails while
 	// the interface is down instead of leaving over another one. Empty leaves them
-	// unbound. The queries to Kubernetes are never bound.
+	// unbound. The queries to Kubernetes and to a loopback upstream are never bound.
 	UpstreamDevice string
 	// Timeout is the time one server gets per query, DefaultTimeout if zero.
 	Timeout time.Duration

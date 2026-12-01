@@ -142,3 +142,39 @@ func TestUpstreamBoundToExitInterface(t *testing.T) {
 		t.Fatalf("unbound query: resolver behind eth0 got %d queries, want 1", eth0Queries.Load())
 	}
 }
+
+// A loopback upstream is the resolver of the VPN client in the same pod. Binding its
+// socket to the exit interface would send the query into the VPN, so it stays unbound
+// and reaches lo.
+func TestLoopbackUpstreamIgnoresTheExitBinding(t *testing.T) {
+	gw, peer := nstest.NewNS(t, "dns-lo-gw"), nstest.NewNS(t, "dns-lo-peer")
+	link(t, gw, "tun0", "10.9.0.1/24", peer, "gw", "10.9.0.2/24")
+	lo, err := gw.H.LinkByName("lo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := gw.H.LinkSetUp(lo); err != nil {
+		t.Fatal(err)
+	}
+	tun, err := gw.H.LinkByName("tun0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := gw.H.RouteAdd(&netlink.Route{LinkIndex: tun.Attrs().Index, Gw: net.ParseIP("10.9.0.2")}); err != nil {
+		t.Fatal(err)
+	}
+	upstream := netip.MustParseAddrPort("127.0.0.1:5353")
+	queries := resolver(t, gw, upstream)
+
+	var err2 error
+	gw.Do(t, func() {
+		p := newPool([]netip.AddrPort{upstream}, 500*time.Millisecond, "tun0")
+		_, _, err2 = p.exchange(context.Background(), newQuery("example.org.", dns.TypeA), false)
+	})
+	if err2 != nil {
+		t.Fatalf("query to the loopback upstream with the exit binding: %v", err2)
+	}
+	if queries.Load() != 1 {
+		t.Fatalf("the loopback resolver got %d queries, want 1", queries.Load())
+	}
+}

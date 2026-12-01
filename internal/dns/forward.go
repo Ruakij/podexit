@@ -19,7 +19,10 @@ import (
 type pool struct {
 	servers []string
 	timeout time.Duration
-	// dialer binds the sockets to an interface, nil leaves them unbound.
+	// dialer binds the sockets to an interface, nil leaves them unbound. A loopback
+	// server is always queried unbound: it runs in the pod itself (the resolver of the
+	// VPN client), and a route lookup bound to the exit interface would send the query
+	// into the VPN instead of to lo.
 	dialer *net.Dialer
 	// start is the index of the server tried first. Moving it to the last good
 	// server spares later queries the timeout of a dead one.
@@ -97,7 +100,11 @@ func (p *pool) try(ctx context.Context, req *dns.Msg, srv string, tcp bool) (*dn
 func (p *pool) once(ctx context.Context, req *dns.Msg, srv, network string) (*dns.Msg, error) {
 	ctx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
-	c := dns.Client{Net: network, Timeout: p.timeout, Dialer: p.dialer}
+	dialer := p.dialer
+	if ap, err := netip.ParseAddrPort(srv); err == nil && ap.Addr().IsLoopback() {
+		dialer = nil
+	}
+	c := dns.Client{Net: network, Timeout: p.timeout, Dialer: dialer}
 	resp, _, err := c.ExchangeContext(ctx, req, srv)
 	return resp, err
 }
