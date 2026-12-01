@@ -1,4 +1,4 @@
-# <img src="docs/images/logo.svg" alt="podexit" height="64">
+# <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/logo-dark.svg"><img src="docs/images/logo.svg" alt="podexit" height="64"></picture>
 
 [![Helm](https://img.shields.io/badge/dynamic/yaml?url=https%3A%2F%2Fruakij.github.io%2Fpodexit%2Findex.yaml&query=%24.entries%5B%27podexit%27%5D%5B0%5D.version&label=Helm&logo=helm&color=0F1689&prefix=v)](#install)
 [![Kubernetes](https://img.shields.io/badge/Kubernetes-1.33%2B-326CE5?logo=kubernetes&logoColor=white)](#requirements)
@@ -16,7 +16,7 @@ sends it out through a VPN container next to it, or through its own interface.
 Use it to send pods through a VPN service, or to give pods on any node the egress
 address of one node.
 
-<p align="center"><img src="docs/images/diagram.svg" alt="Pods in routed namespaces reach the internet only through the tunnel to the gateway and its VPN client"></p>
+<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/diagram-dark.svg"><img src="docs/images/diagram.svg" alt="Pods in routed namespaces reach the internet only through the tunnel to the gateway and its VPN client"></picture></p>
 
 ## Contents
 - [Features](#features)
