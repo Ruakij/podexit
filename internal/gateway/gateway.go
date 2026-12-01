@@ -311,6 +311,7 @@ func (a *Agent) start(ctx context.Context, wg *sync.WaitGroup) error {
 		Kubernetes:        kube,
 		KubernetesReverse: cfg.KubernetesReverse,
 		Upstream:          cfg.DNSUpstream,
+		UpstreamDevice:    cfg.VPNInterface,
 	})
 	if err != nil {
 		return err

@@ -5,6 +5,7 @@ package dns
 import (
 	"context"
 	"errors"
+	"net"
 	"net/netip"
 	"sync/atomic"
 	"time"
@@ -18,13 +19,19 @@ import (
 type pool struct {
 	servers []string
 	timeout time.Duration
+	// dialer binds the sockets to an interface, nil leaves them unbound.
+	dialer *net.Dialer
 	// start is the index of the server tried first. Moving it to the last good
 	// server spares later queries the timeout of a dead one.
 	start atomic.Uint32
 }
 
-func newPool(servers []netip.AddrPort, timeout time.Duration) *pool {
+// newPool returns a pool of servers. A non-empty device binds its sockets to that interface.
+func newPool(servers []netip.AddrPort, timeout time.Duration, device string) *pool {
 	p := &pool{timeout: timeout}
+	if device != "" {
+		p.dialer = &net.Dialer{Timeout: timeout, Control: bindToDevice(device)}
+	}
 	for _, s := range servers {
 		if s.Port() == 0 {
 			s = netip.AddrPortFrom(s.Addr(), 53)
@@ -90,7 +97,7 @@ func (p *pool) try(ctx context.Context, req *dns.Msg, srv string, tcp bool) (*dn
 func (p *pool) once(ctx context.Context, req *dns.Msg, srv, network string) (*dns.Msg, error) {
 	ctx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
-	c := dns.Client{Net: network, Timeout: p.timeout}
+	c := dns.Client{Net: network, Timeout: p.timeout, Dialer: p.dialer}
 	resp, _, err := c.ExchangeContext(ctx, req, srv)
 	return resp, err
 }

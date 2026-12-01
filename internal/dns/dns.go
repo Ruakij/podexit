@@ -57,6 +57,10 @@ type Config struct {
 	KubernetesReverse []netip.Prefix
 	// Upstream resolves all other names. Port 0 means 53. Required.
 	Upstream netip.AddrPort
+	// UpstreamDevice binds the upstream sockets to this interface, so a query fails while
+	// the interface is down instead of leaving over another one. Empty leaves them
+	// unbound. The queries to Kubernetes are never bound.
+	UpstreamDevice string
 	// Timeout is the time one server gets per query, DefaultTimeout if zero.
 	Timeout time.Duration
 }
@@ -239,7 +243,7 @@ func newHandler(ctx context.Context, cfg Config) (*handler, error) {
 	h := &handler{
 		ctx:      ctx,
 		zones:    &zones{addr: cfg.Addr, dir: cfg.Directory, zone: canonical(zone)},
-		upstream: newPool([]netip.AddrPort{cfg.Upstream}, cfg.Timeout),
+		upstream: newPool([]netip.AddrPort{cfg.Upstream}, cfg.Timeout, cfg.UpstreamDevice),
 	}
 	for _, d := range locals {
 		h.local = append(h.local, canonical(d))
@@ -249,7 +253,7 @@ func newHandler(ctx context.Context, cfg Config) (*handler, error) {
 		if len(cfg.Kubernetes) == 0 {
 			return nil, errors.New("dns: Kubernetes is required with local domains or reverse CIDRs")
 		}
-		h.kubernetes = newPool(cfg.Kubernetes, cfg.Timeout)
+		h.kubernetes = newPool(cfg.Kubernetes, cfg.Timeout, "")
 	}
 	return h, nil
 }
