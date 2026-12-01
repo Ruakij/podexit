@@ -7,7 +7,9 @@ package e2e
 import (
 	"encoding/json"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -655,6 +657,111 @@ func TestEmptyLocalCIDRs(t *testing.T) {
 		}
 		if got != gwHost && got != gwPod {
 			return fmt.Errorf("echo saw %q, want the gateway %s or its node %s", got, gwPod, gwHost)
+		}
+		return nil
+	})
+}
+
+const (
+	vpnServerAddr = "10.99.0.1"
+	vpnClientAddr = "10.99.0.2"
+	vpnPort       = "51820"
+)
+
+// vpnValues renders chart values that put a WireGuard client container into the
+// gateway pod. The echo container is the VPN server. The gateway reaches the echo
+// server through the tunnel, so the echo server sees the VPN address of the client.
+func vpnValues(clientKey, serverPub string) string {
+	return fmt.Sprintf(`exit:
+  vpn:
+    interface: wg0
+    endpoints: [%[1]s]
+    ports: [%[2]s]
+gateway:
+  extraContainers:
+    - name: wireguard
+      image: %[3]s:e2e
+      imagePullPolicy: Never
+      securityContext:
+        capabilities:
+          add: [NET_ADMIN]
+      command: [sh, -c]
+      args:
+        - |
+          set -e
+          route=$(ip route get %[1]s | head -1)
+          via=$(echo "$route" | sed -n 's/.* via \([^ ]*\) .*/\1/p')
+          dev=$(echo "$route" | sed -n 's/.* dev \([^ ]*\) .*/\1/p')
+          ip route replace %[1]s/32 ${via:+via $via} dev "$dev"
+          ip link add wg0 type wireguard
+          ip addr add %[4]s/24 dev wg0
+          echo %[5]s | wg set wg0 private-key /dev/stdin peer %[6]s endpoint %[1]s:%[2]s allowed-ips 0.0.0.0/0
+          ip link set wg0 up mtu 1380
+          ip route replace default dev wg0
+          exec sleep infinity
+`, echoIP, vpnPort, toolsImg, vpnClientAddr, clientKey, serverPub)
+}
+
+// startVPNServer makes the echo container the VPN server and returns the values of the
+// gateway pod that connect to it.
+func startVPNServer(t *testing.T) string {
+	t.Helper()
+	gen := func(cmd string) string {
+		out, err := run("docker", "exec", echoName, "sh", "-c", cmd)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	serverKey, clientKey := gen("wg genkey"), gen("wg genkey")
+	serverPub := gen("echo " + serverKey + " | wg pubkey")
+	clientPub := gen("echo " + clientKey + " | wg pubkey")
+	_, _ = run("docker", "exec", echoName, "ip", "link", "del", "wgsrv")
+	setup := fmt.Sprintf("ip link add wgsrv type wireguard && ip addr add %s/24 dev wgsrv && echo %s | wg set wgsrv private-key /dev/stdin listen-port %s peer %s allowed-ips %s/32 && ip link set wgsrv up",
+		vpnServerAddr, serverKey, vpnPort, clientPub, vpnClientAddr)
+	gen(setup)
+	t.Cleanup(func() { _, _ = run("docker", "exec", echoName, "ip", "link", "del", "wgsrv") })
+	path := filepath.Join(t.TempDir(), "vpn-values.yaml")
+	if err := os.WriteFile(path, []byte(vpnValues(clientKey, serverPub)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// The gateway in vpn mode with an empty cluster.localCIDRs: it becomes Ready, a routed pod
+// passes its kubelet probe, reaches the VPN server through the VPN and resolves a cluster DNS name. The
+// gateway reaches the API server, the cluster DNS and the pod network over eth0 on its own,
+// since the VPN container owns the default route. It runs last, as it changes the chart
+// values.
+func TestVPNModeEmptyLocalCIDRs(t *testing.T) {
+	values := startVPNServer(t)
+	t.Cleanup(func() { _ = helmPodexit() })
+	if err := helmPodexit("-f", values, "--set", "cluster.localCIDRs=null"); err != nil {
+		diagnoseControl()
+		t.Fatal(err)
+	}
+	startPodYAML(t, routedNS, "vpn-empty", probedPodYAML(routedNS, "vpn-empty"))
+	// The address of the VPN server is reached through the tunnel only, as the route to the
+	// endpoint address of the echo container leaves over eth0.
+	pollUntil(t, time.Minute, "the echo server to see the VPN address", func() error {
+		out, err := exe(routedNS, "vpn-empty", fmt.Sprintf("curl -s -m 5 http://%s:8080/cgi-bin/ip", vpnServerAddr))
+		if err != nil {
+			return err
+		}
+		got := strings.TrimSuffix(strings.TrimPrefix(out, "[::ffff:"), "]")
+		if got != vpnClientAddr {
+			return fmt.Errorf("echo saw %q, want the VPN address %s", got, vpnClientAddr)
+		}
+		return nil
+	})
+	want := mustKubectl(t, "get", "svc", "kubernetes", "-o", "jsonpath={.spec.clusterIP}")
+	pollUntil(t, time.Minute, "a cluster DNS name to resolve", func() error {
+		out, err := exe(routedNS, "vpn-empty", "dig +short +time=3 +tries=1 A kubernetes.default.svc.cluster.local")
+		if err != nil {
+			return err
+		}
+		if out != want {
+			return fmt.Errorf("kubernetes.default.svc.cluster.local resolved to %q, want %s", out, want)
 		}
 		return nil
 	})

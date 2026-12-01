@@ -306,13 +306,13 @@ func installCluster() error {
 }
 
 // startEcho runs an HTTP server on the kind network that answers with the source
-// address of the request. It sits outside every local CIDR, so routed pods reach it
+// address of the request. It has NET_ADMIN for the VPN server of the vpn mode case. It sits outside every local CIDR, so routed pods reach it
 // only through the gateway.
 func startEcho() error {
 	echoName = cluster + "-echo"
 	_, _ = run("docker", "rm", "-f", echoName)
 	script := `mkdir -p /www/cgi-bin && printf '#!/bin/sh\necho Content-type: text/plain\necho\necho $REMOTE_ADDR\n' > /www/cgi-bin/ip && chmod +x /www/cgi-bin/ip && exec httpd -f -p 8080 -h /www`
-	if _, err := run("docker", "run", "-d", "--name", echoName, "--network", "kind", "--entrypoint", "sh",
+	if _, err := run("docker", "run", "-d", "--name", echoName, "--network", "kind", "--cap-add", "NET_ADMIN", "--entrypoint", "sh",
 		toolsImg+":e2e", "-c", script); err != nil {
 		return err
 	}

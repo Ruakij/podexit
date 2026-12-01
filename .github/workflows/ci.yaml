@@ -156,5 +156,5 @@ jobs:
           version: v0.33.0
       # The kind nodes share the kernel of the runner. Without the modules the
       # tunnel setup fails by design, and flannel stops without br_netfilter.
-      - run: sudo modprobe -a fou fou6 vxlan ipip br_netfilter
+      - run: sudo modprobe -a fou fou6 vxlan ipip br_netfilter wireguard
       - run: make e2e E2E_CNI=${{ matrix.cni }} E2E_DRIVER=${{ matrix.driver }} E2E_VXLAN_PORT=${{ matrix.vxlan_port }}
