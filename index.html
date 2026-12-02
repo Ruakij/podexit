@@ -5,18 +5,24 @@
 <title>podexit Helm repository</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
-  body { font-family: system-ui, sans-serif; max-width: 46rem; margin: 4rem auto; padding: 0 1rem; line-height: 1.6; }
-  pre { background: #f4f4f4; padding: 1rem; overflow-x: auto; border-radius: 6px; }
+  :root { color-scheme: light dark; --bg: #fff; --fg: #1f2328; --code-bg: #f4f4f4; --line: #ddd; --link: #0969da; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #0d1117; --fg: #e6edf3; --code-bg: #161b22; --line: #30363d; --link: #58a6ff; }
+  }
+  body { background: var(--bg); color: var(--fg); font-family: system-ui, sans-serif; max-width: 46rem; margin: 4rem auto; padding: 0 1rem; line-height: 1.6; }
+  a { color: var(--link); }
+  h1 { margin: 0 0 1rem; }
+  h1 img { display: block; height: 4rem; width: auto; }
+  pre { background: var(--code-bg); padding: 1rem; overflow-x: auto; border-radius: 6px; }
   code { font-family: ui-monospace, monospace; }
   table { border-collapse: collapse; width: 100%; }
-  th, td { text-align: left; padding: .35rem .75rem .35rem 0; border-bottom: 1px solid #ddd; }
+  td code { overflow-wrap: anywhere; }
+  th, td { text-align: left; padding: .35rem .75rem .35rem 0; border-bottom: 1px solid var(--line); }
 </style>
 </head>
 <body>
-<h1>podexit</h1>
-<p>Helm chart repository for
-<a href="https://github.com/Ruakij/podexit">podexit</a>, a webhook, controller and gateway that route the traffic of pods in
-selected namespaces through one gateway pod, with a VPN or direct exit.</p>
+<h1><picture><source media="(prefers-color-scheme: dark)" srcset="logo-dark.svg"><img src="logo.svg" alt="podexit"></picture></h1>
+<p>Helm chart repository for <a href="https://github.com/Ruakij/podexit">podexit</a>. Routes all traffic of the pods in chosen namespaces through one gateway pod, with a VPN or direct exit.</p>
 
 <pre><code>helm repo add podexit https://ruakij.github.io/podexit
 helm repo update
@@ -28,27 +34,14 @@ helm install podexit podexit/podexit -n podexit --create-namespace \
 The index here lists stable releases only.</p>
 
 <h2>Releases</h2>
-<p id="releases">See <a href="https://github.com/Ruakij/podexit/releases">GitHub releases</a>.</p>
+<table>
+<tr><th>Chart</th><th>Image</th><th>Released</th></tr>
+<tr><td><a href="https://github.com/Ruakij/podexit/releases/tag/v0.2.1">0.2.1</a></td><td><code>ghcr.io/ruakij/podexit:0.2.1</code></td><td>2026-12-01</td></tr>
+<tr><td><a href="https://github.com/Ruakij/podexit/releases/tag/v0.2.0">0.2.0</a></td><td><code>ghcr.io/ruakij/podexit:0.2.0</code></td><td>2026-12-01</td></tr>
+<tr><td><a href="https://github.com/Ruakij/podexit/releases/tag/v0.1.2">0.1.2</a></td><td><code>ghcr.io/ruakij/podexit:0.1.2</code></td><td>2026-12-01</td></tr>
+<tr><td><a href="https://github.com/Ruakij/podexit/releases/tag/v0.1.1">0.1.1</a></td><td><code>ghcr.io/ruakij/podexit:0.1.1</code></td><td>2026-11-30</td></tr>
+</table>
 
-<p>See the <a href="https://github.com/Ruakij/podexit#readme">README</a> for
-configuration and how the routing works.</p>
-<script>
-// Reads the chart index served next to this page, so the list follows each release.
-fetch("index.yaml").then(r => r.text()).then(text => {
-  const field = (entry, name) => (entry.match(new RegExp("\\n    " + name + ": \"?([^\"\\n]*)")) || [])[1] || "";
-  const rows = text.split(/\n  - /).slice(1).map(entry => {
-    entry = "\n    " + entry;
-    const version = field(entry, "version");
-    const tag = "v" + version;
-    return `<tr><td><a href="https://github.com/Ruakij/podexit/releases/tag/${tag}">${version}</a></td>` +
-      `<td><code>ghcr.io/ruakij/podexit:${field(entry, "appVersion")}</code></td>` +
-      `<td>${field(entry, "created").slice(0, 10)}</td></tr>`;
-  });
-  if (rows.length) {
-    document.getElementById("releases").outerHTML =
-      "<table><tr><th>Chart</th><th>Image</th><th>Released</th></tr>" + rows.join("") + "</table>";
-  }
-});
-</script>
+<p>See the <a href="https://github.com/Ruakij/podexit#readme">README</a> for configuration and how the routing works.</p>
 </body>
 </html>
