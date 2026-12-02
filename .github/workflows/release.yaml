@@ -133,7 +133,20 @@ jobs:
           helm repo index dist "${index[@]}" \
             --url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}"
           cp dist/index.yaml pages/index.yaml
+          # The landing page is rendered from the merged index, so it lists the same
+          # releases as the index it sits next to. A rendering failure only costs the
+          # page: the index is what `helm repo add` resolves and is published anyway.
+          set -o pipefail
+          page=()
+          if cp docs/images/logo.svg docs/images/logo-dark.svg pages/ &&
+            yq -o=json pages/index.yaml | hack/render-helm-page.py hack/helm-page.html.tmpl logo.svg logo-dark.svg > pages/index.html.new; then
+            mv pages/index.html.new pages/index.html
+            page=(index.html logo.svg logo-dark.svg)
+          else
+            echo "::warning::landing page not rendered, publishing the index only"
+            rm -f pages/index.html.new
+          fi
           cd pages
-          git add index.yaml
+          git add index.yaml "${page[@]}"
           git commit -m "Add podexit ${GITHUB_REF_NAME#v}"
           git push origin HEAD:gh-pages
