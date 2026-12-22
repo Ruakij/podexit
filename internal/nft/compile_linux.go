@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -166,6 +167,10 @@ var keyInfos = map[KeyType]keyInfo{
 // padded is the size of a value in a concatenation, rounded up to a register.
 func padded(n int) int { return (n + 3) &^ 3 }
 
+// maxElems bounds the elements of one netlink message. They are nested in one
+// attribute, whose length field has 16 bits.
+const maxElems = 512
+
 func (c *compiler) addSet(s Set) error {
 	if len(s.Key) == 0 || s.Interval && len(s.Key) != 1 {
 		return errors.New("invalid key")
@@ -232,8 +237,13 @@ func (c *compiler) addSet(s Set) error {
 		}
 		elems = append(elems, el)
 	}
-	if err := c.conn.AddSet(set, elems); err != nil {
+	if err := c.conn.AddSet(set, nil); err != nil {
 		return err
+	}
+	for chunk := range slices.Chunk(elems, maxElems) {
+		if err := c.conn.SetAddElements(set, chunk); err != nil {
+			return err
+		}
 	}
 	c.sets[s.Name] = set
 	c.keys[s.Name] = s.Key

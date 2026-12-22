@@ -7,6 +7,7 @@ package nft
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"os/exec"
@@ -18,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/nftables"
 	"golang.org/x/sys/unix"
 
 	"github.com/Ruakij/podexit/internal/addr"
@@ -953,6 +955,50 @@ func TestClientLockDropsMulticast(t *testing.T) {
 	for _, c := range cases {
 		if err := sendTo(cl, c.network, c.dst, c.payload); !errors.Is(err, syscall.EPERM) {
 			t.Errorf("%s to %s: err = %v, want EPERM from the output drop", c.name, c.dst, err)
+		}
+	}
+}
+
+// Pods that may all reach each other need sets far larger than one netlink message
+// and a batch larger than the default socket buffer.
+func TestApplyGatewayLargeSets(t *testing.T) {
+	const pods = 150
+	n := newNetns(t, "large")
+	s := gatewaySpec()
+	s.Peers = nil
+	for i := range pods {
+		v6 := netip.AddrFrom16([16]byte{0xfd, 0, 1, 0x72, 0, 0x16, 15: byte(i + 2)})
+		s.Peers = append(s.Peers, Peer{PodIP: netip.AddrFrom4([4]byte{10, 42, 1, byte(i + 2)}),
+			IPv4: netip.AddrFrom4([4]byte{198, 18, 1, byte(i + 2)}), IPv6: v6,
+			Device4: fmt.Sprintf("pe4%d", i), Device6: fmt.Sprintf("pe6%d", i)})
+	}
+	s.PeerTraffic = PeerTraffic{}
+	for _, from := range s.Peers {
+		for _, to := range s.Peers {
+			if from.PodIP != to.PodIP {
+				s.PeerTraffic.Pairs = append(s.PeerTraffic.Pairs, PeerPair{from.IPv4, to.IPv4}, PeerPair{from.IPv6, to.IPv6})
+			}
+		}
+	}
+	if err := ApplyGateway(n.fd, s); err != nil {
+		t.Fatal(err)
+	}
+
+	conn, err := nftables.New(nftables.WithNetNSFd(n.fd))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{setPeerPairs + "4", setPeerPairs + "6"} {
+		set, err := conn.GetSetByName(&nftables.Table{Name: "podexit", Family: nftables.TableFamilyINet}, name)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		elems, err := conn.GetSetElements(set)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if want := pods * (pods - 1); len(elems) != want {
+			t.Errorf("%s: %d elements in the kernel, want %d", name, len(elems), want)
 		}
 	}
 }

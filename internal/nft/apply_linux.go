@@ -3,16 +3,23 @@
 package nft
 
 import (
+	"errors"
 	"fmt"
 	"sync"
 
 	"github.com/google/nftables"
+	"github.com/mdlayher/netlink"
 )
 
 // applyMu serialises the transactions of this process. The kernel applies each
 // batch atomically anyway, the lock keeps the build of two batches from
 // interleaving on one netns.
 var applyMu sync.Mutex
+
+// bufferSize is the size of the netlink socket buffers. The batch is sent in one
+// write, which the kernel refuses when it is larger than the send buffer, and the
+// sets of many pods exceed the default size.
+const bufferSize = 16 << 20
 
 // ApplyGateway renders spec and replaces table "inet podexit" in the network
 // namespace netnsFd in one netlink transaction, a negative fd is the namespace of the
@@ -42,7 +49,9 @@ func Apply(netnsFd int, rs Ruleset) error {
 	applyMu.Lock()
 	defer applyMu.Unlock()
 
-	var opts []nftables.ConnOption
+	opts := []nftables.ConnOption{nftables.WithSockOptions(func(c *netlink.Conn) error {
+		return errors.Join(c.SetWriteBuffer(bufferSize), c.SetReadBuffer(bufferSize))
+	})}
 	if netnsFd >= 0 {
 		opts = append(opts, nftables.WithNetNSFd(netnsFd))
 	}
