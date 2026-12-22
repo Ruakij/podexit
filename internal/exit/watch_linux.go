@@ -316,13 +316,31 @@ func (w *Watcher) snapshot() (State, int, error) {
 		if err != nil && (f != addr.IPv6 || !errors.Is(err, unix.EAFNOSUPPORT)) {
 			return st, 0, fmt.Errorf("list %s routes: %w", f, err)
 		}
-		for _, r := range routes {
-			if isDefaultVia(r, attrs.Index) {
-				fs.HasDefault = true
+		fs.HasDefault = hasDefaultVia(routes, attrs.Index)
+	}
+	return st, attrs.Index, nil
+}
+
+// hasDefaultVia reports whether routes send all addresses of a family out of device
+// idx: by a default route, or by the two routes of prefix length 1 in one table
+// that OpenVPN adds with redirect-gateway def1.
+func hasDefaultVia(routes []netlink.Route, idx int) bool {
+	halves := map[int]byte{} // by table, one bit per half
+	for _, r := range routes {
+		if isDefaultVia(r, idx) {
+			return true
+		}
+		if r.Type != unix.RTN_UNICAST || r.LinkIndex != idx || r.Dst == nil {
+			continue
+		}
+		if ones, _ := r.Dst.Mask.Size(); ones == 1 {
+			halves[r.Table] |= 1 << (r.Dst.IP[0] >> 7)
+			if halves[r.Table] == 3 {
+				return true
 			}
 		}
 	}
-	return st, attrs.Index, nil
+	return false
 }
 
 // isDefaultVia reports whether r is a unicast default route that leaves through

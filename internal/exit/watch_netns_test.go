@@ -268,6 +268,24 @@ func TestVPNInterfaceLifecycle(t *testing.T) {
 	}
 }
 
+// OpenVPN with redirect-gateway def1 leaves the default route and adds a route for
+// each half of the address space.
+func TestDefaultRouteInTwoHalves(t *testing.T) {
+	e := newEnv(t, "tun0", []addr.Family{addr.IPv4})
+	tun := e.addDummy("tun0")
+	e.addAddr(tun, "10.8.0.2/24")
+	half := func(cidr string) {
+		e.must(e.h.RouteAdd(&netlink.Route{LinkIndex: tun.Attrs().Index, Dst: ipnet(cidr), Scope: netlink.SCOPE_LINK}))
+	}
+	half("0.0.0.0/1")
+	e.waitFor("address", func(s State) bool { return s.IPv4.HasAddr })
+	if e.w.State().Usable(addr.IPv4) {
+		t.Error("usable with one half")
+	}
+	half("128.0.0.0/1")
+	e.waitFor("IPv4 usable", func(s State) bool { return s.Usable(addr.IPv4) })
+}
+
 func TestDisableIPv6(t *testing.T) {
 	e := newEnv(t, "wg0", nil)
 	wg := e.addDummy("wg0")
