@@ -213,10 +213,11 @@ logLevel: 2
 
 # Admission guard for the pods of the routed namespaces.
 guardPolicy:
-  # -- Render a ValidatingAdmissionPolicy that denies two kinds of UPDATE on pods in a routed
+  # -- Render a ValidatingAdmissionPolicy that denies three kinds of UPDATE on pods in a routed
   # namespace. First, any change to an annotation under podexit.ruakij.github.io/, since a
   # user who may update pods could otherwise set the digest, peers and ports after admission.
-  # Second, an ephemeral container that is privileged or adds ALL, NET_ADMIN, SYS_ADMIN or
+  # Second, a change of the image of the podexit-client container, since that image would run
+  # as root with NET_ADMIN in the pod network namespace. Third, an ephemeral container that is privileged or adds ALL, NET_ADMIN, SYS_ADMIN or
   # SYS_PTRACE (with or without the CAP_ prefix, any case), as it shares the pod network
   # namespace and could remove the leak lock. Needs the ValidatingAdmissionPolicy API (GA
   # since Kubernetes 1.30).

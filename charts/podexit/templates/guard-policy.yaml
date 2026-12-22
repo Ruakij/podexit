@@ -30,6 +30,13 @@ spec:
         variables.after.all(k, !k.startsWith('podexit.ruakij.github.io/') || k in variables.before)
       message: annotations under podexit.ruakij.github.io/ cannot change after the pod is created
       reason: Forbidden
+    # Pod UPDATE may change container images. A new sidecar image would run as root
+    # with NET_ADMIN in the pod network namespace.
+    - expression: >-
+        oldObject.spec.?initContainers.orValue([]).all(o, o.name != 'podexit-client' ||
+          object.spec.?initContainers.orValue([]).exists(c, c.name == o.name && c.image == o.image))
+      message: the image of the podexit-client sidecar cannot change after the pod is created
+      reason: Forbidden
 {{- if .Values.controller.denyPrivileged }}
     # An ephemeral container joins the pod network namespace, so one with NET_ADMIN
     # could remove the leak lock, and one with SYS_PTRACE could attach to the sidecar.

@@ -243,6 +243,10 @@ if printf '%s\n' "$off" | grep -q 'ephemeralContainers' || ! printf '%s\n' "$off
 	echo "controller.denyPrivileged=false does not switch the privileged checks off" >&2
 	fail=1
 fi
+if ! printf '%s\n' "$off" | grep -q 'c.image == o.image'; then
+	echo "the guard policy lets the sidecar image change" >&2
+	fail=1
+fi
 
 # Settings that must not render.
 if helm template ci "$chart" -n "$release_ns" -f "$chart/ci/fou-vpn-values.yaml" --set routedNamespaces='{podexit}' >/dev/null 2>&1; then

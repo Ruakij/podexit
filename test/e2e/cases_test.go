@@ -279,6 +279,21 @@ func TestEphemeralContainerGuard(t *testing.T) {
 		"--profile=restricted", "--", "sleep", "60")
 }
 
+// A new sidecar image would run with NET_ADMIN next to the leak lock, the guard policy
+// keeps the one of the webhook. The images of the other containers stay changeable.
+func TestSidecarImageGuard(t *testing.T) {
+	startPod(t, routedNS, "swap")
+
+	out, err := kubectl("-n", routedNS, "set", "image", "pod/swap", "podexit-client="+toolsImg+":e2e")
+	if err == nil {
+		t.Fatalf("a new sidecar image was admitted: %s", out)
+	}
+	if !strings.Contains(err.Error(), "podexit-client sidecar cannot change") {
+		t.Fatalf("the sidecar image change was refused for another reason: %v", err)
+	}
+	mustKubectl(t, "-n", routedNS, "set", "image", "pod/swap", "app="+toolsImg+":other")
+}
+
 // inPodNetns runs cmd in the network namespace of a pod from its node. The pod itself
 // holds no capability, so this stands for anything that removes the rules from outside.
 func inPodNetns(t *testing.T, ns, pod, cmd string) (string, error) {
