@@ -61,9 +61,11 @@ type evictor struct {
 	failed   map[types.UID]int
 	failures int
 
-	// bypassed, reported and waiting only serve the log lines, so they log a change once.
+	// bypassed, reported, held and waiting only serve the log lines, so they log a
+	// change once.
 	bypassed map[string]bool
 	reported map[string]bool
+	held     map[types.UID]bool
 	waiting  int
 }
 
@@ -115,7 +117,8 @@ func (e *evictor) loop(ctx context.Context, interval time.Duration) {
 //   - A ready pod of an owner (ReplicaSet, StatefulSet, DaemonSet, Job) that has a pod
 //     that is not ready: the owner is in a rollout or has lost capacity, and one
 //     more eviction would add to it. A pod that is not ready itself still goes, it
-//     serves nothing.
+//     serves nothing. A terminating pod of a StatefulSet or DaemonSet counts as
+//     not ready, since those replace a pod only once it is gone.
 //
 // A pod without the sidecar (created before the namespace was routed) bypasses the
 // gateway altogether, so it is a candidate even as a Job pod.
@@ -141,6 +144,7 @@ func (e *evictor) pass(ctx context.Context) {
 	late := e.noteBypassed(stale, since)
 	e.noteOrphans(stale)
 	unready := unreadyOwners(pods)
+	e.noteHeld(stale, unready)
 	var cutOff, working []*corev1.Pod
 	for _, p := range stale {
 		if !hasController(p) || late[podKey(p)] || finishes(p) || unready.blocks(p) {
@@ -238,15 +242,25 @@ func finishes(p *corev1.Pod) bool {
 	return o != nil && o.Kind == "Job" && hasSidecar(p)
 }
 
-// owners holds the owners that have a live pod that is not ready.
-type owners map[types.UID]bool
+// owners holds the owners that have a pod that is not ready, each with the
+// terminating pod that counts as such, nil without one.
+type owners map[types.UID]*corev1.Pod
 
-// unreadyOwners finds the owners with a pod that is not ready, over all live pods.
+// unreadyOwners finds the owners with a pod that is not ready, over all live pods
+// and the terminating ones of StatefulSets and DaemonSets. Those two replace a pod
+// only once it is gone, a ReplicaSet creates the replacement at once.
 func unreadyOwners(pods []*corev1.Pod) owners {
 	out := owners{}
 	for _, p := range pods {
-		if o := metav1.GetControllerOf(p); o != nil && live(p) && !ready(p) {
-			out[o.UID] = true
+		o := metav1.GetControllerOf(p)
+		if o == nil {
+			continue
+		}
+		switch {
+		case p.DeletionTimestamp != nil && (o.Kind == "StatefulSet" || o.Kind == "DaemonSet"):
+			out[o.UID] = p
+		case live(p) && !ready(p) && out[o.UID] == nil:
+			out[o.UID] = nil
 		}
 	}
 	return out
@@ -255,7 +269,32 @@ func unreadyOwners(pods []*corev1.Pod) owners {
 // blocks reports whether a ready pod has to wait for its owner.
 func (o owners) blocks(p *corev1.Pod) bool {
 	c := metav1.GetControllerOf(p)
-	return c != nil && o[c.UID] && ready(p)
+	if c == nil || !ready(p) {
+		return false
+	}
+	_, ok := o[c.UID]
+	return ok
+}
+
+// noteHeld logs once per owner which terminating pod holds back the eviction of
+// its stale pods.
+func (e *evictor) noteHeld(stale []*corev1.Pod, unready owners) {
+	now := map[types.UID]bool{}
+	for _, p := range stale {
+		if !unready.blocks(p) {
+			continue
+		}
+		o := metav1.GetControllerOf(p)
+		by := unready[o.UID]
+		if by == nil || now[o.UID] {
+			continue
+		}
+		now[o.UID] = true
+		if !e.held[o.UID] {
+			klog.InfoS("a terminating pod holds back the eviction of the stale pods of its owner", "pod", klog.KObj(by), "kind", o.Kind, "owner", klog.KRef(p.Namespace, o.Name))
+		}
+	}
+	e.held = now
 }
 
 // ready reports the Ready condition of the pod.

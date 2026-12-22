@@ -3,6 +3,7 @@
 package controller
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"net/netip"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -18,6 +20,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/klog/v2"
 
 	"github.com/Ruakij/podexit/internal/addr"
 	"github.com/Ruakij/podexit/internal/annot"
@@ -350,7 +353,7 @@ func TestOwnerWithAnUnreadyPodKeepsItsReadyPods(t *testing.T) {
 	if want := []string{"vpn/a-broken"}; !reflect.DeepEqual(names(r.evicted), want) {
 		t.Errorf("evicted %v, want the stale pod that is not ready", names(r.evicted))
 	}
-	// A pod that is going away does not hold the owner.
+	// A pod of a ReplicaSet that is going away does not hold the owner.
 	r.evicted = nil
 	r.pods = []*corev1.Pod{
 		mkPod("vpn", pod{name: "a-ready", digest: "stale", created: t0, owned: true, ready: true, owner: "rs-a"}),
@@ -360,6 +363,53 @@ func TestOwnerWithAnUnreadyPodKeepsItsReadyPods(t *testing.T) {
 	r.e.pass(context.Background())
 	if want := []string{"vpn/a-ready"}; !reflect.DeepEqual(names(r.evicted), want) {
 		t.Errorf("evicted %v, want the ready pod", names(r.evicted))
+	}
+}
+
+// captureLog returns what klog writes until the test ends.
+func captureLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	klog.LogToStderr(false)
+	klog.SetOutputBySeverity("INFO", &buf)
+	t.Cleanup(func() {
+		klog.Flush()
+		klog.SetOutputBySeverity("INFO", nil)
+		klog.LogToStderr(true)
+	})
+	return &buf
+}
+
+// A StatefulSet and a DaemonSet replace a pod only once it is gone, so a
+// terminating one holds back its owner, and no other.
+func TestTerminatingPodHoldsBackItsStatefulSetOrDaemonSet(t *testing.T) {
+	for _, kind := range []string{"StatefulSet", "DaemonSet"} {
+		t.Run(kind, func(t *testing.T) {
+			r := newRig(t)
+			r.now = t0.Add(time.Hour)
+			member := func(name, owner string, mod func(*corev1.Pod)) *corev1.Pod {
+				return mkPod("vpn", pod{name: name, digest: "stale", created: t0, owned: true, ready: true, kind: kind, owner: owner, mod: mod})
+			}
+			r.pods = []*corev1.Pod{
+				member("db-0", "db", func(p *corev1.Pod) { p.DeletionTimestamp = &metav1.Time{Time: t0} }),
+				member("db-1", "db", nil),
+			}
+			logs := captureLog(t)
+			r.e.pass(context.Background())
+			r.e.pass(context.Background())
+			if len(r.evicted) != 0 {
+				t.Fatalf("evicted %v while db-0 terminates", names(r.evicted))
+			}
+			klog.Flush()
+			if got := strings.Count(logs.String(), `holds back the eviction of the stale pods of its owner" pod="vpn/db-0"`); got != 1 {
+				t.Errorf("%d log lines name the terminating pod, want 1:\n%s", got, logs)
+			}
+			r.pods = append(r.pods, member("web-0", "web", nil))
+			r.e.pass(context.Background())
+			if want := []string{"vpn/web-0"}; !reflect.DeepEqual(names(r.evicted), want) {
+				t.Errorf("evicted %v, want the pod of the other owner", names(r.evicted))
+			}
+		})
 	}
 }
 
