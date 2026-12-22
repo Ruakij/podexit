@@ -42,7 +42,10 @@ func (h *healthServer) run(ctx context.Context) {
 		}
 		_, _ = w.Write([]byte("ok\n"))
 	})
-	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	// Every source reaches this port, so no connection stays open to use up the file
+	// descriptors of the gateway.
+	srv := &http.Server{Handler: mux, ReadTimeout: 5 * time.Second}
+	srv.SetKeepAlivesEnabled(false)
 	go func() {
 		<-ctx.Done()
 		shutdown, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
