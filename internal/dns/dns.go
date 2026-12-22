@@ -326,6 +326,11 @@ func (h *handler) resolve(w dns.ResponseWriter, r *dns.Msg) (resp *dns.Msg, name
 	if q.Qclass == dns.ClassINET && (h.isLocal(name) || h.isKubernetesReverse(name)) {
 		p = h.kubernetes
 	}
+	release, ok := p.limit.take(w.RemoteAddr())
+	if !ok {
+		return reply(r, dns.RcodeRefused), name, qtype, "-"
+	}
+	defer release()
 	_, isTCP := w.RemoteAddr().(*net.TCPAddr)
 	m, srv, err := p.exchange(h.ctx, r, isTCP)
 	if err != nil {

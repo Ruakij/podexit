@@ -27,11 +27,12 @@ type pool struct {
 	// start is the index of the server tried first. Moving it to the last good
 	// server spares later queries the timeout of a dead one.
 	start atomic.Uint32
+	limit *limiter
 }
 
 // newPool returns a pool of servers. A non-empty device binds its sockets to that interface.
 func newPool(servers []netip.AddrPort, timeout time.Duration, device string) *pool {
-	p := &pool{timeout: timeout}
+	p := &pool{timeout: timeout, limit: newLimiter()}
 	if device != "" {
 		p.dialer = &net.Dialer{Timeout: timeout, Control: bindToDevice(device)}
 	}
