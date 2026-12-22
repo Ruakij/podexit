@@ -71,9 +71,11 @@ func (z *zones) forward(r *dns.Msg, rest []string) *dns.Msg {
 	case len(rest) == 1 && rest[0] == gatewayLabel:
 		v4, v6 = z.addr.Gateway(addr.IPv4), z.addr.Gateway(addr.IPv6)
 		ttl = gatewayTTL
-	case len(rest) == 2:
+	case len(rest) >= 2:
+		// A pod name may contain dots, a namespace cannot.
+		last := len(rest) - 1
 		var ok bool
-		if v4, v6, ok = z.dir.Lookup(rest[1], rest[0]); !ok {
+		if v4, v6, ok = z.dir.Lookup(rest[last], strings.Join(rest[:last], ".")); !ok {
 			return z.nxdomain(r, z.zone)
 		}
 	default:

@@ -164,6 +164,22 @@ func TestZonePTR(t *testing.T) {
 	e.notForwarded(t)
 }
 
+// The name a PTR answer gives resolves, also for a pod with dots in its name.
+func TestZonePodNameWithDots(t *testing.T) {
+	e := startZone(t)
+	dir := NewMemoryDirectory()
+	dir.Set("media", "web.v1", e.v4, e.v6)
+	s := start(t, Config{Addr: e.cfg, Directory: dir, Kubernetes: []netip.AddrPort{e.kube.addr}, Upstream: e.up.addr})
+	ptr := ask(t, s, mustReverse(t, e.v4), dns.TypePTR)
+	if len(ptr.Answer) != 1 {
+		t.Fatalf("PTR answers %v", ptr.Answer)
+	}
+	name := ptr.Answer[0].(*dns.PTR).Ptr
+	if m := ask(t, s, name, dns.TypeA); len(m.Answer) != 1 {
+		t.Errorf("PTR gives %s, but A of it answers %s", name, dns.RcodeToString[m.Rcode])
+	}
+}
+
 func mustReverse(t *testing.T, a netip.Addr) string {
 	t.Helper()
 	n, err := dns.ReverseAddr(a.String())
