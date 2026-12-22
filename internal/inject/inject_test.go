@@ -19,6 +19,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/Ruakij/podexit/internal/addr"
@@ -326,6 +327,9 @@ func TestPatchIdempotentThroughAPIServerDefaults(t *testing.T) {
 	sc.TerminationMessagePolicy = corev1.TerminationMessageReadFile
 	sc.ImagePullPolicy = corev1.PullIfNotPresent
 	sc.VolumeMounts = append(sc.VolumeMounts, corev1.VolumeMount{Name: "kube-api-access", MountPath: "/var/run/secrets"})
+	// LimitRanger fills in the defaults of the namespace.
+	sc.Resources.Limits = corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("128Mi")}
+	sc.Resources.Requests = corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("64Mi")}
 	if got := mustPatch(t, c, p); string(got) != "[]" {
 		t.Errorf("patch after defaulting = %s", got)
 	}
@@ -339,11 +343,16 @@ func TestPatchIdempotentThroughAPIServerDefaults(t *testing.T) {
 func TestPatchReinvocationAfterOtherWebhook(t *testing.T) {
 	c := testConfig(t)
 	p := applyPatch(t, pod(nil), mustPatch(t, c, pod(nil)))
+	limits := corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("128Mi")}
+	p.Spec.InitContainers[0].Resources.Limits = limits
 	// Another webhook prepends an init container.
 	p.Spec.InitContainers = append([]corev1.Container{{Name: "istio-init", Image: "example.com/istio:1"}}, p.Spec.InitContainers...)
 	p = applyPatch(t, p, mustPatch(t, c, p))
 	if len(p.Spec.InitContainers) != 2 || p.Spec.InitContainers[0].Name != ContainerName || p.Spec.InitContainers[1].Name != "istio-init" {
 		t.Errorf("init containers: %+v", names(p.Spec.InitContainers))
+	}
+	if got := p.Spec.InitContainers[0].Resources.Limits; !equality.Semantic.DeepEqual(got, limits) {
+		t.Errorf("limits of the moved sidecar %v, want %v", got, limits)
 	}
 }
 

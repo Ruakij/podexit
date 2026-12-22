@@ -55,6 +55,11 @@ func sidecarOps(c Config, pod *corev1.Pod, clusterIPs []netip.Addr, ann annot.An
 			break
 		}
 	}
+	// LimitRanger adds resources between the webhook calls, and a sidecar without
+	// them would make a LimitRange with a max reject the pod.
+	if at >= 0 && len(want.Resources.Limits) == 0 && len(want.Resources.Requests) == 0 {
+		want.Resources = ics[at].Resources
+	}
 	switch {
 	case at == 0:
 		if sameContainer(ics[0], want) {
