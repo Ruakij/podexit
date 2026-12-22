@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"sort"
 	"strings"
 
@@ -64,15 +65,7 @@ type Annotations struct {
 
 // Routes reports whether the pod routes inner family f.
 func (a Annotations) Routes(f addr.Family) bool {
-	if a.Families == nil {
-		return true
-	}
-	for _, x := range a.Families {
-		if x == f {
-			return true
-		}
-	}
-	return false
+	return a.Families == nil || slices.Contains(a.Families, f)
 }
 
 // Static returns the static tunnel address of family f, zero if not set.

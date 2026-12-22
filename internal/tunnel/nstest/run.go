@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/netip"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -52,15 +53,6 @@ func (c Case) String() string {
 	return fmt.Sprintf("%s/outer-%s/inner-%s", c.Driver, c.Outer, strings.Join(fs, "+"))
 }
 
-func (c Case) has(f tunnel.Family) bool {
-	for _, x := range c.Families {
-		if x == f {
-			return true
-		}
-	}
-	return false
-}
-
 // Factory returns a driver that works in the namespace ns.
 type Factory func(ns netns.NsHandle) (tunnel.Driver, error)
 
@@ -72,10 +64,10 @@ type Hooks struct {
 
 func peerOf(c Case, pod netip.Addr, v4, v6 netip.Addr) tunnel.Peer {
 	p := tunnel.Peer{PodIP: pod}
-	if c.has(tunnel.IPv4) {
+	if slices.Contains(c.Families, tunnel.IPv4) {
 		p.IPv4 = v4
 	}
-	if c.has(tunnel.IPv6) {
+	if slices.Contains(c.Families, tunnel.IPv6) {
 		p.IPv6 = v6
 	}
 	return p
@@ -273,7 +265,7 @@ func Run(t *testing.T, c Case, newDriver Factory, hooks Hooks) {
 				t.Errorf("left after removing all peers: %v", left)
 			}
 		}
-		if err := lab.C.Probe(t, cliTunnel4, gwTunnel4, echoPort, 32); err == nil && c.has(tunnel.IPv4) {
+		if err := lab.C.Probe(t, cliTunnel4, gwTunnel4, echoPort, 32); err == nil && slices.Contains(c.Families, tunnel.IPv4) {
 			t.Errorf("the tunnel still carries traffic after the peer was removed")
 		}
 	})

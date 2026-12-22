@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/netip"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 
@@ -176,7 +177,7 @@ func (d *Driver) SetupGateway(cfg tunnel.GatewayConfig) error {
 		return err
 	}
 	d.cfg, d.mtu, d.self = cfg.Config, cfg.MTU, cfg.Self
-	v4, v6 := containsFamily(cfg.Families, tunnel.IPv4), containsFamily(cfg.Families, tunnel.IPv6)
+	v4, v6 := slices.Contains(cfg.Families, tunnel.IPv4), slices.Contains(cfg.Families, tunnel.IPv6)
 	if err := d.checkMTU(cfg.MTU, v6); err != nil {
 		return err
 	}
@@ -396,15 +397,6 @@ func (d *Driver) checkMTU(mtu int, v6 bool) error {
 		return fmt.Errorf("tunnel MTU %d is below the IPv6 minimum %d", mtu, tunnel.MinIPv6MTU)
 	}
 	return nil
-}
-
-func containsFamily(fs []tunnel.Family, f tunnel.Family) bool {
-	for _, x := range fs {
-		if x == f {
-			return true
-		}
-	}
-	return false
 }
 
 func tagOf(a netip.Addr) byte {
