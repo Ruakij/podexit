@@ -942,6 +942,8 @@ func (a *Agent) spec(carried, avail []addr.Family, _ *Table, peers []*Peer, forw
 		SNATIPv4:      cfg.NAT.IPv4,
 		SNATIPv6:      cfg.NAT.IPv6,
 		MSSClamp:      true,
+
+		ConnectionLimit: uint32(cfg.Flags.ConnectionLimit),
 	}
 	if cfg.Exit == config.ExitVPN {
 		s.ExitInterface = cfg.VPNInterface

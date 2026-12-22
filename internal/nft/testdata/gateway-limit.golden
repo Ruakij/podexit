@@ -1,0 +1,20 @@
+table inet podexit-limit {
+	set connections4 {
+		type ipv4_addr
+		flags dynamic
+	}
+	set connections6 {
+		type ipv6_addr
+		flags dynamic
+	}
+	chain forward {
+		type filter hook forward priority 10; policy accept;
+		ip saddr 198.18.0.0/15 ct state new ct status != confirmed add @connections4 { ip saddr ct count over 32768 } drop
+		ip6 saddr fd00:172:16::/64 ct state new ct status != confirmed add @connections6 { ip6 saddr ct count over 32768 } drop
+	}
+	chain input {
+		type filter hook input priority 10; policy accept;
+		ip saddr 198.18.0.0/15 ct state new ct status != confirmed add @connections4 { ip saddr ct count over 32768 } drop
+		ip6 saddr fd00:172:16::/64 ct state new ct status != confirmed add @connections6 { ip6 saddr ct count over 32768 } drop
+	}
+}

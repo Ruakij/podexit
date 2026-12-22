@@ -36,7 +36,8 @@ type compiler struct {
 
 // compile queues the replacement of the table of rs: create it if missing, delete
 // it with everything in it and create it again, all in the batch of conn. The
-// kernel applies the batch atomically.
+// kernel applies the batch atomically. A table with Keep is not deleted, the
+// rules of its chains are flushed and added again.
 func compile(conn *nftables.Conn, rs Ruleset) error {
 	c := &compiler{
 		conn:  conn,
@@ -45,15 +46,17 @@ func compile(conn *nftables.Conn, rs Ruleset) error {
 		keys:  map[string][]KeyType{},
 	}
 	conn.AddTable(c.table)
-	conn.DelTable(c.table)
-	conn.AddTable(c.table)
+	if !rs.Keep {
+		conn.DelTable(c.table)
+		conn.AddTable(c.table)
+	}
 	for _, s := range rs.Sets {
 		if err := c.addSet(s); err != nil {
 			return fmt.Errorf("set %s: %w", s.Name, err)
 		}
 	}
 	for _, ch := range rs.Chains {
-		if err := c.addChain(ch); err != nil {
+		if err := c.addChain(ch, rs.Keep); err != nil {
 			return fmt.Errorf("chain %s: %w", ch.Name, err)
 		}
 	}
@@ -68,7 +71,7 @@ var hooks = map[string]*nftables.ChainHook{
 	"postrouting": nftables.ChainHookPostrouting,
 }
 
-func (c *compiler) addChain(ch Chain) error {
+func (c *compiler) addChain(ch Chain, flush bool) error {
 	hook, ok := hooks[ch.Hook]
 	if !ok {
 		return fmt.Errorf("unknown hook %q", ch.Hook)
@@ -92,6 +95,9 @@ func (c *compiler) addChain(ch Chain) error {
 		return fmt.Errorf("unknown policy %q", ch.Policy)
 	}
 	c.conn.AddChain(nch)
+	if flush {
+		c.conn.FlushChain(nch)
+	}
 	for i, r := range ch.Rules {
 		exprs, err := c.rule(r)
 		if err != nil {
@@ -179,6 +185,7 @@ func (c *compiler) addSet(s Set) error {
 		Table:         c.table,
 		Name:          s.Name,
 		Interval:      s.Interval,
+		Dynamic:       s.Dynamic,
 		Concatenation: len(s.Key) > 1,
 		KeyByteOrder:  binaryutil.BigEndian,
 	}
@@ -418,6 +425,8 @@ func (c *compiler) stmt(rc *ruleCtx, s Stmt) error {
 		return c.match(rc, s)
 	case CTMatch:
 		return ctMatch(rc, s)
+	case ConnLimit:
+		return c.connLimit(rc, s)
 	case Verdict:
 		kind := expr.VerdictAccept
 		if s == Drop {
@@ -592,7 +601,7 @@ func ctMatch(rc *ruleCtx, m CTMatch) error {
 	switch m.Key {
 	case "state":
 	case "status":
-		key, bits = expr.CtKeySTATUS, map[string]uint32{"dnat": 1 << 5}
+		key, bits = expr.CtKeySTATUS, map[string]uint32{"confirmed": 1 << 3, "dnat": 1 << 5}
 	default:
 		return fmt.Errorf("unknown ct key %q", m.Key)
 	}
@@ -604,11 +613,37 @@ func ctMatch(rc *ruleCtx, m CTMatch) error {
 		}
 		mask |= b
 	}
+	op := expr.CmpOpNeq
+	if m.Not {
+		op = expr.CmpOpEq
+	}
 	rc.out = append(rc.out,
 		&expr.Ct{Register: reg0, Key: key},
 		&expr.Bitwise{SourceRegister: reg0, DestRegister: reg0, Len: 4, Mask: binaryutil.NativeEndian.PutUint32(mask), Xor: make([]byte, 4)},
-		&expr.Cmp{Op: expr.CmpOpNeq, Register: reg0, Data: make([]byte, 4)},
+		&expr.Cmp{Op: op, Register: reg0, Data: make([]byte, 4)},
 	)
+	return nil
+}
+
+// connLimit adds the field to the dynamic set, with a connlimit expression of its
+// own for every value, and ends the rule unless that counts more than the limit.
+func (c *compiler) connLimit(rc *ruleCtx, l ConnLimit) error {
+	set, ok := c.sets[l.Set]
+	if !ok {
+		return fmt.Errorf("unknown set %q", l.Set)
+	}
+	fi, err := lookupField(l.Field)
+	if err != nil {
+		return err
+	}
+	for _, d := range fi.deps {
+		rc.dep(d)
+	}
+	rc.out = append(rc.out, fi.load(reg0)...)
+	rc.out = append(rc.out, &expr.Dynset{
+		SrcRegKey: reg0, SetName: set.Name, SetID: set.ID, Operation: uint32(unix.NFT_DYNSET_OP_ADD),
+		Exprs: []expr.Any{&expr.Connlimit{Count: l.Over, Flags: expr.NFT_CONNLIMIT_F_INV}},
+	})
 	return nil
 }
 

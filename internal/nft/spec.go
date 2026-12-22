@@ -79,6 +79,9 @@ type GatewaySpec struct {
 	// MSSClamp lowers the MSS of TCP SYN packets into and out of the tunnel to the
 	// route MTU.
 	MSSClamp bool
+	// ConnectionLimit is the number of open connections each tunnel address of a
+	// routed pod may hold through and to the gateway. Zero switches the limit off.
+	ConnectionLimit uint32
 }
 
 // Peer is one pod with a tunnel to the gateway.

@@ -93,6 +93,7 @@ spec:
             - -service-cidr={{ join "," .Values.cluster.serviceCIDRs }}
             - -peer-traffic={{ .Values.peerTraffic }}
             - -nat={{ .Values.nat }}
+            - -connection-limit={{ .Values.connectionLimit | int64 }}
             {{- range .Values.forwardAllow }}
             - -forward-allow={{ . }}
             {{- end }}

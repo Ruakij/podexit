@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/google/nftables"
+	"github.com/google/nftables/expr"
 	"golang.org/x/sys/unix"
 
 	"github.com/Ruakij/podexit/internal/addr"
@@ -1034,5 +1035,142 @@ func TestGatewayGUEInputChecksInnerProtocol(t *testing.T) {
 		if got := received(port); got != c.want {
 			t.Errorf("GUE %s: accepted = %v, want %v", c.name, got, c.want)
 		}
+	}
+}
+
+// A kernel without nft_connlimit answers ENOENT and refuses the whole batch. The
+// dup statement, which the inet family lacks, stands in for the missing
+// expression.
+func TestApplyWithoutConnectionLimit(t *testing.T) {
+	n := newNetns(t, "nolimit")
+	chain := func(rules ...Rule) []Chain {
+		return []Chain{{Name: "input", Type: "filter", Hook: "input", Policy: "accept", Rules: rules}}
+	}
+	table := Ruleset{Name: "main", Chains: chain(rule(Is(IIfName, "lo"), Accept))}
+	limit := Ruleset{Name: "limit", Keep: true, Chains: chain()}
+	apply := func(sets ...Ruleset) error {
+		if len(sets) == 1 {
+			return Apply(n.fd, sets...)
+		}
+		conn, err := nftables.New(nftables.WithNetNSFd(n.fd))
+		if err != nil {
+			return err
+		}
+		for _, rs := range sets {
+			if err := compile(conn, rs); err != nil {
+				return err
+			}
+		}
+		conn.AddRule(&nftables.Rule{
+			Table: &nftables.Table{Name: limit.Name, Family: nftables.TableFamilyINet},
+			Chain: &nftables.Chain{Name: "input"},
+			Exprs: []expr.Any{&expr.Dup{RegAddr: 1}},
+		})
+		return conn.Flush()
+	}
+
+	if err := applyLimited(apply, table, limit); err != nil {
+		t.Fatalf("the gateway table is not applied: %v", err)
+	}
+	if got := n.tables(); len(got) != 1 || !strings.Contains(got[0], "main") {
+		t.Errorf("tables %v, want the gateway table alone", got)
+	}
+
+	calls := 0
+	other := func(...Ruleset) error { calls++; return unix.EOPNOTSUPP }
+	if err := applyLimited(other, table, limit); !errors.Is(err, unix.EOPNOTSUPP) || calls != 1 {
+		t.Errorf("error %v after %d calls, want the first one", err, calls)
+	}
+	// An ENOENT of the gateway table itself fails the second attempt as well.
+	calls = 0
+	gone := func(...Ruleset) error { calls++; return fmt.Errorf("attempt %d: %w", calls, unix.ENOENT) }
+	if err := applyLimited(gone, table, limit); !errors.Is(err, unix.ENOENT) || calls != 2 {
+		t.Errorf("error %v after %d calls, an error of the gateway table is swallowed", err, calls)
+	}
+}
+
+// Apply keeps what a table with Keep collected in its dynamic sets, and does not
+// add its rules a second time.
+func TestApplyKeptTable(t *testing.T) {
+	n := newNetns(t, "kept")
+	rs := Ruleset{
+		Name: "kept", Keep: true,
+		Sets: []Set{{Name: "seen", Key: []KeyType{TypeIPv4}, Dynamic: true}},
+		Chains: []Chain{{Name: "input", Type: "filter", Hook: "input", Priority: limitPriority, Policy: "accept",
+			Rules: []Rule{rule(Is(IIfName, "lo"), Accept)}}},
+	}
+	if err := Apply(n.fd, rs); err != nil {
+		t.Fatal(err)
+	}
+	n.run("nft", "add", "element", "inet", "kept", "seen", "{ 192.0.2.1 }")
+	if err := Apply(n.fd, rs); err != nil {
+		t.Fatal(err)
+	}
+	out := n.table("inet", "kept")
+	if !strings.Contains(out, "192.0.2.1") {
+		t.Errorf("the element of the dynamic set is gone:\n%s", out)
+	}
+	if got := strings.Count(out, `iifname "lo" accept`); got != 1 {
+		t.Errorf("%d rules instead of one:\n%s", got, out)
+	}
+}
+
+// Needs the kernel module nft_connlimit.
+func TestGatewayConnectionLimit(t *testing.T) {
+	const gwAddr = "198.19.0.1"
+	gw := newNetns(t, "gwlim")
+	// Two clients, each behind a veth that stands in for its tunnel device.
+	client := func(name, dev, address string) *netns {
+		n := newNetns(t, name)
+		gw.ip("link", "add", dev, "type", "veth", "peer", "name", "eth0", "netns", n.name)
+		gw.ip("addr", "add", gwAddr+"/32", "dev", dev)
+		gw.ip("link", "set", dev, "up")
+		gw.ip("route", "add", address+"/32", "dev", dev)
+		n.ip("addr", "add", address+"/32", "dev", "eth0")
+		n.ip("link", "set", "eth0", "up")
+		n.ip("route", "add", gwAddr+"/32", "dev", "eth0")
+		return n
+	}
+	busy := client("limbusy", "pxa4", "198.18.0.5")
+	other := client("limother", "pxb4", "198.18.1.9")
+
+	s := gatewaySpec()
+	s.ConnectionLimit = 2
+	apply := func() {
+		t.Helper()
+		if err := ApplyGateway(gw.fd, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	apply()
+	dns := net.JoinHostPort(gwAddr, strconv.Itoa(int(s.DNSPort)))
+	listenTCP(t, gw, dns)
+
+	// hold keeps a connection open for the rest of the test.
+	hold := func(from *netns) bool {
+		var ok bool
+		from.do(func() {
+			c, err := net.DialTimeout("tcp", dns, 300*time.Millisecond)
+			if err == nil {
+				t.Cleanup(func() { _ = c.Close() })
+				ok = true
+			}
+		})
+		return ok
+	}
+	for i := range 2 {
+		if !hold(busy) {
+			t.Fatalf("connection %d within the limit fails", i+1)
+		}
+	}
+	if hold(busy) {
+		t.Error("a connection above the limit must be dropped")
+	}
+	if !hold(other) {
+		t.Error("the limit of one address must not hold another one")
+	}
+	apply()
+	if hold(busy) {
+		t.Error("another apply must not reset the count")
 	}
 }

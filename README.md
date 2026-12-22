@@ -50,6 +50,9 @@ With it, pods can use a VPN service or the egress of a specific node.
 - Linux 5.7 or newer in vpn mode with a `dns.upstream` that is not a loopback address (the
   default is the loopback resolver of the VPN client). The gateway binds the upstream
   sockets to the VPN interface, which older kernels allow only with `CAP_NET_RAW`.
+- For `connectionLimit`, the kernel module `nft_connlimit` on every node that can run the
+  gateway. The kernel loads it by itself where the node has it. Where it is missing, the
+  gateway runs without the limit and logs an error.
 
 ## How it works
 
@@ -225,6 +228,14 @@ cover what the firewall would do.
   `eth0`, and finds their addresses from the cluster. The controller refuses to start while
   a tunnel prefix overlaps a pod, service or node network, the API server, the cluster DNS
   or `cluster.localCIDRs`.
+- A routed pod holds at most `connectionLimit` connections per tunnel address through and
+  to the gateway, so that one pod does not fill the conntrack table of the gateway and cut
+  the other pods off. The limit counts conntrack entries, not sockets: a UDP flow counts
+  until its entry times out, also after the socket is closed (kernel default 30 s, 120 s
+  for a stream). A resolver or scanner with a new source port per query reaches 32768 at
+  about 1100 new flows per second, and its further flows are dropped. A dual stack pod
+  can hold twice the limit, which fills a table of 65536 entries. Lower the limit or raise
+  `nf_conntrack_max` on such nodes.
 - The gateway needs the Pod Security level `privileged` in the release namespace. It sets
   sysctls and runs with `NET_ADMIN`.
 - The sidecar runs as root with `NET_ADMIN`. Routed namespaces need the Pod Security level

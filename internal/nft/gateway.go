@@ -39,6 +39,15 @@ const (
 	setPeerGroup   = "peer_"      // + scope + family digit: saddr -> mark
 )
 
+const (
+	// setConnections is the set of the limit table, + family digit: saddr with the
+	// count of its connections.
+	setConnections = "connections"
+	// limitPriority is behind the filter chains of the gateway table. What those drop
+	// never arrives, so only the sources they verified are counted.
+	limitPriority = 10
+)
+
 // Raw payload fields of a vxlan frame, counted in bits from the start of the UDP
 // header: 8 bytes UDP, 8 bytes VXLAN, 14 bytes inner Ethernet. The inner frame
 // has no VLAN tag, so the fields sit at fixed offsets.
@@ -135,6 +144,27 @@ func RenderGateway(s GatewaySpec) (Ruleset, error) {
 		}
 	}
 	return rs, nil
+}
+
+// renderGatewayLimit is the rule set of table inet podexit-limit, for a spec with
+// a connection limit. It holds the first packet of every connection from the
+// tunnel against the limit of its source, later packets are never counted or
+// dropped.
+func renderGatewayLimit(s GatewaySpec) Ruleset {
+	rs := Ruleset{Name: GatewayLimitTable, Keep: true}
+	var rules []Rule
+	for _, p := range s.TunnelPrefixes {
+		f := addr.FamilyOf(p.Addr())
+		set := setConnections + famDigit(f)
+		rs.Sets = append(rs.Sets, Set{Name: set, Key: []KeyType{keyType(f)}, Dynamic: true})
+		rules = append(rules, rule(Is(saddr(f), p.String()),
+			CTMatch{Key: "state", Flags: []string{"new"}}, CTMatch{Key: "status", Flags: []string{"confirmed"}, Not: true},
+			ConnLimit{Set: set, Field: saddr(f), Over: s.ConnectionLimit}, Drop))
+	}
+	for _, hook := range []string{"forward", "input"} {
+		rs.Chains = append(rs.Chains, Chain{Name: hook, Type: "filter", Hook: hook, Priority: limitPriority, Policy: "accept", Rules: rules})
+	}
+	return rs
 }
 
 func (g *gateway) check() error {

@@ -76,6 +76,12 @@ func gatewaySpec() GatewaySpec {
 	}
 }
 
+func TestRenderGatewayLimit(t *testing.T) {
+	s := gatewaySpec()
+	s.ConnectionLimit = 32768
+	golden(t, "gateway-limit", renderGatewayLimit(s))
+}
+
 // peerTrafficSample has one group per scope and two explicit pairs.
 func peerTrafficSample() PeerTraffic {
 	return PeerTraffic{

@@ -112,6 +112,7 @@ func TestGatewayErrors(t *testing.T) {
 		{"outer family", []string{"-tunnel-outer-family=v6"}, "-tunnel-outer-family"},
 		{"peer traffic", []string{"-peer-traffic=all"}, "-peer-traffic: invalid peer scope"},
 		{"nat", []string{"-nat=pat"}, `-nat "pat"`},
+		{"connection limit", []string{"-connection-limit=-1"}, "-connection-limit -1"},
 		// required
 		{"gateway service missing", []string{"-gateway-service="}, "-gateway-service is required"},
 		{"image missing", []string{"-image="}, "-image is required"},

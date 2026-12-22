@@ -186,6 +186,16 @@ nat: masquerade
 # cluster. A pod narrows it with its peers annotation.
 peerTraffic: none
 
+# -- Connections each tunnel address of a routed pod may hold through and to the
+# gateway, 0 for no limit. Further ones are dropped, so that one pod does not fill the
+# conntrack table of the gateway (nf_conntrack_max of the node) and lock the others out.
+# The limit counts conntrack entries: a UDP flow counts until its entry times out (30 s,
+# 120 s for a stream), also after the socket is closed, so resolvers and scanners with
+# many short flows reach it first. A dual stack pod can hold twice the limit, which fills
+# a table of 65536 entries. Needs the kernel module nft_connlimit, without it the gateway
+# runs without the limit and logs an error.
+connectionLimit: 32768
+
 # -- Grants a ServiceAccount inbound forwards from the VPN interface, one entry per
 # ServiceAccount: <namespace>/<serviceaccount>=<proto>/<port>[@4|@6][+...]
 # Without an entry the ports annotation of a pod opens nothing.

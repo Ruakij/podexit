@@ -58,7 +58,7 @@ func TestReconcileBuildsPeers(t *testing.T) {
 	if len(spec.Peers) != 2 || spec.Peers[0].Device4 != "pe-10.42.1.5" || spec.Peers[0].Device6 != "pe-10.42.1.5" {
 		t.Errorf("nft peers: %+v", spec.Peers)
 	}
-	if spec.Exit != config.ExitVPN || spec.ExitInterface != "wg0" || spec.DNSPort != DNSPort || spec.ControlPort != control.Port || !spec.IPv6Available || !spec.MSSClamp {
+	if spec.Exit != config.ExitVPN || spec.ExitInterface != "wg0" || spec.DNSPort != DNSPort || spec.ControlPort != control.Port || !spec.IPv6Available || !spec.MSSClamp || spec.ConnectionLimit != config.DefaultConnectionLimit {
 		t.Errorf("spec: %+v", spec)
 	}
 	if !reflect.DeepEqual(spec.GatewayAddrs, []netip.Addr{cfg.Addr.Gateway(addr.IPv4), cfg.Addr.Gateway(addr.IPv6)}) {

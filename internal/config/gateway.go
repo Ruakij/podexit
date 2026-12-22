@@ -5,6 +5,7 @@ package config
 import (
 	"flag"
 	"fmt"
+	"math"
 	"net"
 	"net/netip"
 	"slices"
@@ -40,6 +41,8 @@ const (
 	DefaultDNSZone = "podexit.internal"
 	// DefaultDNSLocalDomain is the cluster domain.
 	DefaultDNSLocalDomain = "cluster.local"
+	// DefaultConnectionLimit is the default of -connection-limit.
+	DefaultConnectionLimit = 32768
 )
 
 // Gateway is the flag set of `podexit gateway`.
@@ -60,6 +63,9 @@ type Gateway struct {
 
 	PeerTraffic string
 	NAT         string
+	// ConnectionLimit is the number of open connections each tunnel address of a
+	// routed pod may hold, 0 for no limit.
+	ConnectionLimit int
 
 	ForwardAllow RepeatedList
 
@@ -94,6 +100,7 @@ func (g *Gateway) Register(fs *flag.FlagSet) {
 
 	fs.StringVar(&g.PeerTraffic, "peer-traffic", string(annot.ScopeNone), "widest scope of pod to pod traffic through the tunnel: none, workload, namespace, cluster")
 	fs.StringVar(&g.NAT, "nat", NATMasquerade, "source NAT out of the exit: masquerade, none or snat:<ipv4>,<ipv6>")
+	fs.IntVar(&g.ConnectionLimit, "connection-limit", DefaultConnectionLimit, "open connections each tunnel address of a routed pod may hold through and to the gateway, 0 for no limit")
 
 	fs.Var(&g.ForwardAllow, "forward-allow", "grant a ServiceAccount inbound forwards, <namespace>/<serviceaccount>=<proto>/<port>[@4|@6][+...], repeatable")
 
@@ -183,6 +190,9 @@ func (g Gateway) Resolve() (*ResolvedGateway, error) {
 		errs.addf("-peer-traffic: %w", err)
 	} else {
 		r.PeerTraffic = scope
+	}
+	if g.ConnectionLimit < 0 || uint64(g.ConnectionLimit) > math.MaxUint32 {
+		errs.addf("-connection-limit %d: want 0 to %d", g.ConnectionLimit, uint32(math.MaxUint32))
 	}
 	r.NAT = g.resolveNAT(r.Addr, &errs)
 	r.ForwardAllow = g.resolveForwardAllow(r.Namespaces, &errs)

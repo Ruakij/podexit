@@ -19,7 +19,10 @@ import (
 // Table names. Each side owns exactly one table of the inet family.
 const (
 	GatewayTable = "podexit"
-	ClientTable  = "podexit-client"
+	// GatewayLimitTable holds the connection limit of the gateway. It has a table
+	// of its own because the counters must survive the replacement of GatewayTable.
+	GatewayLimitTable = "podexit-limit"
+	ClientTable       = "podexit-client"
 )
 
 // Field is an expression a Match loads, written as in nft.
@@ -122,11 +125,33 @@ func quoteValue(f Field, v string) string {
 type CTMatch struct {
 	Key   string
 	Flags []string
+	// Not matches when none of the flags is set.
+	Not bool
 }
 
 func (CTMatch) stmt() {}
 
-func (c CTMatch) String() string { return "ct " + c.Key + " " + strings.Join(c.Flags, ",") }
+func (c CTMatch) String() string {
+	op := " "
+	if c.Not {
+		op = " != "
+	}
+	return "ct " + c.Key + op + strings.Join(c.Flags, ",")
+}
+
+// ConnLimit adds the value of Field to the dynamic set Set and matches while the
+// set counts more than Over open connections for that value.
+type ConnLimit struct {
+	Set   string
+	Field Field
+	Over  uint32
+}
+
+func (ConnLimit) stmt() {}
+
+func (l ConnLimit) String() string {
+	return fmt.Sprintf("add @%s { %s ct count over %d }", l.Set, l.Field, l.Over)
+}
 
 // Verdict ends the evaluation of a rule with accept or drop.
 type Verdict string
@@ -302,12 +327,17 @@ type Set struct {
 	Data KeyType
 	// Interval marks a set of address ranges. It has exactly one key type.
 	Interval bool
+	// Dynamic marks a set that rules add to.
+	Dynamic  bool
 	Elements []Element
 }
 
 // Ruleset is the content of one table.
 type Ruleset struct {
-	Name   string
+	Name string
+	// Keep leaves the table and what the kernel collected in its dynamic sets in
+	// place and replaces only the rules. Without it the whole table is replaced.
+	Keep   bool
 	Sets   []Set
 	Chains []Chain
 }
@@ -333,6 +363,9 @@ func (rs Ruleset) String() string {
 		b.WriteString("\n")
 		if s.Interval {
 			b.WriteString("\t\tflags interval\n")
+		}
+		if s.Dynamic {
+			b.WriteString("\t\tflags dynamic\n")
 		}
 		if len(s.Elements) > 0 {
 			b.WriteString("\t\telements = {\n")
