@@ -57,13 +57,6 @@ func TestBuildTableSelectsPeers(t *testing.T) {
 	if len(problems) != 0 {
 		t.Errorf("problems %+v", problems)
 	}
-	p, ok := tbl.PeerByPodIP(netip.MustParseAddr("10.42.1.6"))
-	if !ok || p.Key != "vpn/a-ok" {
-		t.Errorf("PeerByPodIP = %v %v", p, ok)
-	}
-	if q, ok := tbl.PeerByTunnel(p.IPv6); !ok || q != p {
-		t.Errorf("PeerByTunnel = %v %v", q, ok)
-	}
 }
 
 func TestBuildTableCollisionOldestWins(t *testing.T) {

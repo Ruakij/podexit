@@ -74,11 +74,6 @@ type Match struct {
 // Is matches one field against literal values.
 func Is(f Field, values ...string) Match { return Match{Fields: []Field{f}, Values: values} }
 
-// IsNot matches one field against anything but the literal values.
-func IsNot(f Field, values ...string) Match {
-	return Match{Fields: []Field{f}, Not: true, Values: values}
-}
-
 // In matches the concatenation of fields against the elements of a named set.
 func In(set string, fields ...Field) Match { return Match{Fields: fields, Set: set} }
 

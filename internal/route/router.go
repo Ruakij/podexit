@@ -30,15 +30,6 @@ type Router struct {
 	h *netlink.Handle
 }
 
-// New returns a router for the network namespace of the calling thread.
-func New() (*Router, error) {
-	h, err := netlink.NewHandle()
-	if err != nil {
-		return nil, err
-	}
-	return &Router{h: h}, nil
-}
-
 // NewAt returns a router for the network namespace ns.
 func NewAt(ns netns.NsHandle) (*Router, error) {
 	h, err := netlink.NewHandleAt(ns)

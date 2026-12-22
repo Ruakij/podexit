@@ -58,21 +58,6 @@ type Problem struct {
 type Table struct {
 	// Peers are sorted by Key.
 	Peers []*Peer
-
-	byPodIP  map[netip.Addr]*Peer
-	byTunnel map[netip.Addr]*Peer
-}
-
-// PeerByPodIP returns the peer with pod IP ip.
-func (t *Table) PeerByPodIP(ip netip.Addr) (*Peer, bool) {
-	p, ok := t.byPodIP[ip]
-	return p, ok
-}
-
-// PeerByTunnel returns the peer that owns the tunnel address a.
-func (t *Table) PeerByTunnel(a netip.Addr) (*Peer, bool) {
-	p, ok := t.byTunnel[a]
-	return p, ok
 }
 
 func podKey(p *corev1.Pod) string { return p.Namespace + "/" + p.Name }
@@ -160,10 +145,7 @@ func BuildTable(cfg addr.Config, outer addr.Family, pods []*corev1.Pod) (*Table,
 	sorted := append([]*corev1.Pod(nil), pods...)
 	sort.Slice(sorted, func(i, j int) bool { return podKey(sorted[i]) < podKey(sorted[j]) })
 
-	t := &Table{
-		byPodIP:  map[netip.Addr]*Peer{},
-		byTunnel: map[netip.Addr]*Peer{},
-	}
+	t := &Table{}
 	var problems []Problem
 	var claims []*claim
 	for _, pod := range sorted {
@@ -195,12 +177,7 @@ func BuildTable(cfg addr.Config, outer addr.Family, pods []*corev1.Pod) (*Table,
 		if c.lost != "" {
 			continue
 		}
-		p := c.peer
-		t.Peers = append(t.Peers, p)
-		t.byPodIP[p.PodIP] = p
-		for _, f := range p.Families() {
-			t.byTunnel[p.Addr(f)] = p
-		}
+		t.Peers = append(t.Peers, c.peer)
 	}
 	return t, problems
 }
