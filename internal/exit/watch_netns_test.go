@@ -286,6 +286,49 @@ func TestDefaultRouteInTwoHalves(t *testing.T) {
 	e.waitFor("IPv4 usable", func(s State) bool { return s.Usable(addr.IPv4) })
 }
 
+// A retried subscription must not leave the goroutines behind that drain the
+// channels of the subscriptions that did not start.
+func TestFailedSubscriptionLeaksNoGoroutine(t *testing.T) {
+	w, err := New(Config{Interface: "tun0", Families: []addr.Family{addr.IPv4}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var old unix.Rlimit
+	if err := unix.Getrlimit(unix.RLIMIT_NOFILE, &old); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = unix.Setrlimit(unix.RLIMIT_NOFILE, &old) }()
+	// The lowest file limit at which the link subscription still gets its socket
+	// and the address subscription does not.
+	found := false
+	for lim := uint64(3); lim < 60 && !found; lim++ {
+		if err := unix.Setrlimit(unix.RLIMIT_NOFILE, &unix.Rlimit{Cur: lim, Max: old.Max}); err != nil {
+			t.Fatal(err)
+		}
+		s, err := w.subscribe()
+		if err == nil {
+			s.stop()
+			break
+		}
+		found = strings.Contains(err.Error(), "subscribe to addresses")
+	}
+	if !found {
+		t.Skip("no file limit makes only the address subscription fail")
+	}
+	time.Sleep(200 * time.Millisecond)
+	before := runtime.NumGoroutine()
+	for range 50 {
+		if s, err := w.subscribe(); err == nil {
+			s.stop()
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(500 * time.Millisecond)
+	if d := runtime.NumGoroutine() - before; d > 5 {
+		t.Errorf("%d goroutines left behind by 50 failed subscriptions", d)
+	}
+}
+
 func TestDisableIPv6(t *testing.T) {
 	e := newEnv(t, "wg0", nil)
 	wg := e.addDummy("wg0")

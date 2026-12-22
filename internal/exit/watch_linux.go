@@ -141,11 +141,16 @@ func (w *Watcher) subscribe() (*subscription, error) {
 		close(s.done)
 		return nil, fmt.Errorf("subscribe to links: %w", err)
 	}
+	// The library closes only the channel of a subscription it started, and stop
+	// drains a channel until it is closed.
 	if err := netlink.AddrSubscribeWithOptions(s.addrs, s.done, netlink.AddrSubscribeOptions{Namespace: nsp, ErrorCallback: onErr}); err != nil {
+		close(s.addrs)
+		close(s.routes)
 		s.stop()
 		return nil, fmt.Errorf("subscribe to addresses: %w", err)
 	}
 	if err := netlink.RouteSubscribeWithOptions(s.routes, s.done, netlink.RouteSubscribeOptions{Namespace: nsp, ErrorCallback: onErr}); err != nil {
+		close(s.routes)
 		s.stop()
 		return nil, fmt.Errorf("subscribe to routes: %w", err)
 	}
