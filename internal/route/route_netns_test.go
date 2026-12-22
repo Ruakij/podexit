@@ -208,6 +208,18 @@ func TestConfineClient(t *testing.T) {
 	}
 }
 
+func TestConfineClientCIDRIsConnectedPrefix(t *testing.T) {
+	e := newEnv(t)
+	eth0 := e.podNetwork()
+	e.addr(eth0, "fd42::6/64")
+	// The connected route provides the CIDR, so no route with a next hop is added.
+	want := cidrs("fd42::/64")
+
+	e.must(e.r.ConfineClient("eth0", want, 0x4000))
+	// A restart of the sidecar, with the default route already gone.
+	e.must(e.r.ConfineClient("eth0", want, 0x4000))
+}
+
 func TestConfineClientIPv4OnlyPod(t *testing.T) {
 	e := newEnv(t)
 	eth0 := e.podNetwork()

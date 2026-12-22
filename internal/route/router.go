@@ -353,6 +353,15 @@ func (r *Router) cidrWanted(link netlink.Link, existing []Route, cidrs []netip.P
 		}
 		gw := findGateway(existing, idx, f)
 		if !gw.IsValid() {
+			// A CIDR that equals the connected prefix adds no route with a next
+			// hop, so only the copied default route still names it.
+			reply, err := r.listTable(ReplyTable)
+			if err != nil {
+				return nil, err
+			}
+			gw = findGateway(reply, idx, f)
+		}
+		if !gw.IsValid() {
 			has, err := r.hasAddr(link, f)
 			if err != nil {
 				return nil, err
