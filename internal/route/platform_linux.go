@@ -3,13 +3,13 @@
 package route
 
 import (
-	"errors"
 	"fmt"
 	"net/netip"
 
 	"github.com/vishvananda/netlink"
 
 	"github.com/Ruakij/podexit/internal/addr"
+	"github.com/Ruakij/podexit/internal/tunnel/nlutil"
 )
 
 // FlushConntrack deletes the conntrack entries that have a as original or reply
@@ -34,13 +34,18 @@ func (r *Router) FlushConntrack(a netip.Addr) (uint, error) {
 	if addr.FamilyOf(a) == addr.IPv6 {
 		family = netlink.InetFamily(netlink.FAMILY_V6)
 	}
-	n, err := r.h.ConntrackDeleteFilters(netlink.ConntrackTable, family, filters...)
+	// An interrupted dump deletes what it saw, so the passes add up.
+	var total uint
+	_, err := dump(func() (uint, error) {
+		n, err := r.h.ConntrackDeleteFilters(netlink.ConntrackTable, family, filters...)
+		total += n
+		return n, err
+	})
 	if err != nil {
-		return n, fmt.Errorf("flush conntrack of %s: %w", a, err)
+		return total, fmt.Errorf("flush conntrack of %s: %w", a, err)
 	}
-	return n, nil
+	return total, nil
 }
 
-// dumpInterrupted reports whether the kernel changed the table during a dump, so
-// the result may be inconsistent and the dump should be read again.
-func dumpInterrupted(err error) bool { return errors.Is(err, netlink.ErrDumpInterrupted) }
+// dump reads a netlink dump again when the kernel interrupted it.
+func dump[T any](read func() (T, error)) (T, error) { return nlutil.Dump(read) }

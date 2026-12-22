@@ -291,7 +291,7 @@ func (d *Driver) Peers() ([]tunnel.Peer, error) {
 	if err != nil {
 		return nil, err
 	}
-	links, err := h.LinkList()
+	links, err := nlutil.Dump(h.LinkList)
 	if err != nil {
 		return nil, fmt.Errorf("list links: %w", err)
 	}

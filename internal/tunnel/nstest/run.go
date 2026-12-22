@@ -22,6 +22,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/Ruakij/podexit/internal/tunnel"
+	"github.com/Ruakij/podexit/internal/tunnel/nlutil"
 )
 
 // Tunnel addresses of the laboratory.
@@ -75,7 +76,7 @@ func peerOf(c Case, pod netip.Addr, v4, v6 netip.Addr) tunnel.Peer {
 
 func snapshot(t testing.TB, n *NS) map[string]int {
 	t.Helper()
-	links, err := n.H.LinkList()
+	links, err := nlutil.Dump(n.H.LinkList)
 	must(t, "list links", err)
 	m := map[string]int{}
 	for _, l := range links {
@@ -301,7 +302,7 @@ func wrap(t testing.TB, c Case, lab *Lab, f tunnel.Family, inner []byte) (proto 
 	case tunnel.IPIP:
 		return innerProto, 0, inner
 	case tunnel.VXLAN:
-		links, err := lab.G.H.LinkList()
+		links, err := nlutil.Dump(lab.G.H.LinkList)
 		must(t, "list links", err)
 		var mac net.HardwareAddr
 		for _, l := range links {

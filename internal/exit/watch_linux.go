@@ -20,6 +20,7 @@ import (
 	"k8s.io/klog/v2"
 
 	"github.com/Ruakij/podexit/internal/addr"
+	"github.com/Ruakij/podexit/internal/tunnel/nlutil"
 )
 
 // Timing defaults. Settle merges the burst of link, address and route events a
@@ -302,7 +303,7 @@ func (w *Watcher) snapshot() (State, int, error) {
 		if f == addr.IPv6 {
 			fs = &st.IPv6
 		}
-		addrs, err := retryDump(func() ([]netlink.Addr, error) { return w.h.AddrList(link, nlf) })
+		addrs, err := nlutil.Dump(func() ([]netlink.Addr, error) { return w.h.AddrList(link, nlf) })
 		if err != nil && (f != addr.IPv6 || !errors.Is(err, unix.EAFNOSUPPORT)) {
 			return st, 0, fmt.Errorf("list %s addresses of %s: %w", f, w.cfg.Interface, err)
 		}
@@ -315,7 +316,7 @@ func (w *Watcher) snapshot() (State, int, error) {
 		// Every table is listed, since a VPN client keeps its default route in one of
 		// its own. The library skips the other tables unless a table filter is set,
 		// and a zero table in it means all.
-		routes, err := retryDump(func() ([]netlink.Route, error) {
+		routes, err := nlutil.Dump(func() ([]netlink.Route, error) {
 			return w.h.RouteListFiltered(nlf, &netlink.Route{}, netlink.RT_FILTER_TABLE)
 		})
 		if err != nil && (f != addr.IPv6 || !errors.Is(err, unix.EAFNOSUPPORT)) {
@@ -368,19 +369,6 @@ func isDefaultVia(r netlink.Route, idx int) bool {
 		}
 	}
 	return false
-}
-
-// retryDump reads a dump again when the kernel interrupted it.
-func retryDump[T any](f func() ([]T, error)) ([]T, error) {
-	var out []T
-	var err error
-	for range 3 {
-		out, err = f()
-		if !errors.Is(err, netlink.ErrDumpInterrupted) {
-			return out, err
-		}
-	}
-	return out, err
 }
 
 // ipv6Disabled reports whether IPv6 is off in the watched namespace for the exit:

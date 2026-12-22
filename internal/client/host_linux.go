@@ -21,6 +21,7 @@ import (
 	"github.com/Ruakij/podexit/internal/tunnel"
 	// The drivers register themselves in tunnel.New.
 	_ "github.com/Ruakij/podexit/internal/tunnel/iptun"
+	"github.com/Ruakij/podexit/internal/tunnel/nlutil"
 	_ "github.com/Ruakij/podexit/internal/tunnel/vxlan"
 )
 
@@ -93,7 +94,7 @@ func (l *linuxHost) PodLink() (podLink, error) {
 		return podLink{}, fmt.Errorf("find %s: %w", nft.DefaultPodInterface, err)
 	}
 	pl := podLink{MTU: link.Attrs().MTU, IPs: map[addr.Family]netip.Addr{}}
-	addrs, err := l.h.AddrList(link, netlink.FAMILY_ALL)
+	addrs, err := nlutil.Dump(func() ([]netlink.Addr, error) { return l.h.AddrList(link, netlink.FAMILY_ALL) })
 	if err != nil {
 		return podLink{}, fmt.Errorf("list the addresses of %s: %w", nft.DefaultPodInterface, err)
 	}

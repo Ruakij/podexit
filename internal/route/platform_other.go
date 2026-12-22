@@ -14,4 +14,4 @@ func (r *Router) FlushConntrack(netip.Addr) (uint, error) {
 	return 0, errors.New("conntrack needs Linux")
 }
 
-func dumpInterrupted(error) bool { return false }
+func dump[T any](read func() (T, error)) (T, error) { return read() }

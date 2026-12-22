@@ -17,6 +17,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/Ruakij/podexit/internal/addr"
+	"github.com/Ruakij/podexit/internal/tunnel/nlutil"
 )
 
 // env is a throwaway network namespace with a handle for the test to set up and
@@ -118,7 +119,7 @@ func (e *env) routes() map[string]netlink.Route {
 	e.t.Helper()
 	out := map[string]netlink.Route{}
 	for _, fam := range []int{netlink.FAMILY_V4, netlink.FAMILY_V6} {
-		rs, err := e.h.RouteList(nil, fam)
+		rs, err := nlutil.Dump(func() ([]netlink.Route, error) { return e.h.RouteList(nil, fam) })
 		e.must(err)
 		for _, r := range rs {
 			if r.Type != unix.RTN_UNICAST {
@@ -224,7 +225,7 @@ func TestConfineClientIPv4OnlyPod(t *testing.T) {
 	e := newEnv(t)
 	eth0 := e.podNetwork()
 	e.must(e.h.RouteDel(&netlink.Route{LinkIndex: eth0.Attrs().Index, Gw: net.ParseIP("fe80::1"), Dst: ipnet("::/0")}))
-	addrs, err := e.h.AddrList(eth0, netlink.FAMILY_V6)
+	addrs, err := nlutil.Dump(func() ([]netlink.Addr, error) { return e.h.AddrList(eth0, netlink.FAMILY_V6) })
 	e.must(err)
 	for _, a := range addrs {
 		e.must(e.h.AddrDel(eth0, &a))
@@ -255,7 +256,9 @@ func (e *env) replyRoutes() map[string]netlink.Route {
 	e.t.Helper()
 	out := map[string]netlink.Route{}
 	for _, fam := range []int{netlink.FAMILY_V4, netlink.FAMILY_V6} {
-		rs, err := e.h.RouteListFiltered(fam, &netlink.Route{Table: ReplyTable}, netlink.RT_FILTER_TABLE)
+		rs, err := nlutil.Dump(func() ([]netlink.Route, error) {
+			return e.h.RouteListFiltered(fam, &netlink.Route{Table: ReplyTable}, netlink.RT_FILTER_TABLE)
+		})
 		e.must(err)
 		for _, r := range rs {
 			if r.Type != unix.RTN_UNICAST {
@@ -275,7 +278,7 @@ func (e *env) replyRoutes() map[string]netlink.Route {
 
 func (e *env) replyRules(fam int) int {
 	e.t.Helper()
-	rules, err := e.h.RuleList(fam)
+	rules, err := nlutil.Dump(func() ([]netlink.Rule, error) { return e.h.RuleList(fam) })
 	e.must(err)
 	n := 0
 	for _, ru := range rules {
@@ -392,7 +395,7 @@ func TestSetTunnelDefaults(t *testing.T) {
 
 func (e *env) defaults(fam int) []netlink.Route {
 	e.t.Helper()
-	rs, err := e.h.RouteList(nil, fam)
+	rs, err := nlutil.Dump(func() ([]netlink.Route, error) { return e.h.RouteList(nil, fam) })
 	e.must(err)
 	var out []netlink.Route
 	for _, r := range rs {
@@ -444,7 +447,7 @@ func TestReconcileGateway(t *testing.T) {
 		t.Error("gateway deleted the default route of the pod network")
 	}
 	countRules := func(fam int) (n int) {
-		rules, err := e.h.RuleList(fam)
+		rules, err := nlutil.Dump(func() ([]netlink.Rule, error) { return e.h.RuleList(fam) })
 		e.must(err)
 		for _, ru := range rules {
 			if isSuppressRule(ru, DefaultRulePriority) {
@@ -560,7 +563,7 @@ func TestReconcileGatewayReplyTable(t *testing.T) {
 		t.Error("a local CIDR route was copied into the reply table")
 	}
 	for _, fam := range []int{netlink.FAMILY_V4, netlink.FAMILY_V6} {
-		rules, err := e.h.RuleList(fam)
+		rules, err := nlutil.Dump(func() ([]netlink.Rule, error) { return e.h.RuleList(fam) })
 		e.must(err)
 		var reply, suppress = -1, -1
 		for _, ru := range rules {
@@ -597,7 +600,7 @@ func TestReconcileGatewayDirectExit(t *testing.T) {
 	e := newEnv(t)
 	e.podNetwork()
 	e.must(e.r.ReconcileGateway(GatewayConfig{Device: "eth0", LocalCIDRs: cidrs("10.0.0.0/8")}))
-	rules, err := e.h.RuleList(netlink.FAMILY_V4)
+	rules, err := nlutil.Dump(func() ([]netlink.Rule, error) { return e.h.RuleList(netlink.FAMILY_V4) })
 	e.must(err)
 	for _, ru := range rules {
 		if ru.SuppressPrefixlen == 0 {
@@ -645,7 +648,9 @@ func TestFlushConntrack(t *testing.T) {
 	if n != 4 {
 		t.Errorf("deleted %d entries, want 4", n)
 	}
-	left, err := e.h.ConntrackTableList(netlink.ConntrackTable, netlink.FAMILY_V4)
+	left, err := nlutil.Dump(func() ([]*netlink.ConntrackFlow, error) {
+		return e.h.ConntrackTableList(netlink.ConntrackTable, netlink.FAMILY_V4)
+	})
 	e.must(err)
 	if len(left) != 1 || left[0].Forward.SrcIP.String() != "198.18.0.6" {
 		t.Errorf("left %v", left)

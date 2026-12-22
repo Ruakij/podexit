@@ -16,6 +16,7 @@ import (
 	"github.com/Ruakij/podexit/internal/route"
 	"github.com/Ruakij/podexit/internal/tunnel"
 	"github.com/Ruakij/podexit/internal/tunnel/iptun"
+	"github.com/Ruakij/podexit/internal/tunnel/nlutil"
 	"github.com/Ruakij/podexit/internal/tunnel/vxlan"
 )
 
@@ -106,7 +107,7 @@ func (l *podLink) Info() (LinkInfo, error) {
 	if err != nil {
 		return LinkInfo{}, err
 	}
-	as, err := l.h.AddrList(link, netlink.FAMILY_ALL)
+	as, err := nlutil.Dump(func() ([]netlink.Addr, error) { return l.h.AddrList(link, netlink.FAMILY_ALL) })
 	if err != nil {
 		return LinkInfo{}, err
 	}

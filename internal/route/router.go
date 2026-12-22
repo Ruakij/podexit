@@ -310,14 +310,9 @@ func (r *Router) list() ([]Route, error) { return r.listTable(rtTableMain) }
 func (r *Router) listTable(table int) ([]Route, error) {
 	var out []Route
 	for _, f := range addr.Families {
-		var raw []netlink.Route
-		var err error
-		for range 3 {
-			raw, err = r.h.RouteListFiltered(nlFamily(f), &netlink.Route{Table: table}, netlink.RT_FILTER_TABLE)
-			if !dumpInterrupted(err) {
-				break
-			}
-		}
+		raw, err := dump(func() ([]netlink.Route, error) {
+			return r.h.RouteListFiltered(nlFamily(f), &netlink.Route{Table: table}, netlink.RT_FILTER_TABLE)
+		})
 		if err != nil {
 			if f == addr.IPv6 && errors.Is(err, syscall.EAFNOSUPPORT) {
 				continue
@@ -368,7 +363,7 @@ func (r *Router) cidrWanted(link netlink.Link, existing []Route, cidrs []netip.P
 }
 
 func (r *Router) hasAddr(link netlink.Link, f addr.Family) (bool, error) {
-	addrs, err := r.h.AddrList(link, nlFamily(f))
+	addrs, err := dump(func() ([]netlink.Addr, error) { return r.h.AddrList(link, nlFamily(f)) })
 	if err != nil {
 		return false, fmt.Errorf("list %s addresses of %s: %w", f, link.Attrs().Name, err)
 	}
@@ -401,7 +396,7 @@ func (r *Router) apply(del, add []Route) error {
 
 func (r *Router) ensureSuppressRule(f addr.Family, prio int) error {
 	nlf := nlFamily(f)
-	rules, err := r.h.RuleList(nlf)
+	rules, err := dump(func() ([]netlink.Rule, error) { return r.h.RuleList(nlf) })
 	if err != nil {
 		return fmt.Errorf("list %s rules: %w", f, err)
 	}
@@ -424,7 +419,7 @@ func (r *Router) ensureSuppressRule(f addr.Family, prio int) error {
 // removeSuppressRule deletes every rule ensureSuppressRule could have added, so a
 // gateway that no longer wants the rule does not leave one of an earlier run.
 func (r *Router) removeSuppressRule(f addr.Family, prio int) error {
-	rules, err := r.h.RuleList(nlFamily(f))
+	rules, err := dump(func() ([]netlink.Rule, error) { return r.h.RuleList(nlFamily(f)) })
 	if err != nil {
 		return fmt.Errorf("list %s rules: %w", f, err)
 	}
@@ -450,7 +445,7 @@ func isSuppressRule(ru netlink.Rule, prio int) bool {
 // the mark.
 func (r *Router) ensureReplyRule(f addr.Family, mark uint32) error {
 	nlf := nlFamily(f)
-	rules, err := r.h.RuleList(nlf)
+	rules, err := dump(func() ([]netlink.Rule, error) { return r.h.RuleList(nlf) })
 	if err != nil {
 		return fmt.Errorf("list %s rules: %w", f, err)
 	}
@@ -474,7 +469,7 @@ func (r *Router) ensureReplyRule(f addr.Family, mark uint32) error {
 // removeReplyRule deletes every reply rule of the family, whatever its mark. A
 // family the kernel does not have has none.
 func (r *Router) removeReplyRule(f addr.Family) error {
-	rules, err := r.h.RuleList(nlFamily(f))
+	rules, err := dump(func() ([]netlink.Rule, error) { return r.h.RuleList(nlFamily(f)) })
 	if err != nil {
 		if errors.Is(err, syscall.EAFNOSUPPORT) {
 			return nil

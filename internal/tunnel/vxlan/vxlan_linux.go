@@ -444,7 +444,7 @@ func removeEntry(h *netlink.Handle, l netlink.Link, e entry) error {
 // addresses.
 func entries(h *netlink.Handle, l netlink.Link) ([]entry, error) {
 	idx := l.Attrs().Index
-	fdbs, err := h.NeighList(idx, unix.AF_BRIDGE)
+	fdbs, err := nlutil.Dump(func() ([]netlink.Neigh, error) { return h.NeighList(idx, unix.AF_BRIDGE) })
 	if err != nil {
 		return nil, fmt.Errorf("list forwarding entries: %w", err)
 	}
@@ -457,7 +457,7 @@ func entries(h *netlink.Handle, l netlink.Link) ([]entry, error) {
 		byMAC[n.HardwareAddr.String()] = &entry{peer: tunnel.Peer{PodIP: pod.Unmap()}, mac: n.HardwareAddr}
 	}
 	for _, fam := range []int{unix.AF_INET, unix.AF_INET6} {
-		ns, err := h.NeighList(idx, fam)
+		ns, err := nlutil.Dump(func() ([]netlink.Neigh, error) { return h.NeighList(idx, fam) })
 		if err != nil {
 			return nil, fmt.Errorf("list neighbour entries: %w", err)
 		}

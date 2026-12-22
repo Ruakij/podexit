@@ -13,6 +13,17 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// Dump reads a netlink dump again when the kernel interrupted it: the table
+// changed during the read, so the result may be incomplete or inconsistent. An
+// interruption that persists is returned as the error.
+func Dump[T any](read func() (T, error)) (T, error) {
+	out, err := read()
+	for attempt := 1; attempt < 3 && errors.Is(err, netlink.ErrDumpInterrupted); attempt++ {
+		out, err = read()
+	}
+	return out, err
+}
+
 // HostNet is the /32 or /128 network of a.
 func HostNet(a netip.Addr) *net.IPNet {
 	return &net.IPNet{IP: a.AsSlice(), Mask: net.CIDRMask(a.BitLen(), a.BitLen())}
@@ -42,7 +53,7 @@ func DeleteLink(h *netlink.Handle, name string) error {
 // HostRoutes returns the destinations of the host routes (/32 and /128) into l in
 // the main table, sorted. Link-local and multicast destinations are left out.
 func HostRoutes(h *netlink.Handle, l netlink.Link) ([]netip.Addr, error) {
-	routes, err := h.RouteList(l, netlink.FAMILY_ALL)
+	routes, err := Dump(func() ([]netlink.Route, error) { return h.RouteList(l, netlink.FAMILY_ALL) })
 	if err != nil {
 		return nil, fmt.Errorf("list routes of %s: %w", l.Attrs().Name, err)
 	}
@@ -109,7 +120,7 @@ func SyncRoutes(h *netlink.Handle, l netlink.Link, want []netip.Addr) error {
 
 // SyncAddrs makes the global addresses of l exactly want, as /32 and /128.
 func SyncAddrs(h *netlink.Handle, l netlink.Link, want []netip.Addr) error {
-	have, err := h.AddrList(l, netlink.FAMILY_ALL)
+	have, err := Dump(func() ([]netlink.Addr, error) { return h.AddrList(l, netlink.FAMILY_ALL) })
 	if err != nil {
 		return fmt.Errorf("list addresses of %s: %w", l.Attrs().Name, err)
 	}
