@@ -13,6 +13,25 @@ func envName(flagName string) string {
 	return strings.ToUpper(strings.ReplaceAll(flagName, "-", "_"))
 }
 
+// unlessOnCommandLine hides the variable of each flag that args set. Kubernetes
+// sets GUE_PORT=tcp://... in the pods of a namespace with a Service named gue, and
+// such a value must not fail a command that passes -gue-port.
+func unlessOnCommandLine(lookup func(string) (string, bool), args []string) func(string) (string, bool) {
+	set := map[string]bool{}
+	for _, a := range args {
+		if strings.HasPrefix(a, "-") {
+			name, _, _ := strings.Cut(strings.TrimLeft(a, "-"), "=")
+			set[envName(name)] = true
+		}
+	}
+	return func(name string) (string, bool) {
+		if set[name] {
+			return "", false
+		}
+		return lookup(name)
+	}
+}
+
 // defaulter is implemented by repeatable flags. The value of an environment
 // variable counts as a default, so the first flag on the command line replaces it
 // instead of adding to it.

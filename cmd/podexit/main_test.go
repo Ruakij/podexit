@@ -54,6 +54,20 @@ func TestClientLoopGetsConfigAndVersion(t *testing.T) {
 	}
 }
 
+// A Service named gue or vxlan makes Kubernetes set GUE_PORT or VXLAN_PORT in the
+// pods of its namespace, the sidecar included.
+func TestServiceLinksDoNotOverrideOrFailFlags(t *testing.T) {
+	got := stubClientLoop(t)
+	e, _, errOut := testEnv(map[string]string{"GUE_PORT": "tcp://10.43.0.7:80", "VXLAN_PORT": "tcp://10.43.0.8:80"})
+	args := append([]string{"client", "-gue-port=6081", "--vxlan-port", "4790"}, validClient...)
+	if code := run(context.Background(), args, e); code != exitError {
+		t.Fatalf("exit code = %d\nstderr: %s", code, errOut)
+	}
+	if *got == nil || (*got).Flags.GUEPort != 6081 || (*got).Flags.VXLANPort != 4790 {
+		t.Errorf("the loop got %+v", *got)
+	}
+}
+
 func TestRun(t *testing.T) {
 	stubClientLoop(t)
 	tests := []struct {

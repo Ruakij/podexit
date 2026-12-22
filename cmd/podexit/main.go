@@ -150,7 +150,7 @@ func addLogFlags(fs *flag.FlagSet) {
 
 // parse applies the environment, then the command line.
 func parse(fs *flag.FlagSet, e env, args []string) error {
-	if err := applyEnv(fs, e.lookup); err != nil {
+	if err := applyEnv(fs, unlessOnCommandLine(e.lookup, args)); err != nil {
 		return usageError{err}
 	}
 	if err := fs.Parse(args); err != nil {
