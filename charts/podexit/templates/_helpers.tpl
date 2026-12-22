@@ -233,7 +233,7 @@ cluster DNS.
 - -fou-port-ipv6={{ .Values.tunnel.fou.portIPv6 }}
 - -gue-port={{ .Values.tunnel.gue.port }}
 - -vxlan-port={{ .Values.tunnel.vxlan.port }}
-- -vxlan-id={{ .Values.tunnel.vxlan.id }}
+- -vxlan-id={{ .Values.tunnel.vxlan.id | int64 }}
 - -tunnel-mtu={{ .Values.tunnel.mtu }}
 - -tunnel-timeout={{ .Values.tunnel.timeout }}
 - -routed-namespaces={{ join "," .Values.routedNamespaces }}

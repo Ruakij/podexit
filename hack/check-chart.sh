@@ -211,6 +211,12 @@ if [ -z "$nums" ] || ! printf '%s\n' "$nums" | grep -q '^    num: "1"$' || ! pri
 	echo "a number or boolean in globalLabels or globalAnnotations is not rendered as a string, or a null annotation map fails" >&2
 	fail=1
 fi
+# Helm reads a number of a values file as a float, which renders large ones as 1.6e+07.
+if ! echo 'tunnel: {vxlan: {id: 16777215}}' | helm template ci "$chart" -n "$release_ns" -f "$chart/ci/vxlan-values.yaml" -f - \
+	| grep -q -- '- -vxlan-id=16777215$'; then
+	echo "tunnel.vxlan.id of a values file does not reach the flag as an integer" >&2
+	fail=1
+fi
 for bad in exit.mode=vpn exit.mode=direct tls.mode=self tls.mode=secret tls.secretName=x 'tls.caBundle=PEM' 'globalLabels.app\.kubernetes\.io/component=x'; do
 	if helm template ci "$chart" -n "$release_ns" -f "$chart/ci/fou-vpn-values.yaml" --set "$bad" >/dev/null 2>&1; then
 		echo "the chart accepts $bad" >&2
