@@ -155,7 +155,9 @@ type client struct {
 	ports    []uint16
 	protos   []uint8
 	devices  []string
-	applied  *nft.ClientSpec
+	// indexes holds the interface index of each of devices as built.
+	indexes map[string]int
+	applied *nft.ClientSpec
 
 	current *session
 	// proven is set when the gateway of current answered through the tunnel.
@@ -348,9 +350,34 @@ func (c *client) establish(ctx context.Context) error {
 	}
 }
 
+// checkTunnel returns an error once a device of the current tunnel is gone or
+// replaced by another one of its name. The default route through it went with it,
+// and nothing else brings the two back. A check that fails otherwise says nothing
+// about the device, so the next one decides.
+func (c *client) checkTunnel() error {
+	if c.current == nil {
+		return nil
+	}
+	for _, dev := range c.devices {
+		index, err := c.d.host.LinkIndex(dev)
+		switch {
+		case errors.Is(err, errLinkGone):
+			return fatalError{fmt.Errorf("the tunnel device %s is lost, exiting so that the restart builds it again", dev)}
+		case err != nil:
+			klog.ErrorS(err, "cannot check the tunnel device, trying again", "device", dev)
+		case index != c.indexes[dev]:
+			return fatalError{fmt.Errorf("the tunnel device %s is replaced, exiting so that the restart builds it again", dev)}
+		}
+	}
+	return nil
+}
+
 // refresh reads the gateway config and builds the tunnel if the gateway pod IPs
 // differ from the ones of the current session.
 func (c *client) refresh(ctx context.Context) error {
+	if err := c.checkTunnel(); err != nil {
+		return err
+	}
 	gc, err := c.poll(ctx)
 	if err != nil {
 		return err
@@ -574,7 +601,7 @@ func (c *client) configure(gc control.Config) (*session, error) {
 	if err != nil {
 		return nil, fatalError{fmt.Errorf("tunnel driver %s: %w", cfg.Flags.TunnelDriver, err)}
 	}
-	c.devices = nil
+	c.devices, c.indexes = nil, map[string]int{}
 
 	var defs []route.TunnelDefault
 	for _, f := range fams {
@@ -584,6 +611,11 @@ func (c *client) configure(gc control.Config) (*session, error) {
 		}
 		if !slices.Contains(c.devices, dev) {
 			c.devices = append(c.devices, dev)
+			index, err := c.d.host.LinkIndex(dev)
+			if err != nil {
+				return nil, fatalError{fmt.Errorf("the tunnel device %s: %w", dev, err)}
+			}
+			c.indexes[dev] = index
 		}
 		def := route.TunnelDefault{Dev: dev, Family: f}
 		if cfg.Flags.TunnelDriver == tunnel.VXLAN {

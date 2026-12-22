@@ -81,6 +81,12 @@ type fakeHost struct {
 	flushed  []netip.Addr
 	setupErr error
 	devices  map[addr.Family]string
+	// lost is a device that LinkIndex does not find, replaced one that it finds with
+	// another index. checkErr fails every LinkIndex, checks counts the failures.
+	lost     string
+	replaced string
+	checkErr error
+	checks   int
 }
 
 func newFakeHost(rec *recorder) *fakeHost {
@@ -138,6 +144,21 @@ func (h *fakeHost) SetupTunnel(driver string, cfg tunnel.ClientConfig, gw tunnel
 		out[f] = h.devices[f]
 	}
 	return out, nil
+}
+
+func (h *fakeHost) LinkIndex(dev string) (int, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	switch {
+	case h.checkErr != nil:
+		h.checks++
+		return 0, h.checkErr
+	case dev == h.lost:
+		return 0, errLinkGone
+	case dev == h.replaced:
+		return 2, nil
+	}
+	return 1, nil
 }
 
 func (h *fakeHost) SetDefaults(defs []route.TunnelDefault) error {
@@ -582,6 +603,48 @@ func TestSetupFailureIsFatalAndKeepsTheLock(t *testing.T) {
 	}
 	if h.ready() || h.host.lockCount() == 0 {
 		t.Errorf("ready %v, locks %d", h.ready(), h.host.lockCount())
+	}
+}
+
+func TestLostTunnelDeviceIsFatal(t *testing.T) {
+	for want, lose := range map[string]func(*fakeHost){
+		"tunnel device podexit6 is lost":     func(h *fakeHost) { h.lost = "podexit6" },
+		"tunnel device podexit6 is replaced": func(h *fakeHost) { h.replaced = "podexit6" },
+	} {
+		t.Run(want, func(t *testing.T) {
+			h := newHarness(t)
+			h.start()
+			waitFor(t, "ready", h.ready)
+			h.host.mu.Lock()
+			lose(h.host)
+			h.host.mu.Unlock()
+			select {
+			case err := <-h.done:
+				h.done <- err
+				if err == nil || !strings.Contains(err.Error(), want) {
+					t.Fatalf("run returned %v", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("the client kept running without its tunnel device")
+			}
+		})
+	}
+}
+
+func TestFailedDeviceCheckKeepsRunning(t *testing.T) {
+	h := newHarness(t)
+	h.start()
+	waitFor(t, "ready", h.ready)
+	h.host.mu.Lock()
+	h.host.checkErr = errors.New("no buffer space available")
+	h.host.mu.Unlock()
+	waitFor(t, "repeated checks", func() bool {
+		h.host.mu.Lock()
+		defer h.host.mu.Unlock()
+		return h.host.checks >= 3
+	})
+	if err := h.stop(); err != nil {
+		t.Errorf("run returned %v", err)
 	}
 }
 

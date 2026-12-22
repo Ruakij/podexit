@@ -3,6 +3,7 @@
 package client
 
 import (
+	"errors"
 	"net/netip"
 
 	"github.com/Ruakij/podexit/internal/addr"
@@ -10,6 +11,9 @@ import (
 	"github.com/Ruakij/podexit/internal/route"
 	"github.com/Ruakij/podexit/internal/tunnel"
 )
+
+// errLinkGone reports an interface that does not exist.
+var errLinkGone = errors.New("no such interface")
 
 // host is the kernel side of the client: the leak lock, the routes and the tunnel
 // devices of one network namespace. The linux implementation talks netlink, the
@@ -27,6 +31,8 @@ type host interface {
 	// SetupTunnel builds the tunnel of the named driver and returns the device
 	// that carries each inner family of cfg. It is idempotent.
 	SetupTunnel(driver string, cfg tunnel.ClientConfig, gw tunnel.Peer) (map[addr.Family]string, error)
+	// LinkIndex returns the index of the interface dev, errLinkGone without one.
+	LinkIndex(dev string) (int, error)
 	// SetDefaults makes defs the only default routes.
 	SetDefaults(defs []route.TunnelDefault) error
 	// FlushConntrack deletes the conntrack entries towards and from a.

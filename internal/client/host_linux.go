@@ -63,6 +63,18 @@ func (l *linuxHost) Confine(cidrs []netip.Prefix) error {
 	return l.router.ConfineClient(nft.DefaultPodInterface, cidrs, nft.ReplyMark)
 }
 
+func (l *linuxHost) LinkIndex(dev string) (int, error) {
+	link, err := l.h.LinkByName(dev)
+	var gone netlink.LinkNotFoundError
+	if errors.As(err, &gone) {
+		return 0, errLinkGone
+	}
+	if err != nil {
+		return 0, err
+	}
+	return link.Attrs().Index, nil
+}
+
 func (l *linuxHost) SetDefaults(defs []route.TunnelDefault) error {
 	return l.router.SetTunnelDefaults(defs)
 }

@@ -250,7 +250,28 @@ func (r *rig) set(f func(r *rig)) {
 
 // start runs the client on a thread that lives in the client namespace and ends
 // with the client, so no other goroutine ever runs there.
+// start gives the pod the routes it has before the sidecar runs, then runs it.
 func (r *rig) start() {
+	t, lab := r.t, r.lab
+	// A pod has default routes through eth0, which the client confines.
+	eth, err := lab.C.H.LinkByName("eth0")
+	must(t, "client eth0", err)
+	hop := lab.G
+	if r.hop != nil {
+		hop = r.hop
+	}
+	for _, gw := range []netip.Addr{lab.Pod(hop, true), lab.Pod(hop, false)} {
+		zero := net.IPNet{IP: net.IPv4zero, Mask: net.CIDRMask(0, 32)}
+		if gw.Is6() {
+			zero = net.IPNet{IP: net.IPv6zero, Mask: net.CIDRMask(0, 128)}
+		}
+		must(t, "default route of the pod", lab.C.H.RouteAdd(&netlink.Route{LinkIndex: eth.Attrs().Index, Dst: &zero, Gw: gw.AsSlice()}))
+	}
+	r.run()
+}
+
+// run runs the client in the pod namespace as it is, like a restart of the sidecar.
+func (r *rig) run() {
 	t, lab := r.t, r.lab
 	gwPod := lab.Pod(lab.G, r.outerV4())
 	tcfg := r.tunnelConfig()
@@ -269,20 +290,6 @@ func (r *rig) start() {
 		Families:   r.clFamilies,
 		Static:     r.static,
 		Version:    "netns-test",
-	}
-	// A pod has default routes through eth0, which the client confines.
-	eth, err := lab.C.H.LinkByName("eth0")
-	must(t, "client eth0", err)
-	hop := lab.G
-	if r.hop != nil {
-		hop = r.hop
-	}
-	for _, gw := range []netip.Addr{lab.Pod(hop, true), lab.Pod(hop, false)} {
-		zero := net.IPNet{IP: net.IPv4zero, Mask: net.CIDRMask(0, 32)}
-		if gw.Is6() {
-			zero = net.IPNet{IP: net.IPv6zero, Mask: net.CIDRMask(0, 128)}
-		}
-		must(t, "default route of the pod", lab.C.H.RouteAdd(&netlink.Route{LinkIndex: eth.Attrs().Index, Dst: &zero, Gw: gw.AsSlice()}))
 	}
 	h, err := newHostAt(lab.C.Fd, func(name string) (tunnel.Driver, error) { return newDriver(name, lab.C.Fd) })
 	must(t, "client host", err)
@@ -403,6 +410,108 @@ func (r *rig) defaultRoutes(f addr.Family) []netlink.Route {
 
 func (r *rig) viaTunnel(f addr.Family) error {
 	return r.lab.C.Probe(r.t, r.clTun[f], internet[f], echoPort, 32)
+}
+
+// app sends datagrams to the internet address every 2 ms, without naming a
+// source or device, until the returned function stops it.
+func (r *rig) app(f addr.Family, payload string) (stop func()) {
+	quit, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-quit:
+				return
+			case <-time.After(2 * time.Millisecond):
+			}
+			r.lab.C.Do(r.t, func() {
+				conn, err := net.Dial("udp", net.JoinHostPort(internet[f].String(), strconv.Itoa(echoPort)))
+				if err != nil {
+					return // no route, which is what a cut off pod gets
+				}
+				_, _ = conn.Write([]byte(payload))
+				_ = conn.Close()
+			})
+		}
+	}()
+	return func() {
+		close(quit)
+		<-done
+	}
+}
+
+// TestNetnsDeletedTunnelDevice deletes the tunnel devices under a running client.
+// The client ends with an error, a restart builds them again, and no datagram of
+// the application leaves through eth0 at any time.
+func TestNetnsDeletedTunnelDevice(t *testing.T) {
+	both := []addr.Family{addr.IPv4, addr.IPv6}
+	for _, c := range []nstest.Case{
+		{Driver: tunnel.IPIP, Outer: addr.IPv4, Families: both},
+		{Driver: tunnel.VXLAN, Outer: addr.IPv4, Families: both},
+	} {
+		t.Run(c.String(), func(t *testing.T) {
+			r := newRig(t, c)
+			// The default routes of eth0 lead to the foreign pod, so a datagram that
+			// follows one arrives there.
+			r.hop = r.lab.X
+			forward(t, r.lab.X)
+			r.start()
+			eventually(t, "the client to be ready", r.ready)
+			polls := r.count()
+			eventually(t, "polls with the tunnel in place", func() bool { return r.ready() && r.count() >= polls+3 })
+
+			payload := strings.Repeat("a", 16)
+			for _, f := range c.Families {
+				defer r.app(f, payload)()
+			}
+			arrived := func(echo map[addr.Family]*nstest.Echo) int {
+				return echo[addr.IPv4].Count(payload) + echo[addr.IPv6].Count(payload)
+			}
+			eventually(t, "the application to get through", func() bool { return arrived(r.gwEcho) > 0 })
+
+			links, err := r.lab.C.H.LinkList()
+			must(t, "list links", err)
+			deleted := 0
+			for _, l := range links {
+				if a := l.Attrs(); a.Name != "lo" && a.Name != "eth0" && a.Flags&net.FlagUp != 0 {
+					must(t, "delete "+a.Name, r.lab.C.H.LinkDel(l))
+					deleted++
+				}
+			}
+			if deleted == 0 {
+				t.Fatal("found no tunnel device")
+			}
+			select {
+			case err := <-r.done:
+				if err == nil || !strings.Contains(err.Error(), "is lost") {
+					t.Fatalf("run = %v", err)
+				}
+				r.done <- err
+			case <-time.After(10 * time.Second):
+				t.Fatal("the client kept running without its tunnel devices")
+			}
+			// The time until the kubelet restarts the sidecar.
+			for _, f := range c.Families {
+				if n := r.leaks(f); n != 0 {
+					t.Errorf("%s: %d datagrams left through eth0 after the exit", f, n)
+				}
+			}
+
+			must(t, "remove the ready mark", os.Remove(r.readyFile))
+			r.run()
+			eventually(t, "the restarted client to be ready", r.ready)
+			before := arrived(r.gwEcho)
+			eventually(t, "the application to get through again", func() bool { return arrived(r.gwEcho) > before })
+			for _, f := range c.Families {
+				if err := r.viaTunnel(f); err != nil {
+					t.Errorf("%s through the tunnel after the restart: %v", f, err)
+				}
+			}
+			if n := arrived(r.fgnEcho); n != 0 {
+				t.Errorf("%d datagrams of the application left through eth0", n)
+			}
+		})
+	}
 }
 
 var netnsCases = []nstest.Case{
