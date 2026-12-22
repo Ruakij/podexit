@@ -5,6 +5,7 @@ package inject
 import (
 	"encoding/json"
 	"net/netip"
+	"slices"
 	"strconv"
 
 	corev1 "k8s.io/api/core/v1"
@@ -58,7 +59,7 @@ func sidecarOps(c Config, pod *corev1.Pod, clusterIPs []netip.Addr, ann annot.An
 	// LimitRanger adds resources between the webhook calls, and a sidecar without
 	// them would make a LimitRange with a max reject the pod.
 	if at >= 0 && len(want.Resources.Limits) == 0 && len(want.Resources.Requests) == 0 {
-		want.Resources = ics[at].Resources
+		want.Resources.Limits, want.Resources.Requests = ics[at].Resources.Limits, ics[at].Resources.Requests
 	}
 	switch {
 	case at == 0:
@@ -76,23 +77,26 @@ func sidecarOps(c Config, pod *corev1.Pod, clusterIPs []netip.Addr, ann annot.An
 	}
 }
 
-// sameContainer compares the rendered fields. The API server fills in defaults
-// the render leaves unset and may add volume mounts, which must not count as a
-// difference.
+// sameContainer compares have with the render, apart from what the API server
+// adds on its own: defaults and the mount of the service account token. The pod
+// author can write a sidecar as well, so anything else, a mount over the binary
+// for one, could run code of the author with NET_ADMIN.
 func sameContainer(have, want corev1.Container) bool {
-	if want.TerminationMessagePath == "" {
+	if have.TerminationMessagePath == corev1.TerminationMessagePathDefault {
 		have.TerminationMessagePath = ""
 	}
-	if want.TerminationMessagePolicy == "" {
+	if have.TerminationMessagePolicy == corev1.TerminationMessageReadFile {
 		have.TerminationMessagePolicy = ""
 	}
-	if want.ImagePullPolicy == "" {
-		have.ImagePullPolicy = ""
-	}
-	if len(want.VolumeMounts) == 0 {
-		have.VolumeMounts = nil
-	}
+	have.ImagePullPolicy = ""
+	have.VolumeMounts = slices.DeleteFunc(slices.Clone(have.VolumeMounts), isTokenMount)
 	return equality.Semantic.DeepEqual(have, want)
+}
+
+// isTokenMount reports whether m is the mount the ServiceAccount admission plugin
+// adds, whose volume name is random.
+func isTokenMount(m corev1.VolumeMount) bool {
+	return equality.Semantic.DeepEqual(m, corev1.VolumeMount{Name: m.Name, MountPath: "/var/run/secrets/kubernetes.io/serviceaccount", ReadOnly: true})
 }
 
 func dnsOps(c Config, pod *corev1.Pod, namespace string) []Operation {

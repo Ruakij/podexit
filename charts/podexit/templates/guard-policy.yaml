@@ -80,11 +80,14 @@ after all mutating webhooks, so the sidecar is in place when the webhook works. 
 the fields the webhook sets, not a digest, since CEL cannot compute one. The image has to
 come from the chart repository whatever the tag, so a rollout that changes the tag does not
 deny pods between the policy and the webhook. A pod author can
-write these fields as well, but a pod that passes them runs the client image in client
-mode as the first native sidecar. The webhook skips no pod of a routed namespace: it denies
-hostNetwork, and the release namespace cannot be routed, so this policy has no exception.
+write these fields as well, but a pod that passes them runs the client of that image in
+client mode as the first native sidecar: no mount but the service account token, no hook and
+no other probe puts code or files of the author into the container. The webhook skips no pod
+of a routed namespace: it denies hostNetwork, and the release namespace cannot be routed, so
+this policy has no exception.
 */ -}}
 {{- $sidecar := "object.spec.initContainers[0]" }}
+{{- $probe := "['/podexit', 'client', '-probe']" }}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -112,11 +115,21 @@ spec:
         {{ $sidecar }}.?restartPolicy.orValue('') == 'Always' &&
         !has({{ $sidecar }}.command) &&
         {{ $sidecar }}.?args.orValue([]).size() > 0 && {{ $sidecar }}.args[0] == 'client' &&
+        !has({{ $sidecar }}.lifecycle) &&
+        !has({{ $sidecar }}.workingDir) &&
+        !has({{ $sidecar }}.livenessProbe) &&
+        {{ $sidecar }}.?startupProbe.exec.command.orValue([]) == {{ $probe }} &&
+        {{ $sidecar }}.?readinessProbe.exec.command.orValue([]) == {{ $probe }} &&
+        {{ $sidecar }}.?volumeDevices.orValue([]).size() == 0 &&
+        {{ $sidecar }}.?volumeMounts.orValue([]).all(m,
+          m.mountPath == '/var/run/secrets/kubernetes.io/serviceaccount' && m.?readOnly.orValue(false) &&
+          !has(m.subPath) && !has(m.subPathExpr)) &&
+        {{ $sidecar }}.?terminationMessagePath.orValue('/dev/termination-log') == '/dev/termination-log' &&
         object.spec.?dnsPolicy.orValue('') == 'None' &&
         !object.spec.?hostNetwork.orValue(false) &&
         object.metadata.?annotations.orValue({})[?'podexit.ruakij.github.io/injected'].orValue('') != '' &&
         object.metadata.?annotations.orValue({})[?'podexit.ruakij.github.io/admitted'].orValue('') != ''
-      message: a pod in a routed namespace needs the podexit-client native sidecar as its first init container and the podexit injected and admitted annotations, which the podexit webhook adds
+      message: a pod in a routed namespace needs the podexit-client native sidecar as its first init container, without hooks, own probes or mounts but the service account token, and the podexit injected and admitted annotations, which the podexit webhook adds
       reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1

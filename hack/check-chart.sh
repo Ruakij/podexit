@@ -234,7 +234,8 @@ done
 rs=$(helm template ci "$chart" -n "$release_ns" -f "$chart/ci/fou-vpn-values.yaml" --set 'routedNamespaces={a,b}')
 if ! printf '%s\n' "$rs" | awk -v RS='---' '
 	/\nkind: ValidatingAdmissionPolicy\n/ && /name: ci-podexit-require-sidecar-podexit\n/ && /operations: \[CREATE\]/ && /resources: \[pods\]/ \
-		&& /failurePolicy: Fail/ && /initContainers\[0\]\.name == .podexit-client./ && /restartPolicy/ && /podexit.ruakij.github.io\/injected/ { p++ }
+		&& /failurePolicy: Fail/ && /initContainers\[0\]\.name == .podexit-client./ && /restartPolicy/ && /podexit.ruakij.github.io\/injected/ \
+		&& /initContainers\[0\]\.\?volumeMounts/ && /initContainers\[0\]\.\?startupProbe/ { p++ }
 	/\nkind: ValidatingAdmissionPolicyBinding\n/ && /policyName: ci-podexit-require-sidecar-podexit\n/ && /validationActions: \[Deny\]/ \
 		&& /key: kubernetes.io\/metadata.name\n *operator: In\n *values:\n *- a\n *- b\n/ { b++ }
 	END { exit !(p == 1 && b == 1) }'; then

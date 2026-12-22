@@ -321,12 +321,12 @@ func TestPatchGolden(t *testing.T) {
 func TestPatchIdempotentThroughAPIServerDefaults(t *testing.T) {
 	c := testConfig(t)
 	p := applyPatch(t, pod(nil), mustPatch(t, c, pod(nil)))
-	// The API server defaults fields and other webhooks may add mounts.
+	// The API server defaults fields and mounts the service account token.
 	sc := &p.Spec.InitContainers[0]
 	sc.TerminationMessagePath = "/dev/termination-log"
 	sc.TerminationMessagePolicy = corev1.TerminationMessageReadFile
 	sc.ImagePullPolicy = corev1.PullIfNotPresent
-	sc.VolumeMounts = append(sc.VolumeMounts, corev1.VolumeMount{Name: "kube-api-access", MountPath: "/var/run/secrets"})
+	sc.VolumeMounts = append(sc.VolumeMounts, corev1.VolumeMount{Name: "kube-api-access", MountPath: "/var/run/secrets/kubernetes.io/serviceaccount", ReadOnly: true})
 	// LimitRanger fills in the defaults of the namespace.
 	sc.Resources.Limits = corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("128Mi")}
 	sc.Resources.Requests = corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("64Mi")}
@@ -337,6 +337,62 @@ func TestPatchIdempotentThroughAPIServerDefaults(t *testing.T) {
 	sc.Args = append(sc.Args, "-extra")
 	if got := mustPatch(t, c, p); !strings.Contains(string(got), `"replace","path":"/spec/initContainers/0"`) {
 		t.Errorf("changed sidecar not replaced: %s", got)
+	}
+}
+
+// The pod author can write the sidecar, so whatever differs from the render is
+// replaced.
+func TestPatchReplacesSidecarOfThePodAuthor(t *testing.T) {
+	c := testConfig(t)
+	want := applyPatch(t, pod(nil), mustPatch(t, c, pod(nil))).Spec.InitContainers[0]
+	mount := func(path string, mod func(*corev1.VolumeMount)) func(*corev1.Container) {
+		return func(sc *corev1.Container) {
+			m := corev1.VolumeMount{Name: "author", MountPath: path, ReadOnly: true}
+			if mod != nil {
+				mod(&m)
+			}
+			sc.VolumeMounts = []corev1.VolumeMount{m}
+		}
+	}
+	const token = "/var/run/secrets/kubernetes.io/serviceaccount"
+	sh := &corev1.ExecAction{Command: []string{"/bin/sh"}}
+	for name, change := range map[string]func(*corev1.Container){
+		"mount over the binary":    mount("/podexit", func(m *corev1.VolumeMount) { m.SubPath = "sh" }),
+		"mount over the state":     mount("/dev/shm", nil),
+		"writable token mount":     mount(token, func(m *corev1.VolumeMount) { m.ReadOnly = false }),
+		"token mount with subPath": mount(token, func(m *corev1.VolumeMount) { m.SubPath = "x" }),
+		"volume device": func(sc *corev1.Container) {
+			sc.VolumeDevices = []corev1.VolumeDevice{{Name: "author", DevicePath: "/dev/sda"}}
+		},
+		"env": func(sc *corev1.Container) { sc.Env = []corev1.EnvVar{{Name: "LD_PRELOAD", Value: "x"}} },
+		"envFrom": func(sc *corev1.Container) {
+			sc.EnvFrom = []corev1.EnvFromSource{{ConfigMapRef: &corev1.ConfigMapEnvSource{}}}
+		},
+		"command": func(sc *corev1.Container) { sc.Command = sh.Command },
+		"lifecycle": func(sc *corev1.Container) {
+			sc.Lifecycle = &corev1.Lifecycle{PostStart: &corev1.LifecycleHandler{Exec: sh}}
+		},
+		"startup probe":   func(sc *corev1.Container) { sc.StartupProbe.Exec = sh },
+		"readiness probe": func(sc *corev1.Container) { sc.ReadinessProbe = nil },
+		"liveness probe": func(sc *corev1.Container) {
+			sc.LivenessProbe = &corev1.Probe{ProbeHandler: corev1.ProbeHandler{Exec: sh}}
+		},
+		"security context": func(sc *corev1.Container) { sc.SecurityContext.Privileged = boolPtr(true) },
+		"working dir":      func(sc *corev1.Container) { sc.WorkingDir = "/tmp" },
+		"termination file": func(sc *corev1.Container) { sc.TerminationMessagePath = "/dev/shm/podexit-client-ready" },
+		"resource claim": func(sc *corev1.Container) {
+			sc.Resources.Claims = []corev1.ResourceClaim{{Name: "author"}}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			sc := *want.DeepCopy()
+			change(&sc)
+			in := pod(func(p *corev1.Pod) { p.Spec.InitContainers = []corev1.Container{sc} })
+			got := applyPatch(t, in, mustPatch(t, c, in)).Spec.InitContainers
+			if len(got) != 1 || !equality.Semantic.DeepEqual(got[0], want) {
+				t.Errorf("the sidecar of the author is kept: %+v", got)
+			}
+		})
 	}
 }
 

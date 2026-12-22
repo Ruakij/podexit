@@ -235,7 +235,10 @@ guardPolicy:
   # -- Render a second ValidatingAdmissionPolicy that denies the CREATE of a pod in a routed
   # namespace without what the webhook injects: the podexit-client init container first, with
   # an image of image.repository, restartPolicy Always, no command and the client subcommand,
-  # dnsPolicy None, no hostNetwork, and the injected and admitted annotations. The API server
+  # its probes and no other, no lifecycle hook, working directory or volume device, no mount
+  # but the service account token, dnsPolicy None, no hostNetwork, and the injected and
+  # admitted annotations. A webhook that adds mounts to every container has to leave
+  # podexit-client out, else its pods are denied. The API server
   # then keeps routed pods closed when the MutatingWebhookConfiguration is deleted or
   # bypassed. Needs guardPolicy.enabled. Deleting the binding, or setting false, switches it
   # off.
