@@ -5,6 +5,7 @@
 package vxlan_test
 
 import (
+	"errors"
 	"fmt"
 	"net/netip"
 	"testing"
@@ -50,6 +51,34 @@ func leftovers(h *netlink.Handle) []string {
 		}
 	}
 	return out
+}
+
+func TestAddPeerWithoutDevice(t *testing.T) {
+	lab := nstest.NewLab(t)
+	d, err := vxlan.New(lab.G.Fd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	cfg := tunnel.Config{
+		OuterFamily: tunnel.IPv4, Families: []tunnel.Family{tunnel.IPv4},
+		VXLANPort: 4790, VXLANID: 7,
+	}
+	self := tunnel.Peer{PodIP: nstest.GatewayPod4, IPv4: netip.MustParseAddr("198.19.0.1")}
+	if err := d.SetupGateway(tunnel.GatewayConfig{Config: cfg, Self: self, MTU: 1450}); err != nil {
+		t.Fatal(err)
+	}
+	l, err := lab.G.H.LinkByName(vxlan.GatewayDevice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := lab.G.H.LinkDel(l); err != nil {
+		t.Fatal(err)
+	}
+	err = d.AddPeer(tunnel.Peer{PodIP: nstest.ClientPod4, IPv4: netip.MustParseAddr("198.18.0.2")})
+	if !errors.Is(err, tunnel.ErrNoDevice) {
+		t.Errorf("AddPeer = %v, want tunnel.ErrNoDevice", err)
+	}
 }
 
 // TestDeviceIsStatic reads the device back: no learning, the given VNI and port,

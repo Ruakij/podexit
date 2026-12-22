@@ -21,6 +21,10 @@ const (
 	IPv6 = addr.IPv6
 )
 
+// ErrNoDevice is wrapped by AddPeer when the device of the side set up is gone,
+// which only another setup brings back.
+var ErrNoDevice = errors.New("tunnel device is gone")
+
 // Driver names, as used by -tunnel-driver.
 const (
 	FOU   = "fou"

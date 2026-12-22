@@ -307,6 +307,20 @@ func TestFailedAddKeepsThePodOutOfTheFirewall(t *testing.T) {
 	}
 }
 
+func TestDeletedTunnelDeviceIsSetUpAgain(t *testing.T) {
+	r := newRig(t, testConfig(t), mkPod("a", "10.42.1.5", 0))
+	r.reconcile(t)
+	r.tun.gone = true
+	clear(r.tun.peers)
+	if err := r.a.reconcile(); err == nil {
+		t.Fatal("a peer without a device is not reported")
+	}
+	r.reconcile(t)
+	if !r.hasPeer("10.42.1.5") || len(r.tun.setups) != 2 {
+		t.Errorf("peer %v after %d setups, want it after a second setup", r.hasPeer("10.42.1.5"), len(r.tun.setups))
+	}
+}
+
 // Only a failure of the gateway as a whole takes it out of the Service. The error
 // of a single pod is retried, and the pods that work keep their tunnels.
 func TestReadinessCountsOnlyGlobalFailures(t *testing.T) {

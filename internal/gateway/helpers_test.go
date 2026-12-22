@@ -123,6 +123,8 @@ type fakeTunnel struct {
 	ports    []tunnel.Port
 	failAdd  map[netip.Addr]bool
 	peersErr error
+	// gone stands for a deleted tunnel device, until SetupGateway runs.
+	gone bool
 	// failRemove makes RemovePeer fail for these pod IPs.
 	failRemove map[netip.Addr]bool
 }
@@ -131,6 +133,7 @@ func (f *fakeTunnel) SetupGateway(c tunnel.GatewayConfig) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.setups = append(f.setups, c)
+	f.gone = false
 	f.log.add("setup mtu=%d", c.MTU)
 	return nil
 }
@@ -149,6 +152,9 @@ func (f *fakeTunnel) AddPeer(p tunnel.Peer) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.log.add("add %s", p.PodIP)
+	if f.gone {
+		return tunnel.ErrNoDevice
+	}
 	if f.failAdd[p.PodIP] {
 		return fmt.Errorf("add %s failed", p.PodIP)
 	}

@@ -776,6 +776,10 @@ func (a *Agent) apply() (soft []error, err error) {
 	}
 	ready, changes, perr := a.syncPeers(wanted, have, force)
 	soft = append(soft, perr...)
+	// Adding a peer does not bring a deleted device back, setting it up again does.
+	if errors.Is(errors.Join(perr...), tunnel.ErrNoDevice) {
+		a.setup = nil
+	}
 
 	if err := a.listen(carried); err != nil {
 		errs = append(errs, err)

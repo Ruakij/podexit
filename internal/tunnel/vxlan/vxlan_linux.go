@@ -265,6 +265,9 @@ func (d *Driver) device() (*netlink.Handle, netlink.Link, error) {
 		return nil, nil, err
 	}
 	l, err := h.LinkByName(GatewayDevice)
+	if errors.As(err, &netlink.LinkNotFoundError{}) {
+		return nil, nil, fmt.Errorf("find device %s: %w: %w", GatewayDevice, tunnel.ErrNoDevice, err)
+	}
 	if err != nil {
 		return nil, nil, fmt.Errorf("find device %s: %w", GatewayDevice, err)
 	}
