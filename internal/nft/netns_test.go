@@ -1002,3 +1002,37 @@ func TestApplyGatewayLargeSets(t *testing.T) {
 		}
 	}
 }
+
+// The kernel hands the payload of a GUE packet to the inner protocol after the input
+// hook, so a peer must not reach the other ports of the gateway that way. A plain
+// socket on the tunnel port stands in for the fou module.
+func TestGatewayGUEInputChecksInnerProtocol(t *testing.T) {
+	gw, peer := newNetns(t, "gwgue"), newNetns(t, "peergue")
+	pair(t, gw, peer, "10.42.0.1/24", "10.42.0.5/24")
+	s := gatewaySpec()
+	s.Driver = tunnel.GUE
+	s.TunnelPorts = []tunnel.Port{{Family: addr.IPv4, Proto: "udp", Number: 5557}}
+	if err := ApplyGateway(gw.fd, s); err != nil {
+		t.Fatal(err)
+	}
+	port := listen(t, gw, "10.42.0.1:5557")
+	for _, c := range []struct {
+		name   string
+		header []byte
+		want   bool
+	}{
+		{"IPv4", []byte{0, 4, 0, 0}, true},
+		{"IPv6", []byte{0, 41, 0, 0}, true},
+		{"UDP", []byte{0, 17, 0, 0}, false},
+		{"TCP", []byte{0, 6, 0, 0}, false},
+		{"control message", []byte{0x20, 4, 0, 0}, false},
+		{"version 1", []byte{0x45, 0, 0, 0}, false},
+	} {
+		if err := send(peer, "10.42.0.5", "10.42.0.1:5557", append(c.header, "payload"...)); err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if got := received(port); got != c.want {
+			t.Errorf("GUE %s: accepted = %v, want %v", c.name, got, c.want)
+		}
+	}
+}

@@ -531,6 +531,15 @@ func (g *gateway) tunnelInput() []Rule {
 				In(setVXLANSrc+"6", saddr(of), vxlanInnerSrc6), Accept),
 			rule(from, Is(UDPDport, port), Drop),
 		}
+	case tunnel.GUE:
+		// The GUE header names the protocol the kernel hands the payload to, after this
+		// hook, so only IPv4 (4) and IPv6 (41) pass: version 0, no control message, no
+		// optional fields.
+		var rules []Rule
+		for _, header := range []string{"0x0004", "0x0029"} {
+			rules = append(rules, rule(from, In(setPeers, saddr(of)), In(setTunnelPorts, UDPDport), Is(Payload(64, 16), header), Accept))
+		}
+		return rules
 	}
 	return []Rule{rule(from, In(setPeers, saddr(of)), In(setTunnelPorts, UDPDport), Accept)}
 }
