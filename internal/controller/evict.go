@@ -3,13 +3,17 @@
 package controller
 
 import (
+	"cmp"
 	"context"
+	"maps"
 	"net/netip"
+	"slices"
 	"sort"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
@@ -52,6 +56,11 @@ type evictor struct {
 	window config.Window
 	now    func() time.Time
 
+	// failed holds by pod the number of its last eviction that failed, counted in
+	// failures. Such a pod waits behind all others.
+	failed   map[types.UID]int
+	failures int
+
 	// bypassed, reported and waiting only serve the log lines, so they log a change once.
 	bypassed map[string]bool
 	reported map[string]bool
@@ -72,9 +81,14 @@ func (e *evictor) loop(ctx context.Context, interval time.Duration) {
 	}
 }
 
-// pass evicts the stale pod that may go first, if there is one: the oldest of the
-// pods whose sidecar cannot work with the gateway, else the oldest of the others
-// while the eviction window is open.
+// pass evicts at most one stale pod: the oldest of the pods whose sidecar cannot
+// work with the gateway, else the oldest of the others while the eviction window is
+// open. A refused eviction (a PodDisruptionBudget, a pod that is gone) moves on to
+// the next pod, as a budget may never allow it and would otherwise hold back all
+// others. Any other error ends the pass, since the eviction may have happened all
+// the same. In later passes such a pod goes after all others, and of several the
+// one tried longest ago first: an error that stays, such as the one for a pod that
+// two budgets select, would otherwise hold back all others.
 //
 // Staleness is the pod digest: the sidecar of a pod is stale when its injected
 // annotation differs from the digest of the configuration and the cluster IPs of
@@ -122,6 +136,7 @@ func (e *evictor) pass(ctx context.Context) {
 		klog.ErrorS(err, "list pods for the stale check")
 		return
 	}
+	e.forgetGone(pods)
 	stale := stalePods(pods, digest)
 	late := e.noteBypassed(stale, since)
 	e.noteOrphans(stale)
@@ -143,22 +158,46 @@ func (e *evictor) pass(ctx context.Context) {
 	} else {
 		e.noteWaiting(len(working))
 	}
-	var victim *corev1.Pod
-	switch {
-	case len(cutOff) > 0:
-		victim = cutOff[0]
-	case open && len(working) > 0:
-		victim = working[0]
-	default:
+	candidates := cutOff
+	if open {
+		candidates = append(candidates, working...)
+	}
+	// The pods without a failure keep their order.
+	slices.SortStableFunc(candidates, func(a, b *corev1.Pod) int { return cmp.Compare(e.failed[a.UID], e.failed[b.UID]) })
+	for _, victim := range candidates {
+		err := e.evict(ctx, victim)
+		if apierrors.IsTooManyRequests(err) || apierrors.IsNotFound(err) {
+			klog.InfoS("eviction of a stale pod refused, trying the next", "pod", klog.KObj(victim), "err", err)
+			continue
+		}
+		if err != nil {
+			klog.ErrorS(err, "eviction of a stale pod failed", "pod", klog.KObj(victim))
+			e.noteFailed(victim.UID)
+			return
+		}
+		delete(e.failed, victim.UID)
+		klog.InfoS("evicted a pod with a stale sidecar", "pod", klog.KObj(victim),
+			"podDigest", victim.Annotations[annot.KeyInjected], "currentPodDigest", digest,
+			"configDigest", e.inject.ConfigDigest(), "clusterIPs", addrStrings(ips))
 		return
 	}
-	if err := e.evict(ctx, victim); err != nil {
-		klog.InfoS("eviction of a stale pod refused, retrying later", "pod", klog.KObj(victim), "err", err)
-		return
+}
+
+func (e *evictor) noteFailed(uid types.UID) {
+	if e.failed == nil {
+		e.failed = map[types.UID]int{}
 	}
-	klog.InfoS("evicted a pod with a stale sidecar", "pod", klog.KObj(victim),
-		"podDigest", victim.Annotations[annot.KeyInjected], "currentPodDigest", digest,
-		"configDigest", e.inject.ConfigDigest(), "clusterIPs", addrStrings(ips))
+	e.failures++
+	e.failed[uid] = e.failures
+}
+
+// forgetGone drops the failures of the pods that do not exist anymore.
+func (e *evictor) forgetGone(pods []*corev1.Pod) {
+	present := make(map[types.UID]bool, len(pods))
+	for _, p := range pods {
+		present[p.UID] = true
+	}
+	maps.DeleteFunc(e.failed, func(uid types.UID, _ int) bool { return !present[uid] })
 }
 
 func (e *evictor) clock() time.Time {

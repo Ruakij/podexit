@@ -5,14 +5,18 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/Ruakij/podexit/internal/addr"
@@ -403,6 +407,107 @@ func TestEvictionRefusedKeepsGoing(t *testing.T) {
 	r.e.pass(context.Background())
 	if len(r.evicted) != 1 {
 		t.Errorf("evicted %v after a refusal", names(r.evicted))
+	}
+}
+
+// A PodDisruptionBudget may never allow one pod to go, the others still do, one per
+// pass.
+func TestRefusedPodDoesNotHoldBackTheOthers(t *testing.T) {
+	r := newRig(t)
+	r.now = t0.Add(time.Hour)
+	r.pods = []*corev1.Pod{
+		mkPod("vpn", pod{name: "a", digest: "stale", created: t0, owned: true, ready: true, owner: "rs-a"}),
+		mkPod("vpn", pod{name: "b", digest: "stale", created: t0.Add(time.Minute), owned: true, ready: true, owner: "rs-b"}),
+		mkPod("vpn", pod{name: "c", digest: "stale", created: t0.Add(2 * time.Minute), owned: true, ready: true, owner: "rs-c"}),
+	}
+	for name, refusal := range map[string]error{
+		"budget": apierrors.NewTooManyRequests("would violate the PodDisruptionBudget", 10),
+		"gone":   apierrors.NewNotFound(schema.GroupResource{Resource: "pods"}, "a"),
+	} {
+		r.evicted = nil
+		r.e.evict = func(_ context.Context, p *corev1.Pod) error {
+			if p.Name == "a" {
+				return refusal
+			}
+			r.evicted = append(r.evicted, p)
+			return nil
+		}
+		r.e.pass(context.Background())
+		if want := []string{"vpn/b"}; !reflect.DeepEqual(names(r.evicted), want) {
+			t.Errorf("%s: evicted %v, want %v", name, names(r.evicted), want)
+		}
+	}
+}
+
+// The API server may carry out an eviction and the client see an error all the same.
+func TestAmbiguousEvictionErrorEndsThePass(t *testing.T) {
+	for name, failure := range map[string]error{
+		"client deadline": context.DeadlineExceeded,
+		"504":             apierrors.NewTimeoutError("request timed out", 10),
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t)
+			r.now = t0.Add(time.Hour)
+			r.pods = []*corev1.Pod{
+				mkPod("vpn", pod{name: "a", digest: "stale", created: t0, owned: true}),
+				mkPod("vpn", pod{name: "b", digest: "stale", created: t0, owned: true}),
+			}
+			r.e.evict = func(_ context.Context, p *corev1.Pod) error {
+				r.evicted = append(r.evicted, p)
+				return failure
+			}
+			r.e.pass(context.Background())
+			if want := []string{"vpn/a"}; !reflect.DeepEqual(names(r.evicted), want) {
+				t.Errorf("evicted %v, want %v", names(r.evicted), want)
+			}
+		})
+	}
+}
+
+// The API server answers 500 for a pod that two PodDisruptionBudgets select, and
+// 403 for some states of a budget, every time.
+func TestPermanentlyFailingPodDoesNotHoldBackTheOthers(t *testing.T) {
+	for name, failure := range map[string]error{
+		"500": apierrors.NewInternalError(errors.New("this pod has more than one PodDisruptionBudget")),
+		"403": apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, "a", errors.New("too many pending disruptions")),
+	} {
+		for _, tt := range []struct {
+			failing, tried []string
+		}{
+			{[]string{"a"}, []string{"a", "b", "c", "d", "a", "a", "a"}},
+			{[]string{"a", "b"}, []string{"a", "b", "c", "d", "a", "b", "a"}},
+		} {
+			t.Run(fmt.Sprintf("%s %v", name, tt.failing), func(t *testing.T) {
+				r := newRig(t)
+				r.now = t0.Add(time.Hour)
+				for i, n := range []string{"a", "b", "c", "d"} {
+					r.pods = append(r.pods, mkPod("vpn", pod{name: n, digest: "stale", created: t0.Add(time.Duration(i) * time.Minute), owned: true, ready: true, owner: "rs-" + n}))
+				}
+				var tried []string
+				r.e.evict = func(_ context.Context, p *corev1.Pod) error {
+					tried = append(tried, p.Name)
+					if slices.Contains(tt.failing, p.Name) {
+						return failure
+					}
+					r.pods = slices.DeleteFunc(slices.Clone(r.pods), func(q *corev1.Pod) bool { return q == p })
+					return nil
+				}
+				for pass := range tt.tried {
+					r.e.pass(context.Background())
+					if len(tried) != pass+1 {
+						t.Fatalf("tried %v after %d passes, want one eviction per pass", tried, pass+1)
+					}
+				}
+				if !slices.Equal(tried, tt.tried) {
+					t.Errorf("tried %v, want %v", tried, tt.tried)
+				}
+				r.pods = nil
+				r.e.pass(context.Background())
+				if len(r.e.failed) != 0 {
+					t.Errorf("failures %v of pods that are gone", r.e.failed)
+				}
+			})
+		}
 	}
 }
 
