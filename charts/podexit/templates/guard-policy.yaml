@@ -82,7 +82,9 @@ come from the chart repository whatever the tag, so a rollout that changes the t
 deny pods between the policy and the webhook. A pod author can
 write these fields as well, but a pod that passes them runs the client of that image in
 client mode as the first native sidecar: no mount but the service account token, no hook and
-no other probe puts code or files of the author into the container. The webhook skips no pod
+no other probe puts code or files of the author into the container. With denyPrivileged the
+policy repeats the privileged check of the webhook for all containers, as a privileged one
+can remove the leak lock. The webhook skips no pod
 of a routed namespace: it denies hostNetwork, and the release namespace cannot be routed, so
 this policy has no exception.
 */ -}}
@@ -131,6 +133,24 @@ spec:
         object.metadata.?annotations.orValue({})[?'podexit.ruakij.github.io/admitted'].orValue('') != ''
       message: a pod in a routed namespace needs the podexit-client native sidecar as its first init container, without hooks, own probes or mounts but the service account token, and the podexit injected and admitted annotations, which the podexit webhook adds
       reason: Forbidden
+{{- if .Values.controller.denyPrivileged }}
+    # The sidecar adds NET_ADMIN. One rule per list, since the API server types the two
+    # container lists apart.
+    {{- range list "object.spec.containers" "object.spec.?initContainers.orValue([])" }}
+    - expression: >-
+        {{ . }}.all(c,
+          !c.?securityContext.privileged.orValue(false) &&
+          c.?securityContext.capabilities.add.orValue([])
+            .map(cap, cap.upperAscii())
+            .map(cap, cap.startsWith('CAP_') ? cap.substring(4) : cap)
+            .all(cap,
+              !(cap in ['ALL', 'SYS_ADMIN']) &&
+              (cap != 'NET_ADMIN' || c.name == 'podexit-client') &&
+              (cap != 'SYS_PTRACE' || !object.spec.?shareProcessNamespace.orValue(false))))
+      message: containers in a routed namespace cannot be privileged or add ALL, NET_ADMIN or SYS_ADMIN, nor SYS_PTRACE with shareProcessNamespace, only the podexit-client sidecar adds NET_ADMIN
+      reason: Forbidden
+    {{- end }}
+{{- end }}
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

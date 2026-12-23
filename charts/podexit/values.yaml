@@ -238,10 +238,13 @@ guardPolicy:
   # its probes and no other, no lifecycle hook, working directory or volume device, no mount
   # but the service account token, dnsPolicy None, no hostNetwork, and the injected and
   # admitted annotations. A webhook that adds mounts to every container has to leave
-  # podexit-client out, else its pods are denied. The API server
-  # then keeps routed pods closed when the MutatingWebhookConfiguration is deleted or
-  # bypassed. Needs guardPolicy.enabled. Deleting the binding, or setting false, switches it
-  # off.
+  # podexit-client out, else its pods are denied. With controller.denyPrivileged it also
+  # denies the privileged containers and capabilities that the webhook denies. With the
+  # MutatingWebhookConfiguration deleted or bypassed, the API server thus still denies a
+  # routed pod without the sidecar. A pod author can then still give the sidecar further
+  # args, env, envFrom, securityContext settings or an older tag of the image, and so widen
+  # what stays outside the VPN. Needs guardPolicy.enabled. Deleting the binding, or setting
+  # false, switches it off.
   requireSidecar: true
 
 # Without tls.existingSecret the chart renders an empty Secret in the release namespace,
@@ -282,8 +285,9 @@ controller:
   timeoutSeconds: 10
   # -- Deny pods in the routed namespaces that run a privileged container or add NET_ADMIN or
   # SYS_ADMIN (controller flag -deny-privileged), and, with guardPolicy.enabled, ephemeral
-  # containers that do. With false, such a container can remove the leak lock of its pod. The
-  # default NetworkPolicy then still limits the pod to the gateway.
+  # containers that do and, with guardPolicy.requireSidecar, the CREATE of such a pod. With
+  # false, such a container can remove the leak lock of its pod. The default NetworkPolicy then
+  # still limits the pod to the gateway.
   denyPrivileged: true
   # -- Lowest number of ready replicas a voluntary disruption leaves
   minAvailable: 1

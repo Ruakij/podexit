@@ -235,7 +235,8 @@ rs=$(helm template ci "$chart" -n "$release_ns" -f "$chart/ci/fou-vpn-values.yam
 if ! printf '%s\n' "$rs" | awk -v RS='---' '
 	/\nkind: ValidatingAdmissionPolicy\n/ && /name: ci-podexit-require-sidecar-podexit\n/ && /operations: \[CREATE\]/ && /resources: \[pods\]/ \
 		&& /failurePolicy: Fail/ && /initContainers\[0\]\.name == .podexit-client./ && /restartPolicy/ && /podexit.ruakij.github.io\/injected/ \
-		&& /initContainers\[0\]\.\?volumeMounts/ && /initContainers\[0\]\.\?startupProbe/ { p++ }
+		&& /initContainers\[0\]\.\?volumeMounts/ && /initContainers\[0\]\.\?startupProbe/ \
+		&& /object\.spec\.containers\.all/ && /shareProcessNamespace/ { p++ }
 	/\nkind: ValidatingAdmissionPolicyBinding\n/ && /policyName: ci-podexit-require-sidecar-podexit\n/ && /validationActions: \[Deny\]/ \
 		&& /key: kubernetes.io\/metadata.name\n *operator: In\n *values:\n *- a\n *- b\n/ { b++ }
 	END { exit !(p == 1 && b == 1) }'; then
@@ -249,9 +250,9 @@ for off in guardPolicy.requireSidecar=false guardPolicy.enabled=false; do
 	fi
 done
 
-# denyPrivileged=false drops the ephemeral container rule and sets the controller flag.
+# denyPrivileged=false drops the privileged container rules and sets the controller flag.
 off=$(helm template ci "$chart" -n "$release_ns" -f "$chart/ci/fou-vpn-values.yaml" --set controller.denyPrivileged=false)
-if printf '%s\n' "$off" | grep -q 'ephemeralContainers' || ! printf '%s\n' "$off" | grep -q -- '-deny-privileged=false'; then
+if printf '%s\n' "$off" | grep -qE 'ephemeralContainers|shareProcessNamespace' || ! printf '%s\n' "$off" | grep -q -- '-deny-privileged=false'; then
 	echo "controller.denyPrivileged=false does not switch the privileged checks off" >&2
 	fail=1
 fi
