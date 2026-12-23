@@ -4,14 +4,16 @@ on:
   push:
     tags: ["v*"]
 
-permissions:
-  contents: write
-  packages: write
-  id-token: write
+# Each job grants what it needs itself.
+permissions: {}
 
 jobs:
   image:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write # keyless signing
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -61,6 +63,10 @@ jobs:
   release:
     runs-on: ubuntu-latest
     needs: image
+    permissions:
+      contents: write # the GitHub release and gh-pages
+      packages: write
+      id-token: write # keyless signing
     # Serialised because stable releases push to gh-pages.
     concurrency:
       group: release
