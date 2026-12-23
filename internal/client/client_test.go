@@ -839,6 +839,8 @@ func TestTunnelClosesAfterFailedPolls(t *testing.T) {
 	if got := h.host.lastDefaults(); len(got) != 0 {
 		t.Errorf("default routes %v stay while closed", got)
 	}
+	// The flush follows the removal of the ready mark.
+	waitFor(t, "flushed", func() bool { return len(h.host.flushedAddrs()) > 0 })
 	if got := h.host.flushedAddrs(); !slices.Equal(got, []netip.Addr{gwPod1}) {
 		t.Errorf("flushed %v, want the gateway pod", got)
 	}
